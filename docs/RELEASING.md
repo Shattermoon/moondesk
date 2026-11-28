@@ -63,6 +63,8 @@ Conflicting bump labels fail at the read-only merge gate before OIDC, builds, or
 
 ## Interrupted-release recovery
 
+The v0.15.1 history recovery is a one-time exception for the exact pre-existing first-parent commit sequence ending at `1cbaa18`. It is restricted to the original repository and immutable v0.15.1 tag. The following documentation PR is still audited normally, and the next merged PR must explicitly acknowledge that exact historical range and provide user-facing changelog entries for it. The recovery evidence participates in the release metadata fingerprint. Unknown commits, a changed tag, missing acknowledgement, or a non-merged PR still fail the audit. All build, asset, npm trusted-publishing and provenance checks remain mandatory; subsequent releases use normal PR history validation.
+
 The pipeline is intentionally state-aware because Git refs, GitHub Releases, and npm cannot be updated atomically as one transaction.
 
 If a modern MoonDesk tag already exists at the manifest version, is an ancestor of `main`, contains the lifecycle-script-free npm bootstrap, and that exact version is missing from npm, the next verified merged-PR release repairs that npm gap **before** planning the newly merged PR. The parent run dispatches `release.yml` with `--ref vX.Y.Z`, waits for that child run, and only continues when npm publication, provenance verification, and the fresh-install E2E all pass. Publishing from the actual tag context is important: npm provenance records GitHub's triggering ref/SHA, so merely checking out an older tag inside a newer `main` run would create misleading provenance.

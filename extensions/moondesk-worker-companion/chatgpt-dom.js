@@ -825,12 +825,13 @@
 
   async function selectModelSettings(profile, failure = () => {}, stillCurrent = () => true) {
     let failureCode = null;
+    let failureDetail = null;
     const fail = (code) => {
       if (!failureCode) failureCode = code;
       return false;
     };
     const publishFailure = () => {
-      try { failure(failureCode || 'selection_unconfirmed'); } catch {}
+      try { failure(failureCode || 'selection_unconfirmed', failureDetail); } catch {}
       return false;
     };
 
@@ -871,6 +872,7 @@
         const currentVersion = original.versions.find((version) => version.id === original.version);
         const versions = [currentVersion, ...original.versions.filter((version) => version.id !== original.version)].filter(Boolean);
         const offered = [];
+        const unavailableEfforts = new Set();
         for (const version of versions) {
           const state = await ui.version(version.id);
           if (!state) {
@@ -878,7 +880,9 @@
             break;
           }
           for (const choice of state.choices) {
-            const rank = choice.available ? modelRank(choice, profile) : 0;
+            const rank = modelRank(choice, profile);
+            if (rank && !choice.available) unavailableEfforts.add(choice.effort);
+            if (!choice.available) continue;
             if (rank) offered.push({ version: version.id, choice, rank });
           }
         }
@@ -890,7 +894,13 @@
             desiredEfforts,
             offered.map((entry) => entry.choice.effort)
           );
-          if (!wantedEffort) fail('effort_unavailable');
+          if (!wantedEffort) {
+            failureDetail = {
+              availableEfforts: [...new Set(offered.map((entry) => entry.choice.effort))],
+              unavailableEfforts: [...unavailableEfforts]
+            };
+            fail('effort_unavailable');
+          }
         }
 
         let wanted = null;
@@ -960,36 +970,69 @@
     return typeof box.innerText === 'string' ? box.innerText.trim() : (box.textContent || '').trim();
   }
 
+  // Read authored line breaks independently of background-tab layout.
+  function authoredComposerText(box) {
+    if (!box?.childNodes) return composerText(box);
+    const blocks = /^(P|DIV|LI|PRE|BLOCKQUOTE|H[1-6])$/;
+    const read = (node) => {
+      if (node.nodeType === 3) return node.nodeValue || '';
+      if (/^(STYLE|SCRIPT|NOSCRIPT|TEMPLATE)$/.test(node.nodeName)) return '';
+      if (node.nodeName === 'BR') return '\n';
+      let result = '';
+      for (const child of node.childNodes || []) {
+        if (blocks.test(child.nodeName) && result && !result.endsWith('\n')) result += '\n';
+        result += read(child);
+        if (blocks.test(child.nodeName) && !result.endsWith('\n')) result += '\n';
+      }
+      return result;
+    };
+    return read(box).trim();
+  }
+
+  function promptMatches(box, value) {
+    return Boolean(box && typeof value === 'string' && value &&
+      compact(authoredComposerText(box)) === compact(value));
+  }
+
   function preparedPromptMatches(value) {
     return Boolean(
       typeof value === 'string' &&
       value &&
       composerWritable() &&
       !generating() &&
-      compact(composerText()) === compact(value)
+      promptMatches(composer(), value)
     );
   }
 
   function insertPrompt(value) {
     const box = composer();
-    if (!visible(box) || generating() || composerText(box) || typeof value !== 'string' || !value) return false;
+    if (!visible(box) || generating() || composerText(box) || authoredComposerText(box) || typeof value !== 'string' || !value) return false;
     try {
       box.focus();
       const selection = document.getSelection();
       if (!selection) return false;
       selection.selectAllChildren(box);
       const fragment = document.createElement('p');
+      // The shell Markdown serializer needs the native literal-paste mark to preserve
+      // original text and hard line breaks rather than escaping the prompt.
+      const host = box.matches('[data-composer-markdown]') &&
+        box.closest('form[data-chatgpt-composer]')
+        ? document.createElement('span') : fragment;
+      if (host !== fragment) {
+        host.setAttribute('data-prompt-literal-paste', '');
+        fragment.append(host);
+      }
       value.split('\n').forEach((line, index) => {
-        if (index) fragment.append(document.createElement('br'));
-        fragment.append(document.createTextNode(line));
+        if (index) host.append(document.createElement('br'));
+        host.append(document.createTextNode(line));
       });
+      // One native edit, only while the same editor owns the browser selection.
+      if (!box.isConnected || composer() !== box || document.activeElement !== box ||
+          !selection.rangeCount || !box.contains(selection.anchorNode) ||
+          !box.contains(selection.focusNode)) return false;
       if (!document.execCommand('insertHTML', false, fragment.innerHTML)) return false;
-      box.dispatchEvent(new InputEvent('input', {
-        bubbles: true,
-        inputType: 'insertText',
-        data: value
-      }));
-      return compact(composerText(box)) === compact(value);
+      // The native edit supplies its own input event; no duplicate synthetic input.
+      return box.isConnected && composer() === box && promptMatches(box, value);
     } catch {
       return false;
     }
@@ -1004,7 +1047,7 @@
       generating: generating(),
       userTurnCount: userMessages().length,
       assistantTurnCount: assistantMessages().length,
-      composerEmpty: composerText().length === 0
+      composerEmpty: composerText().length === 0 && authoredComposerText(composer()).length === 0
     };
   }
 
@@ -1012,7 +1055,7 @@
     if (!stillCurrent()) return { state: 'failed', reason: 'prepared_launch_target_changed' };
     let box = composer();
     if (!box || !composerWritable() || generating()) return { state: 'failed', reason: 'composer_not_ready' };
-    if (compact(composerText(box)) !== compact(expectedPrompt)) {
+    if (!promptMatches(box, expectedPrompt)) {
       return { state: 'failed', reason: 'prepared_prompt_changed' };
     }
     const routeChanged = {};
@@ -1045,7 +1088,7 @@
       !box ||
       !composerWritable() ||
       generating() ||
-      compact(composerText(box)) !== compact(expectedPrompt) ||
+      !promptMatches(box, expectedPrompt) ||
       !currentButton ||
       currentButton !== button ||
       currentButton.disabled ||

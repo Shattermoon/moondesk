@@ -868,7 +868,7 @@
     return restored && closed && stillCurrent() && result.size ? [...result.values()] : null;
   }
 
-  async function selectModelSettings(profile, failure = () => {}, stillCurrent = () => true) {
+  async function selectModelSettings(profile, failure = () => {}, stillCurrent = () => true, confirmFallback = () => {}) {
     let failureCode = null;
     let failureDetail = null;
     const fail = (code) => {
@@ -909,6 +909,7 @@
 
     let selected = false;
     let expectedChoice = null;
+    let fallback = false;
     let closed = false;
     try {
       const current = original.choices.find((choice) => choice.bucket === original.currentBucket);
@@ -953,6 +954,15 @@
         let wantedEffort = null;
         if (!failureCode) {
           wantedEffort = resolveWantedEffort(desiredEfforts, matching.map((entry) => entry.choice.effort));
+          // An account with a lower entitlement can run the same execution model at High.
+          // Only the explicitly supported Extra High -> High fallback is allowed; never infer
+          // absence from an incomplete catalog, switch models, or fall back below High.
+          if (!wantedEffort && !skipped.length && bestRank === 2 &&
+              profile.reasoningEffort === 'extra_high' &&
+              matching.some((entry) => entry.choice.id === profile.modelKey && entry.choice.effort === 'high')) {
+            wantedEffort = 'high';
+            fallback = true;
+          }
           if (!wantedEffort) {
             failureDetail = {
               availableEfforts: [...new Set(matching.map((entry) => entry.choice.effort))],
@@ -964,7 +974,8 @@
 
         let wanted = null;
         if (!failureCode) {
-          const candidates = matching.filter((entry) => entry.choice.effort === wantedEffort);
+          const candidates = matching.filter((entry) => entry.choice.effort === wantedEffort &&
+            (!fallback || entry.choice.id === profile.modelKey));
           const rank = Math.max(0, ...candidates.map((candidate) => candidate.rank));
           const matches = candidates.filter((candidate) => candidate.rank === rank);
           if (skipped.length && rank < 2) {
@@ -1024,12 +1035,16 @@
       fail('picker_close_failed');
       return publishFailure();
     }
-    const afterClose = await selectedModelAndEffortWithoutPicker(profile);
+    const resolvedProfile = fallback
+      ? { modelKey: expectedChoice.id, reasoningEffort: 'high' }
+      : profile;
+    const afterClose = await selectedModelAndEffortWithoutPicker(resolvedProfile);
     if (!stillCurrent() || !afterClose || afterClose.model !== expectedChoice?.id ||
         afterClose.reasoningEffort !== expectedChoice?.effort) {
       fail(stillCurrent() ? 'selection_changed_after_close' : 'launch_target_changed');
       return publishFailure();
     }
+    if (fallback) confirmFallback({ model: afterClose.model, reasoningEffort: afterClose.reasoningEffort });
     return true;
   }
 

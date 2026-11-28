@@ -4687,6 +4687,62 @@ test('content reset generation cancels a delayed commit before its irreversible 
   assert.equal(sendCalls, 0, 'reset generation must prevent the delayed content task from reaching Send');
 });
 
+test('Extra High fallback is bound to the prepared launch and reverified at High before Send', async () => {
+  let handler, sendCalls = 0, readback = 'high';
+  const storage = new Map();
+  const model = 'gpt-6-2-thinking';
+  const DOM = {
+    conversationIdFromPath: () => null,
+    projectIdFromPath: () => null,
+    waitForComposerReady: async (_ms, guard) => guard(),
+    selectModelSettings: async (profile, _failure, guard, confirmFallback) => {
+      assert.equal(profile.reasoningEffort, 'extra_high');
+      if (!guard()) return false;
+      confirmFallback({ model, reasoningEffort: 'high' });
+      return true;
+    },
+    selectedModelAndEffort: async (profile) => {
+      assert.equal(profile.modelKey, model);
+      assert.equal(profile.reasoningEffort, 'high');
+      return { model, reasoningEffort: readback };
+    },
+    taskMarkerPresent: () => false,
+    insertPrompt: () => true,
+    workerEvidence: () => ({ markerPresent: false }),
+    commitSendOnce: async () => { sendCalls++; return { state: 'committed' }; }
+  };
+  const context = vm.createContext({
+    window: { MOONDESK_CHATGPT_DOM: DOM },
+    sessionStorage: { setItem: (k,v) => storage.set(k,v), getItem: k => storage.get(k) || null },
+    location: { origin: 'https://chatgpt.com', hash: '', pathname: '/', search: '', href: 'https://chatgpt.com/' },
+    history: { state: null, replaceState() {} },
+    chrome: { runtime: { onMessage: { addListener(h) { handler = h; } } } },
+    crypto: webcrypto, setTimeout, clearTimeout, setInterval, clearInterval, console
+  });
+  vm.runInContext(contentSource, context, { filename: contentPath });
+  const launch = {
+    workspaceId: 'workspace-a', taskMarker: 'moondesk-worker-task:fallback', openingMessage: 'test',
+    openMode: 'new_thread', executionProfile: { modelKey: model, reasoningEffort: 'extra_high' }
+  };
+  const message = { commandId: 'fallback-command', launchToken: 'fallback-token', placement: { projectId: null }, launch };
+  const request = (type, overrides = {}) => new Promise(resolve => handler({ ...message, type, ...overrides }, null, resolve));
+  const prepared = await request('MOONDESK_PREPARE_WORKER');
+  assert.equal(prepared.result.state, 'ready');
+  assert.equal(prepared.result.selection.reasoningEffort, 'high');
+  const wrong = await request('MOONDESK_COMMIT_WORKER_SEND', { launchToken: 'other-token' });
+  assert.equal(wrong.result.state, 'failed');
+  readback = 'medium';
+  const reverted = await request('MOONDESK_COMMIT_WORKER_SEND');
+  assert.equal(reverted.result.state, 'failed');
+  assert.equal(sendCalls, 0);
+  readback = 'high';
+  const confirmed = await request('MOONDESK_COMMIT_WORKER_SEND');
+  assert.equal(confirmed.result.state, 'committed');
+  assert.equal(confirmed.result.selection.reasoningEffort, 'high');
+  assert.equal(sendCalls, 1);
+  assert.equal(launch.executionProfile.reasoningEffort, 'extra_high', 'requested profile remains unchanged');
+});
+
 test('worker commit revalidates the exact model and effort immediately before Send', async () => {
   let messageHandler = null;
   let sendCalls = 0;

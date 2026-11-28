@@ -12,6 +12,8 @@
   const pendingProviderCorrelations = new Map();
   let providerCorrelationTimer = null;
   let workerLaunchResetGeneration = 0;
+  // Only this isolated content-script instance may authorize a fallback for a specific launch.
+  let preparedFallback = null;
 
   function validProviderCorrelation(value) {
     if (!value || typeof value !== 'object') return null;
@@ -170,6 +172,7 @@
     if (!commandId || !launchToken || !placement || !launch?.taskMarker || !launch?.openingMessage || !launch?.executionProfile) {
       return { state: 'failed', reason: 'invalid_launch_payload' };
     }
+    preparedFallback = null;
     const existingThread = launch.openMode === 'existing_thread';
     const workerConversation = existingThread ? DOM.conversationIdFromPath() : null;
     const targetProjectId = existingThread ? (DOM.projectIdFromPath() || null) : null;
@@ -244,7 +247,12 @@
       if (code === 'effort_unavailable' && detail) {
         modelFailureDetail = `:available=${effortList(detail.availableEfforts)};disabled=${effortList(detail.unavailableEfforts)}`;
       }
-    }, stillOnTarget);
+    }, stillOnTarget, (selection) => {
+      if (stillOnTarget() && launch.executionProfile.reasoningEffort === 'extra_high' &&
+          selection?.model === launch.executionProfile.modelKey && selection.reasoningEffort === 'high') {
+        preparedFallback = { commandId, launchToken, taskMarker: launch.taskMarker, selection };
+      }
+    });
     let modelSelected = await selectModel();
     // One bounded retry when native closure reverted an otherwise confirmed pair.
     // This occurs before prompt insertion, and never retries Send.
@@ -268,7 +276,7 @@
     // selectModelSettings already requires an account-evaluated exact choice and confirmed picker
     // closure. Do not make Send depend on a second independent picker traversal. When the closed
     // native trigger exposes the route-stamped selection, retain it as diagnostic evidence only.
-    const selection = DOM.visibleModelSelection?.(launch.executionProfile) || null;
+    const selection = preparedFallback?.selection || DOM.visibleModelSelection?.(launch.executionProfile) || null;
     if (DOM.taskMarkerPresent(launch.taskMarker)) {
       const evidence = DOM.workerEvidence(launch.taskMarker);
       return {
@@ -312,14 +320,23 @@
     if (!stillOnPreparedTarget()) {
       return { state: 'failed', reason: 'prepared_launch_target_changed' };
     }
-    const selection = await DOM.selectedModelAndEffort(launch.executionProfile);
-    if (!selection || !stillOnPreparedTarget()) {
+    const fallback = preparedFallback &&
+      preparedFallback.commandId === commandId && preparedFallback.launchToken === launchToken &&
+      preparedFallback.taskMarker === launch.taskMarker &&
+      launch.executionProfile.reasoningEffort === 'extra_high' &&
+      preparedFallback.selection.model === launch.executionProfile.modelKey
+      ? preparedFallback.selection : null;
+    const profile = fallback ? { modelKey: fallback.model, reasoningEffort: 'high' } : launch.executionProfile;
+    const selection = await DOM.selectedModelAndEffort(profile);
+    if (!selection || (fallback && (selection.model !== fallback.model || selection.reasoningEffort !== 'high')) ||
+        !stillOnPreparedTarget()) {
       return {
         state: 'failed',
         reason: stillOnPreparedTarget() ? 'model_or_effort_unconfirmed_before_send' : 'prepared_launch_target_changed'
       };
     }
-    return DOM.commitSendOnce(launch.openingMessage, launch.taskMarker, stillOnPreparedTarget);
+    const result = await DOM.commitSendOnce(launch.openingMessage, launch.taskMarker, stillOnPreparedTarget);
+    return fallback ? { ...result, selection } : result;
   }
 
   async function reconcileWorker(message) {
@@ -556,6 +573,7 @@
     }
     if (message.type === 'MOONDESK_CLEAR_WORKER_LAUNCHES') {
       workerLaunchResetGeneration += 1;
+      preparedFallback = null;
       try { sessionStorage.removeItem(LAUNCH_SESSION_KEY); } catch {}
       pendingProviderCorrelations.clear();
       if (providerCorrelationTimer) clearInterval(providerCorrelationTimer);

@@ -9,9 +9,9 @@ const start = source.indexOf('  async function selectModelSettings(');
 const end = source.indexOf('  function composerText(', start);
 assert.ok(start >= 0 && end > start);
 
-test('unavailable requested effort is reported with actual available and disabled lanes, not silently downgraded', async () => {
+test('unavailable requested effort is reported when the authorized High fallback is also unavailable', async () => {
   const choices = [
-    { bucket: 1, id: 'gpt-6-2-thinking', familyId: 'gpt-6-2', effort: 'high', available: true },
+    { bucket: 1, id: 'gpt-6-2-thinking', familyId: 'gpt-6-2', effort: 'medium', available: true },
     { bucket: 2, id: 'gpt-6-2-thinking', familyId: 'gpt-6-2', effort: 'xhigh', available: false }
   ];
   const original = { version: 'gpt-6-2', currentBucket: 1, choices, versions: [{ id: 'gpt-6-2' }] };
@@ -33,13 +33,14 @@ test('unavailable requested effort is reported with actual available and disable
   const selected = await ctx.select({ modelKey: 'gpt-6-2-thinking', reasoningEffort: 'extra_high' },
     (code, detail) => failures.push(JSON.parse(JSON.stringify({ code, detail }))));
   assert.equal(selected, false);
-  assert.deepEqual(failures, [{ code: 'effort_unavailable', detail: { availableEfforts: ['high'], unavailableEfforts: ['xhigh'] } }]);
+  assert.deepEqual(failures, [{ code: 'effort_unavailable', detail: { availableEfforts: ['medium'], unavailableEfforts: ['xhigh'] } }]);
   assert.ok(clicks.every(bucket => bucket === original.currentBucket), 'only original lane may be restored');
 });
 
 function runPickerCase({ original, versions = {}, profile, afterClose, currentGuard = () => true }) {
   const calls = [];
   const failures = [];
+  const fallbacks = [];
   let current = original;
   let open = false;
   let reads = 0;
@@ -72,8 +73,8 @@ function runPickerCase({ original, versions = {}, profile, afterClose, currentGu
     })
   };
   vm.runInNewContext(source.slice(start, end) + '\nthis.select = selectModelSettings;', ctx);
-  return ctx.select(profile, (code, detail) => failures.push({ code, detail }), currentGuard)
-    .then(selected => ({ selected, calls, failures, open }));
+  return ctx.select(profile, (code, detail) => failures.push({ code, detail }), currentGuard, selection => fallbacks.push(JSON.parse(JSON.stringify(selection))))
+    .then(selected => ({ selected, calls, failures, open, fallbacks }));
 }
 
 const pair = (bucket, effort, id = 'gpt-6-2-thinking', familyLabel = 'GPT-6.2') =>
@@ -123,13 +124,13 @@ test('unreadable lane cannot justify a definitive effort-unavailable error', asy
 });
 
 test('an exact model missing the requested effort cannot be replaced by a same-label model', async () => {
-  const original = state('current', [pair(1, 'high'), pair(2, 'xhigh', 'gpt-other-thinking')]);
+  const original = state('current', [pair(1, 'medium'), pair(2, 'xhigh', 'gpt-other-thinking')]);
   const result = await runPickerCase({
     original, versions: { older: state('older', [pair(1, 'medium', 'gpt-other-thinking')]) }, profile: requested
   });
   assert.equal(result.selected, false);
   assert.equal(result.failures[0].code, 'effort_unavailable');
-  assert.deepEqual(Array.from(result.failures[0].detail.availableEfforts), ['high']);
+  assert.deepEqual(Array.from(result.failures[0].detail.availableEfforts), ['medium']);
 });
 
 test('native Enter may complete exact selection without opening a menu, with verified closure', async () => {
@@ -148,4 +149,39 @@ test('native Enter may complete exact selection without opening a menu, with ver
   assert.equal(await ctx.select(requested, code => failures.push(code)), true);
   assert.deepEqual(failures, []);
   assert.equal(reads, 2);
+});
+
+test('GPT-6.2 Extra High falls back to confirmed High when the account offers only High and Medium', async () => {
+  const original = { ...state('current', [pair(1, 'medium'), pair(2, 'high')]), versions: [{ id: 'current' }] };
+  const result = await runPickerCase({ original, profile: requested });
+  assert.equal(result.selected, true);
+  assert.deepEqual(result.fallbacks, [{ model: requested.modelKey, reasoningEffort: 'high' }]);
+  assert.deepEqual(result.calls.filter(call => call[0] === 'bucket'), [['bucket', 2]]);
+});
+
+test('Extra High remains preferred when available on another readable version', async () => {
+  const result = await runPickerCase({
+    original: state('current', [pair(1, 'high')]),
+    versions: { older: state('older', [pair(2, 'max')]) }, profile: requested
+  });
+  assert.equal(result.selected, true);
+  assert.deepEqual(result.fallbacks, []);
+  assert.deepEqual(result.calls.filter(call => call[0] === 'bucket'), [['bucket', 2]]);
+});
+
+test('fallback requires the actual High pair after closure, not Medium', async () => {
+  const original = { ...state('current', [pair(1, 'high'), pair(2, 'medium')]), versions: [{ id: 'current' }] };
+  const result = await runPickerCase({ original, profile: requested,
+    afterClose: { model: requested.modelKey, reasoningEffort: 'medium' } });
+  assert.equal(result.selected, false);
+  assert.deepEqual(result.fallbacks, []);
+  assert.equal(result.failures[0].code, 'selection_changed_after_close');
+});
+
+test('fallback never uses High on another model even when the label matches', async () => {
+  const original = { ...state('current', [pair(1, 'medium'), pair(2, 'high', 'other-thinking')]), versions: [{ id: 'current' }] };
+  const result = await runPickerCase({ original, profile: requested });
+  assert.equal(result.selected, false);
+  assert.deepEqual(result.fallbacks, []);
+  assert.equal(result.failures[0].code, 'effort_unavailable');
 });

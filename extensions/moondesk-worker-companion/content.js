@@ -233,11 +233,20 @@
     });
 
     let modelFailure = 'selection_unconfirmed';
-    const modelSelected = await DOM.selectModelSettings(launch.executionProfile, (code) => {
+    let modelFailureDetail = '';
+    const effortList = (values) => Array.isArray(values)
+      ? [...new Set(values.filter((value) =>
+        ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'pro'].includes(value)
+      ))].sort().join(',') || 'none'
+      : 'unknown';
+    const modelSelected = await DOM.selectModelSettings(launch.executionProfile, (code, detail) => {
       if (typeof code === 'string' && /^[a-z_]{1,64}$/.test(code)) modelFailure = code;
+      if (code === 'effort_unavailable' && detail) {
+        modelFailureDetail = `:available=${effortList(detail.availableEfforts)};disabled=${effortList(detail.unavailableEfforts)}`;
+      }
     }, stillOnTarget);
     if (!modelSelected) {
-      return { state: 'failed', reason: `model_or_effort_unconfirmed:${modelFailure}` };
+      return { state: 'failed', reason: `model_or_effort_unconfirmed:${modelFailure}${modelFailureDetail}` };
     }
     // Chat/Work/model transitions can replace or temporarily disable the composer after the
     // picker has already confirmed the selection. Reacquire a writable host under the same exact

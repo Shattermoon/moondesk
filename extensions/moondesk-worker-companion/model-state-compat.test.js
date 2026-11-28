@@ -47,3 +47,43 @@ test('a localized High lane is not incorrectly promoted to Extra High', () => {
   const actual = snapshot('Hoch', 'high');
   assert.equal(actual.choices[1].effort, 'high');
 });
+
+function shellSnapshot(lanes, options, selected) {
+  const trigger = { memoizedProps: {
+    powerSelections: lanes, selectedPowerSelection: selected,
+    modelListConfig: { options }
+  } };
+  const ctx = {
+    MAX_CLIMB: 10, fiberOf: node => node, shellProExecutionModel: model => /-pro$/.test(model || ''),
+    strictId: value => typeof value === 'string' && /^[a-zA-Z0-9._-]+$/.test(value) ? value : null,
+    groupId: value => typeof value === 'string' && value ? value : null,
+    label: value => typeof value === 'string' && value.trim() ? value.trim() : null
+  };
+  vm.runInNewContext(source.slice(start, end) + source.slice(shellStart, shellEnd) + '\nthis.snapshot = readShellPickerSnapshot;', ctx);
+  return ctx.snapshot(trigger);
+}
+const lane = (bucket, model, effort, transport, modelLabel = '6.2') =>
+  ({ powerSettingIndex: bucket, model, modelLabel, labels: { effort }, reasoningEffort: transport });
+const options = [{ id: 'gpt-6-2:', label: 'GPT-6.2', selected: true }];
+test('same-name Instant and Thinking execution IDs form a family without losing exact effort', () => {
+  const lanes = [lane(0, 'gpt-6-2', 'Instant', 'none'), lane(1, 'gpt-6-2-thinking', 'High', 'high'),
+    lane(2, 'gpt-6-2-thinking', 'Extra High', 'max')];
+  const snapshot = shellSnapshot(lanes, options, lanes[0]);
+  assert.equal(snapshot.version, 'gpt-6-2:');
+  assert.ok(snapshot.choices.every(choice => choice.familyId === 'gpt-6-2'));
+  assert.equal(snapshot.choices[2].id, 'gpt-6-2-thinking');
+  assert.equal(snapshot.choices[2].effort, 'xhigh');
+});
+test('unrecognized nonselected lane is partial, not invented or silently treated as absent', () => {
+  const lanes = [lane(0, 'gpt-6-2-thinking', 'High', 'high'), lane(1, 'gpt-6-2-thinking', 'Future', 'future')];
+  const snapshot = shellSnapshot(lanes, options, lanes[0]);
+  assert.equal(snapshot.partial, true);
+  assert.deepEqual(Array.from(snapshot.nativeBuckets), [0, 1]);
+  assert.equal(snapshot.choices.length, 1);
+  assert.equal(shellSnapshot(lanes, options, lanes[1]), null);
+});
+test('same caption does not merge unrelated execution model IDs', () => {
+  const lanes = [lane(0, 'gpt-6-2', 'Instant', 'none'), lane(1, 'gpt-other-thinking', 'High', 'high')];
+  const snapshot = shellSnapshot(lanes, options, lanes[0]);
+  assert.notEqual(snapshot.choices[0].familyId, snapshot.choices[1].familyId);
+});

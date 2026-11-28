@@ -276,7 +276,7 @@
   function validPickerState(state) {
     const groupId = (value) =>
       typeof value === 'string' &&
-      /^[a-zA-Z0-9._ -]{1,80}$/.test(value) &&
+      /^[\p{L}\p{N}._: -]{1,80}$/u.test(value) &&
       value.trim() === value &&
       value.trim();
     if (!state || typeof state !== 'object') return null;
@@ -330,6 +330,11 @@
     ) {
       return null;
     }
+    if (state.partial !== undefined && state.partial !== true) return null;
+    if (state.partial && (!Array.isArray(state.nativeBuckets) || state.nativeBuckets.length > 12 ||
+        state.nativeBuckets.some((bucket) => !Number.isInteger(bucket)) ||
+        new Set(state.nativeBuckets).size !== state.nativeBuckets.length ||
+        state.choices.some((choice) => !state.nativeBuckets.includes(choice.bucket)))) return null;
     return state;
   }
 
@@ -473,6 +478,7 @@
 
   function modelPickerAccess(stillCurrent = () => true) {
     let motion = null;
+    let openingRefusal = null;
     const shown = (node) => visible(node);
     const openPicker = () => {
       const panel = pickerRoot();
@@ -489,6 +495,7 @@
         done = true;
         observer.disconnect();
         clearTimeout(timer);
+        clearInterval(poller);
         resolve(value);
       };
       const check = async () => {
@@ -520,6 +527,7 @@
         attributes: true,
         characterData: true
       });
+      const poller = setInterval(check, 250);
       const timer = setTimeout(() => finish(null), timeoutMs);
       void check();
     });
@@ -534,7 +542,7 @@
     }, 15000);
 
     const key = (node, value) => {
-      if (!node) return false;
+      if (!node || !stillCurrent() || !visible(node)) return false;
       node.focus();
       node.dispatchEvent(new KeyboardEvent('keydown', {
         key: value,
@@ -547,7 +555,9 @@
 
     return {
       state,
+      openingRefusal: () => openingRefusal,
       async open() {
+        openingRefusal = null;
         if (!stillCurrent()) return null;
         motion = document.createElement('style');
         motion.textContent =
@@ -559,7 +569,29 @@
         if (!trigger || !(await prepareChatModelSurface(stillCurrent))) return null;
         if (!openPicker()) {
           const current = await readyTrigger();
-          if (!key(current, 'Enter') || !(await wait(openPicker))) return null;
+          const before = await readPickerState();
+          const nativeBefore = current?.getAttribute('data-selected-reasoning-effort');
+          if (!key(current, 'Enter')) return null;
+          if (!await wait(openPicker, 1500)) {
+            if (!stillCurrent()) return null;
+            const retry = await readyTrigger();
+            const after = await readPickerState();
+            const selected = (value) => value?.selected ||
+              value?.choices?.find((choice) => choice.bucket === value.currentBucket);
+            const a = selected(before), b = selected(after);
+            if (!retry || !stillCurrent()) return null;
+            if ((a && b && (a.id !== b.id || a.effort !== b.effort)) ||
+                nativeBefore !== retry.getAttribute('data-selected-reasoning-effort')) {
+              openingRefusal = 'changed';
+              return null;
+            }
+            // A fallback click is safe only with unchanged, readable selection and the exact
+            // still-owned trigger. Missing evidence is not permission to toggle a second time.
+            if (!a || !b || a.id !== b.id || a.effort !== b.effort ||
+                retry !== modelPickerTrigger() || !visible(retry)) return null;
+            if (!openPicker()) retry.click();
+            if (!await wait(openPicker, 1500)) return null;
+          }
         }
         return state();
       },
@@ -583,7 +615,7 @@
           motion = null;
         }
       },
-      async version(versionId) {
+      async version(versionId, homeVersion = null) {
         const before = await state();
         if (!before) return null;
         const versionRows = () => [...(pickerRoot()?.querySelectorAll('[role="menuitemradio"]') || [])].filter(visible);
@@ -591,7 +623,8 @@
         const versionLabel = before.versions.find((version) => version.id === versionId)?.label;
         if (!versionLabel) return null;
 
-        if (!versionRows().length) {
+        const listWasOpen = versionRows().length > 0;
+        if (!listWasOpen) {
           // ChatGPT can remount the picker between awaited state reads. Reacquire the current
           // picker root instead of dereferencing a stale or temporarily-missing panel.
           const toggle = await wait(() => {
@@ -602,15 +635,19 @@
             )].filter(visible);
             return toggles.length === 1 ? toggles[0] : null;
           }, 3500);
-          if (!toggle) return null;
+          if (!toggle || !stillCurrent() || !visible(toggle)) return null;
           toggle.click();
         }
+        const homeLabel = homeVersion && homeVersion !== versionId
+          ? before.versions.find((version) => version.id === homeVersion)?.label
+          : null;
+        if (homeVersion && homeVersion !== versionId && !homeLabel) return null;
         const option = await wait(() => {
-          const rows = versionRows().filter((node) =>
-            node.getAttribute('aria-disabled') !== 'true' && pickerVersionNamed(node, versionLabel)
-          );
-          return rows.length === 1 ? rows[0] : null;
-        }, 3500);
+          const enabledRows = versionRows().filter((node) => node.getAttribute('aria-disabled') !== 'true');
+          const rows = enabledRows.filter((node) => pickerVersionNamed(node, versionLabel));
+          const back = homeLabel ? enabledRows.filter((node) => pickerVersionNamed(node, homeLabel)) : [];
+          return rows.length === 1 && (!homeLabel || back.length === 1) ? rows[0] : null;
+        }, listWasOpen ? 600 : 3500);
         if (!key(option, 'Enter')) return null;
         return state((next) => next.version === versionId && !versionRows().length);
       },
@@ -618,10 +655,13 @@
         let current = await state();
         for (let count = 0; current && count < 12; count += 1) {
           if (current.currentBucket === bucket) return current;
-          const from = current.choices.findIndex((choice) => choice.bucket === current.currentBucket);
-          const to = current.choices.findIndex((choice) => choice.bucket === bucket);
+          const order = current.nativeBuckets || current.choices.map((choice) => choice.bucket);
+          const from = order.indexOf(current.currentBucket);
+          const to = order.indexOf(bucket);
           if (from < 0 || to < 0) return null;
-          const expected = current.choices[from + (to > from ? 1 : -1)].bucket;
+          const expected = order[from + (to > from ? 1 : -1)];
+          // Do not step onto an unreadable lane; we could not prove its state or restore safely.
+          if (!current.choices.some((choice) => choice.bucket === expected)) return null;
           const control = await wait(() => {
             const panel = pickerRoot();
             if (!panel) return null;
@@ -754,7 +794,9 @@
     }
     const confirmed = fromFullState(full);
     const closed = await ui.close();
-    return closed ? confirmed : null;
+    if (!closed || !confirmed) return null;
+    const after = await selectedModelAndEffortWithoutPicker(profile);
+    return after?.model === confirmed.model && after.reasoningEffort === confirmed.reasoningEffort ? after : null;
   }
 
   async function restoreModelPicker(ui, original) {
@@ -804,14 +846,17 @@
       // Read each account-evaluated version once. The provider-owned choices already include
       // availability/denial state, so walking every effort as a separate mutation only makes
       // discovery slower and more fragile on the current shell.
-      for (const version of original.versions) {
+      if (original.partial) throw new Error('version_unconfirmed');
+      collectModelChoices(result, original);
+      for (const version of original.versions.filter((entry) => entry.id !== original.version)) {
         if (!stillCurrent()) throw new Error('catalog_deadline');
-        const state = await ui.version(version.id);
-        if (!state) throw new Error('model_unconfirmed');
+        const state = await ui.version(version.id, original.version);
+        // Do not publish a partial catalog as a complete account catalog.
+        if (!state || state.partial) throw new Error('version_unconfirmed');
         collectModelChoices(result, state);
       }
     } catch (error) {
-      failure(error?.message === 'catalog_deadline' ? 'catalog_deadline' : 'model_unconfirmed');
+      failure(['catalog_deadline', 'version_unconfirmed'].includes(error?.message) ? error.message : 'model_unconfirmed');
       result.clear();
     } finally {
       if (stillCurrent()) restored = await restoreModelPicker(ui, original);
@@ -853,62 +898,78 @@
     const ui = modelPickerAccess(stillCurrent);
     const original = await ui.open();
     if (!original) {
-      await ui.close();
-      fail('picker_unavailable');
+      const changed = ui.openingRefusal?.() === 'changed';
+      const closed = await ui.close();
+      // Enter can move a native effort control without mounting a menu. Accept only
+      // the exact requested pair after closure, never a second unproven interaction.
+      if (changed && closed && stillCurrent() && await selectedModelAndEffortWithoutPicker(profile) && stillCurrent()) return true;
+      fail(changed ? 'selection_changed_after_open' : 'picker_unavailable');
       return publishFailure();
     }
 
     let selected = false;
+    let expectedChoice = null;
     let closed = false;
     try {
       const current = original.choices.find((choice) => choice.bucket === original.currentBucket);
       if (
         current?.available &&
-        modelRank(current, profile) > 0 &&
+        modelRank(current, profile) === 2 &&
         desiredEfforts.includes(current.effort)
       ) {
+        expectedChoice = current;
         selected = true;
       } else {
         const currentVersion = original.versions.find((version) => version.id === original.version);
         const versions = [currentVersion, ...original.versions.filter((version) => version.id !== original.version)].filter(Boolean);
         const offered = [];
-        const unavailableEfforts = new Set();
-        for (const version of versions) {
-          const state = await ui.version(version.id);
-          if (!state) {
-            fail('version_unconfirmed');
-            break;
-          }
-          for (const choice of state.choices) {
-            const rank = modelRank(choice, profile);
-            if (rank && !choice.available) unavailableEfforts.add(choice.effort);
-            if (!choice.available) continue;
-            if (rank) offered.push({ version: version.id, choice, rank });
+        const unavailable = [];
+        const skipped = [];
+        const exactHere = original.choices.filter((choice) =>
+          choice.available && modelRank(choice, profile) === 2 && desiredEfforts.includes(choice.effort)
+        );
+        // A unique exact pair on the opening version needs no unrelated version traversal.
+        if (exactHere.length === 1) {
+          offered.push({ version: original.version, choice: exactHere[0], rank: 2 });
+        } else {
+          for (const version of versions) {
+            if (!stillCurrent()) { fail('launch_target_changed'); break; }
+            const state = version.id === original.version ? original : await ui.version(version.id, original.version);
+            if (!state) { skipped.push(version.id); continue; }
+            if (state.partial) skipped.push(version.id);
+            for (const choice of state.choices) {
+              const rank = modelRank(choice, profile);
+              if (rank && !choice.available) unavailable.push({ choice, rank });
+              if (choice.available && rank) offered.push({ version: version.id, choice, rank });
+            }
           }
         }
-        if (!failureCode && !offered.length) fail('model_unavailable');
+        if (!failureCode && !offered.length) fail(skipped.length ? 'version_unconfirmed' : 'model_unavailable');
 
+        // Never satisfy a missing effort on an exact execution model by selecting a
+        // different model that happens to share its display label.
+        const bestRank = Math.max(0, ...offered.map((entry) => entry.rank), ...unavailable.map((entry) => entry.rank));
+        const matching = offered.filter((entry) => entry.rank === bestRank);
         let wantedEffort = null;
         if (!failureCode) {
-          wantedEffort = resolveWantedEffort(
-            desiredEfforts,
-            offered.map((entry) => entry.choice.effort)
-          );
+          wantedEffort = resolveWantedEffort(desiredEfforts, matching.map((entry) => entry.choice.effort));
           if (!wantedEffort) {
             failureDetail = {
-              availableEfforts: [...new Set(offered.map((entry) => entry.choice.effort))],
-              unavailableEfforts: [...unavailableEfforts]
+              availableEfforts: [...new Set(matching.map((entry) => entry.choice.effort))],
+              unavailableEfforts: [...new Set(unavailable.filter((entry) => entry.rank === bestRank).map((entry) => entry.choice.effort))]
             };
-            fail('effort_unavailable');
+            fail(skipped.length ? 'version_unconfirmed' : 'effort_unavailable');
           }
         }
 
         let wanted = null;
         if (!failureCode) {
-          const candidates = offered.filter((entry) => entry.choice.effort === wantedEffort);
+          const candidates = matching.filter((entry) => entry.choice.effort === wantedEffort);
           const rank = Math.max(0, ...candidates.map((candidate) => candidate.rank));
           const matches = candidates.filter((candidate) => candidate.rank === rank);
-          if (
+          if (skipped.length && rank < 2) {
+            fail('version_unconfirmed');
+          } else if (
             !matches.length ||
             new Set(matches.map((candidate) => candidate.choice.familyId)).size !== 1 ||
             new Set(matches.map((candidate) => `${candidate.choice.id}\u0000${candidate.choice.effort}`)).size !== 1
@@ -922,7 +983,7 @@
         }
 
         if (!failureCode && wanted) {
-          const state = await ui.version(wanted.version);
+          const state = await ui.version(wanted.version, original.version);
           const choice = wanted.choice;
           if (!state?.choices.some((next) =>
             next.bucket === choice.bucket &&
@@ -943,13 +1004,14 @@
                 confirmed.effort === choice.effort &&
                 modelRank(confirmed, profile) > 0
               );
-              if (!selected) fail('selection_unconfirmed');
+              if (selected) expectedChoice = choice;
+              else fail('selection_unconfirmed');
             }
           }
         }
       }
     } finally {
-      if (!selected) {
+      if (!selected && stillCurrent()) {
         const restoredVersion = await ui.version(original.version);
         const restored = restoredVersion ? await ui.bucket(original.currentBucket) : null;
         if (!restored && !failureCode) fail('restore_failed');
@@ -960,6 +1022,12 @@
     if (!selected) return publishFailure();
     if (!closed) {
       fail('picker_close_failed');
+      return publishFailure();
+    }
+    const afterClose = await selectedModelAndEffortWithoutPicker(profile);
+    if (!stillCurrent() || !afterClose || afterClose.model !== expectedChoice?.id ||
+        afterClose.reasoningEffort !== expectedChoice?.effort) {
+      fail(stillCurrent() ? 'selection_changed_after_close' : 'launch_target_changed');
       return publishFailure();
     }
     return true;

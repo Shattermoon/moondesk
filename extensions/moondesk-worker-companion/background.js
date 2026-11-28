@@ -556,14 +556,20 @@ function sourceWithLaunchToken(sourceUrl, token, executionProfile = null) {
   const model = typeof executionProfile?.modelKey === 'string' && /^[a-zA-Z0-9._-]{1,80}$/.test(executionProfile.modelKey)
     ? executionProfile.modelKey
     : null;
-  const effort = typeof executionProfile?.reasoningEffort === 'string' && CHATGPT_MODEL_EFFORTS.has(executionProfile.reasoningEffort)
-    ? executionProfile.reasoningEffort
-    : null;
-  // Keep the launch marker in both query and fragment because the shell has rewritten either one
-  // during startup across builds, and seed the requested model/effort before content preparation.
+  const requestedEffort = executionProfile?.reasoningEffort;
+  const providerEffort = requestedEffort === 'extra_high' ? 'xhigh'
+    : requestedEffort === 'instant' ? 'none' : requestedEffort;
+  const effort = typeof providerEffort === 'string' && CHATGPT_MODEL_EFFORTS.has(providerEffort)
+    ? providerEffort : null;
+  // A model query can pin the provider's initial selection and reset a later effort choice.
+  // The owned picker is the authority for the requested model and effort.
   url.searchParams.set('moondesk-launch', token);
-  if (model) url.searchParams.set('model', model);
-  if (effort) url.searchParams.set('reasoning_effort', effort);
+  if (effort) {
+    url.searchParams.delete('model');
+    url.searchParams.set('reasoning_effort', effort);
+  } else if (model) {
+    url.searchParams.set('model', model);
+  }
   url.hash = launchHash(token);
   return url.toString();
 }

@@ -2963,7 +2963,8 @@ test('popup defaults discovered workers to GPT-5.6 Sol High instead of catalog o
       append(option) {
         this.options.push(option);
         if (this.options.length === 1) this.value = option.value;
-      }
+      },
+      prepend(option) { this.options.unshift(option); }
     };
     Object.defineProperty(select, 'textContent', {
       get() { return ''; },
@@ -3010,6 +3011,25 @@ test('popup defaults discovered workers to GPT-5.6 Sol High instead of catalog o
   vm.runInContext(`currentProfile = { modelKey: 'gpt-5.5', modelLabel: '5.5', reasoningEffort: 'medium' }; renderCatalog();`, context);
   assert.equal(elements.model.value, '5.5', 'an explicitly saved profile remains authoritative');
   assert.equal(elements.effort.value, 'medium');
+
+  vm.runInContext(`currentProfile = { modelKey: 'gpt-5.5', modelLabel: '5.5', reasoningEffort: 'extra_high' }; renderCatalog();`, context);
+  assert.equal(elements.model.value, '5.5');
+  assert.equal(elements.effort.value, '', 'stale effort requires explicit user selection');
+  assert.match(elements.catalogStatus.textContent, /Saved profile not confirmed/);
+});
+
+test('fresh worker URL never pins a model when a supported reasoning effort is requested', async () => {
+  const { evaluate } = loadBackground({});
+  for (const [configured, provider] of [['extra_high', 'xhigh'], ['instant', 'none'], ['high', 'high'], ['max', 'max']]) {
+    const result = await evaluate(`sourceWithLaunchToken("https://chatgpt.com/?model=stale&reasoning_effort=medium", "test-token", ${JSON.stringify({ modelKey: 'gpt-6-2-thinking', reasoningEffort: configured })})`);
+    const url = new URL(result);
+    assert.equal(url.searchParams.get('model'), null);
+    assert.equal(url.searchParams.get('reasoning_effort'), provider);
+    assert.equal(url.searchParams.get('moondesk-launch'), 'test-token');
+    assert.equal(url.hash, '#moondesk-launch=test-token');
+  }
+  const modelOnly = new URL(await evaluate('sourceWithLaunchToken("https://chatgpt.com/", "test-token", { modelKey: "gpt-6-2-thinking" })'));
+  assert.equal(modelOnly.searchParams.get('model'), 'gpt-6-2-thinking');
 });
 
 test('model discovery runs in one owned clean helper tab and closes it after a confirmed catalog', async () => {
@@ -3429,7 +3449,7 @@ test('record creation opens every fresh worker on normal ChatGPT home and never 
   assert.equal(projectCoreWorkerUrl.href.includes(anchorConversationId), false);
   assert.equal(projectCoreWorkerUrl.searchParams.get('moondesk-project-entry'), null);
   assert.equal(projectCoreWorkerUrl.searchParams.get('moondesk-launch'), record.launchToken);
-  assert.equal(projectCoreWorkerUrl.searchParams.get('model'), 'gpt-5.6-sol');
+  assert.equal(projectCoreWorkerUrl.searchParams.get('model'), null);
   assert.equal(projectCoreWorkerUrl.searchParams.get('reasoning_effort'), 'high');
   assert.equal(projectCoreWorkerUrl.hash, `#moondesk-launch=${encodeURIComponent(record.launchToken)}`);
 
@@ -3448,7 +3468,7 @@ test('record creation opens every fresh worker on normal ChatGPT home and never 
   assert.equal(normal.record.sourceUrl, 'https://chatgpt.com/');
   const normalUrl = new URL(createdTabs[1].url);
   assert.equal(normalUrl.origin + normalUrl.pathname, 'https://chatgpt.com/');
-  assert.equal(normalUrl.searchParams.get('model'), 'gpt-5.6-sol');
+  assert.equal(normalUrl.searchParams.get('model'), null);
   assert.equal(normalUrl.searchParams.get('reasoning_effort'), 'high');
   assert.equal(normalUrl.searchParams.get('moondesk-launch'), normal.record.launchToken);
   assert.equal(normalUrl.hash, `#moondesk-launch=${encodeURIComponent(normal.record.launchToken)}`);

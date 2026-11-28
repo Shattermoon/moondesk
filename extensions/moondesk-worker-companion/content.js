@@ -239,12 +239,20 @@
         ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'pro'].includes(value)
       ))].sort().join(',') || 'none'
       : 'unknown';
-    const modelSelected = await DOM.selectModelSettings(launch.executionProfile, (code, detail) => {
+    const selectModel = () => DOM.selectModelSettings(launch.executionProfile, (code, detail) => {
       if (typeof code === 'string' && /^[a-z_]{1,64}$/.test(code)) modelFailure = code;
       if (code === 'effort_unavailable' && detail) {
         modelFailureDetail = `:available=${effortList(detail.availableEfforts)};disabled=${effortList(detail.unavailableEfforts)}`;
       }
     }, stillOnTarget);
+    let modelSelected = await selectModel();
+    // One bounded retry when native closure reverted an otherwise confirmed pair.
+    // This occurs before prompt insertion, and never retries Send.
+    if (!modelSelected && modelFailure === 'selection_changed_after_close' && stillOnTarget()) {
+      modelFailure = 'selection_unconfirmed';
+      modelFailureDetail = '';
+      modelSelected = await selectModel();
+    }
     if (!modelSelected) {
       return { state: 'failed', reason: `model_or_effort_unconfirmed:${modelFailure}${modelFailureDetail}` };
     }

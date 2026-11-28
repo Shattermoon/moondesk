@@ -249,6 +249,11 @@
       : null;
   }
 
+  // Shell transport values can differ from localized effort captions.
+  function shellLaneTransportEffort(value) {
+    return ({ none: 'none', minimal: 'minimal', low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'xhigh' })[value] || null;
+  }
+
   function effortOf(choice) {
     if (choice?.category?.modelLane === 'pro') return 'pro';
     if (['auto', 'instant'].includes(choice?.category?.modelLane)) return 'none';
@@ -375,7 +380,7 @@
           effort: ({
             instant: 'none', minimal: 'minimal', low: 'low', medium: 'medium', high: 'high',
             'extra high': 'xhigh', max: 'max', ultra: 'ultra', pro: 'pro'
-          })[String(selected.labels?.effort ?? selected.sliderLabel ?? '').trim().toLowerCase()] || null
+          })[String(selected.labels?.effort ?? selected.sliderLabel ?? '').trim().toLowerCase()] || ((selected.labels?.effort ?? selected.sliderLabel) ? shellLaneTransportEffort(selected.reasoningEffort) : null)
         };
       }
       const current = fiber.memoizedProps?.currentModelId;
@@ -413,19 +418,25 @@
       const laneEffort = (choice) => shellProExecutionModel(choice?.model)
         ? 'pro'
         : effort(String(choice?.labels?.effort ?? choice?.sliderLabel ?? '').trim().toLowerCase()) ||
-          effort(choice?.reasoningEffort);
+          ((choice?.labels?.effort ?? choice?.sliderLabel) ? shellLaneTransportEffort(choice?.reasoningEffort) : effort(choice?.reasoningEffort));
       const current = options.filter((option) => option?.selected === true);
       if (current.length !== 1) return null;
       const version = groupId(current[0].id);
       const versions = options
         .filter((option) => option && option.disabled !== true)
         .map((option) => ({ id: groupId(option.id), label: label(option.label) }));
+      // Shell versions may expose older model labels as a bare number.
+      // Normalize those labels consistently with the legacy picker.
+      const modelName = (value) => {
+        const name = label(value);
+        return name && /^\d/.test(name) ? `GPT-${name}` : name;
+      };
       const choices = props.powerSelections.map((choice) => ({
         bucket: choice?.powerSettingIndex,
         id: strictId(choice?.model),
-        label: label(choice?.modelLabel),
+        label: modelName(choice?.modelLabel),
         familyId: strictId(choice?.model),
-        familyLabel: label(choice?.modelLabel),
+        familyLabel: modelName(choice?.modelLabel),
         effort: laneEffort(choice),
         available:
           props.modelSelectionDisabled !== true &&

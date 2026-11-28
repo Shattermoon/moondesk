@@ -479,19 +479,15 @@ pub fn workspace_availability(root: &Path) -> WorkspaceAvailability {
 }
 
 fn workspace_root_matches_canonical(root: &Path, canonical: &Path) -> bool {
-    if comparable_root(canonical) == comparable_root(root) {
-        return true;
-    }
-
     #[cfg(windows)]
     {
-        same_filesystem_object(root, canonical)
-            && windows_path_traverses_name_surrogate(root) == Some(false)
+        comparable_root(canonical) == comparable_root(root)
+            || (same_filesystem_object(root, canonical)
+                && windows_path_traverses_name_surrogate(root) == Some(false))
     }
-
     #[cfg(not(windows))]
     {
-        false
+        comparable_root(canonical) == comparable_root(root)
     }
 }
 

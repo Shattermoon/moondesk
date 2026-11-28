@@ -3945,16 +3945,14 @@ async fn wait_for_devtools_endpoint(
 }
 
 fn devtools_endpoint_read_error_is_transient(error: &std::io::Error) -> bool {
-    if error.kind() == std::io::ErrorKind::NotFound {
-        return true;
-    }
     #[cfg(windows)]
     {
-        matches!(error.raw_os_error(), Some(32 | 33))
+        error.kind() == std::io::ErrorKind::NotFound
+            || matches!(error.raw_os_error(), Some(32 | 33))
     }
     #[cfg(not(windows))]
     {
-        false
+        error.kind() == std::io::ErrorKind::NotFound
     }
 }
 

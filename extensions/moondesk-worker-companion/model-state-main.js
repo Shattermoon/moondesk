@@ -236,7 +236,7 @@
 
   function groupId(value) {
     return typeof value === 'string' &&
-      /^[a-zA-Z0-9._ -]{1,80}$/.test(value) &&
+      /^[\p{L}\p{N}._: -]{1,80}$/u.test(value) &&
       value.trim() === value &&
       value.trim()
       ? value
@@ -424,7 +424,8 @@
       const version = groupId(current[0].id);
       const versions = options
         .filter((option) => option && option.disabled !== true)
-        .map((option) => ({ id: groupId(option.id), label: label(option.label) }));
+        .map((option) => ({ id: groupId(option.id), label: label(option.label) }))
+        .filter((option) => option.id && option.label);
       // Shell versions may expose older model labels as a bare number.
       // Normalize those labels consistently with the legacy picker.
       const modelName = (value) => {
@@ -443,15 +444,26 @@
           choice?.disabled !== true &&
           (!choice?.availability || choice.availability.status === 'available') &&
           !props.modelSwitcherDenialsBySlug?.[choice?.model]
-      }));
+      })).filter((choice) =>
+        Number.isInteger(choice.bucket) && choice.id && choice.label && choice.familyId && choice.familyLabel && choice.effort
+      );
+      // Same-name Instant and Thinking lanes can carry distinct execution IDs. Only
+      // join a proven execution-ID pair; similarly named Pro/other families stay separate.
+      for (const name of new Set(choices.map((choice) => choice.label))) {
+        const lanes = choices.filter((choice) => choice.label === name);
+        const instant = lanes.find((choice) => choice.effort === 'none');
+        const thinking = instant && lanes.filter((choice) => choice.id === `${instant.id}-thinking`);
+        if (!instant || !thinking?.length || lanes.some((choice) => choice.id !== instant.id && choice.id !== `${instant.id}-thinking`)) continue;
+        if (new Set(lanes.map((choice) => choice.effort)).size !== lanes.length) continue;
+        for (const lane of lanes) lane.familyId = instant.id;
+      }
+      const nativeBuckets = props.powerSelections.map((choice) => choice?.powerSettingIndex);
       if (
         !version ||
         !versions.length ||
-        versions.some((entry) => !entry.id || !entry.label) ||
         !choices.length ||
-        choices.some((choice) =>
-          !Number.isInteger(choice.bucket) || !choice.id || !choice.label || !choice.familyId || !choice.familyLabel || !choice.effort
-        ) ||
+        nativeBuckets.some((bucket) => !Number.isInteger(bucket)) ||
+        new Set(nativeBuckets).size !== nativeBuckets.length ||
         new Set(versions.map((entry) => entry.id)).size !== versions.length ||
         new Set(choices.map((choice) => choice.bucket)).size !== choices.length ||
         !versions.some((entry) => entry.id === version)
@@ -463,7 +475,10 @@
         matches.length !== 1 ||
         (selected.powerSettingIndex !== undefined && selected.powerSettingIndex !== matches[0].bucket)
       ) return null;
-      return { version, currentBucket: matches[0].bucket, versions, choices };
+      const partial = choices.length !== props.powerSelections.length ||
+        versions.length !== options.filter((option) => option && option.disabled !== true).length;
+      return { version, currentBucket: matches[0].bucket, versions, choices,
+        ...(partial ? { partial: true, nativeBuckets } : {}) };
     }
     return null;
   }

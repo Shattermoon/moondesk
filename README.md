@@ -282,10 +282,12 @@ MoonDesk does **not** infer completion from tab closure or silence after a Worke
 - The Companion stores a one-way fingerprint of the ChatGPT account that created the Worker. Reuse/recovery fails closed if the proof is missing or the signed-in account differs.
 - MoonDesk verifies the actual model and reasoning effort before every Worker assignment. The cached model catalog only avoids unnecessary rediscovery.
 - If a Worker conversation still exposes an old cached connector schema after a MoonDesk upgrade, refresh/reconnect that Worker connector and start a fresh Worker conversation.
-- Once a Worker has claimed **and** started, the generalized Worker connector can expose that conversation's `user_browser_*` tools for independent browser QA.
+- Once a Worker has claimed **and** started, its authorized workspace connector (browser Core) or generalized Worker connector (local IDE Core) can expose that conversation's `user_browser_*` tools for independent browser QA.
 - Unclaimed, claimed-but-not-started, finished, and unrelated chats do not receive that authority. ChatGPT/OpenAI tabs remain protected.
 
 ### Local Codex / IDE Core
+
+Browser-based ChatGPT Core continues to use the existing per-workspace MoonDesk connector for worker lifecycle calls and project work. The Companion creates and controls the Worker chat in both modes; the installation-wide generalized Worker connector is required only for local IDE/Codex Core workers.
 
 For a local IDE or Codex Core:
 

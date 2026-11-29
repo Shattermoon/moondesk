@@ -8,7 +8,7 @@ const BRIDGE_PORTS = [47650, 47651, 47652, 47653, 47654];
 const REQUIRED_PROTOCOL_VERSION = 2;
 // Bump with any shipped companion runtime change that requires Chromium to load new bytes. Keep
 // this aligned with COMPANION_RUNTIME_REVISION in src/server.rs.
-const COMPANION_RUNTIME_REVISION = 24;
+const COMPANION_RUNTIME_REVISION = 26;
 const SOURCE_DEV_MANIFEST_VERSION = '0.1.0';
 const RUNTIME_RELOAD_STORAGE_KEY = 'moondeskWorkerCompanionReloadRevisionV1';
 const INSTALLATION_BOOTSTRAP_FILE = 'moondesk-bootstrap.json';
@@ -556,14 +556,20 @@ function sourceWithLaunchToken(sourceUrl, token, executionProfile = null) {
   const model = typeof executionProfile?.modelKey === 'string' && /^[a-zA-Z0-9._-]{1,80}$/.test(executionProfile.modelKey)
     ? executionProfile.modelKey
     : null;
-  const effort = typeof executionProfile?.reasoningEffort === 'string' && CHATGPT_MODEL_EFFORTS.has(executionProfile.reasoningEffort)
-    ? executionProfile.reasoningEffort
-    : null;
-  // Keep the launch marker in both query and fragment because the shell has rewritten either one
-  // during startup across builds, and seed the requested model/effort before content preparation.
+  const requestedEffort = executionProfile?.reasoningEffort;
+  const providerEffort = requestedEffort === 'extra_high' ? 'xhigh'
+    : requestedEffort === 'instant' ? 'none' : requestedEffort;
+  const effort = typeof providerEffort === 'string' && CHATGPT_MODEL_EFFORTS.has(providerEffort)
+    ? providerEffort : null;
+  // A model query can pin the provider's initial selection and reset a later effort choice.
+  // The owned picker is the authority for the requested model and effort.
   url.searchParams.set('moondesk-launch', token);
-  if (model) url.searchParams.set('model', model);
-  if (effort) url.searchParams.set('reasoning_effort', effort);
+  if (effort) {
+    url.searchParams.delete('model');
+    url.searchParams.set('reasoning_effort', effort);
+  } else if (model) {
+    url.searchParams.set('model', model);
+  }
   url.hash = launchHash(token);
   return url.toString();
 }
@@ -1529,6 +1535,7 @@ async function processCommand(state, offer, clearGeneration = workerClearGenerat
       commandId: command.id,
       launchToken: record.launchToken,
       placement,
+      accountFingerprint: record.accountFingerprint,
       launch: command.launch
     }, prepareDeadlineMs);
   } catch (error) {
@@ -1676,7 +1683,11 @@ async function processCommand(state, offer, clearGeneration = workerClearGenerat
   }
   record.phase = 'succeeded';
   if (!(await writeWorkerCommandState(state, clearGeneration))) return;
-  await ack(state, command, 'succeeded', 'worker send acceptance confirmed', accepted.conversationUrl);
+  const draftDetail = baseline.draftDisposition === 'owned_replaced' ? ' (owned draft replaced)' :
+    baseline.draftDisposition === 'owned_reused' ? ' (owned draft reused)' : '';
+  const representationDetail = baseline.draftRepresentationChanged === true ? ' (composer whitespace representation changed)' : '';
+  const routeDetail = baseline.draftRouteReconciled === true ? ' (sender route metadata reconciled)' : '';
+  await ack(state, command, 'succeeded', 'worker send acceptance confirmed' + draftDetail + representationDetail + routeDetail, accepted.conversationUrl);
   if (!clearStillCurrent()) return;
   sessionReconcileCommandIds.delete(command.id);
   clearBlockedCommand(state, command.id);
@@ -1783,6 +1794,7 @@ async function executeWorkerRecoveryCommand(state, command) {
         type: 'MOONDESK_RECOVER_WORKER_CONTINUE',
         taskMarker: command.taskMarker,
         expectedConversationId,
+        accountFingerprint: rememberedAccountFingerprintForConversation(state, command.conversationUrl),
         prompt: command.prompt,
         stopIfBusy: action === 'stop_continue',
         expected: command.expected || null
@@ -2254,6 +2266,95 @@ if (chrome.debugger?.onDetach) {
   });
 }
 
+// Serialize the journal updates in the service worker so concurrent launches cannot
+// overwrite each other's ownership evidence. No prompt text ever crosses this boundary.
+const DRAFT_JOURNAL = 'moondesk-owned-drafts-v1';
+const DRAFT_TTL = 7 * 24 * 60 * 60 * 1000;
+const DRAFT_LIMIT = 48;
+let draftJournalWrites = Promise.resolve();
+function ownedDraftRoute(value) {
+  try {
+    const url = new URL(value);
+    if (url.origin !== 'https://chatgpt.com') return null;
+    return chatContextFromUrl(url.href)?.conversationId?.toLowerCase() ||
+      (url.pathname === '/' ? 'fresh' : null);
+  } catch { return null; }
+}
+
+// Queue before any asynchronous validation: a subsequent revocation must not
+// overtake a RECORD waiting for a live-document probe.
+function recordOwnedDraft(message, sender, forget = false) {
+  const update = draftJournalWrites.catch(() => {}).then(() => mutateOwnedDraft(message, sender, forget));
+  draftJournalWrites = update;
+  return update;
+}
+
+async function mutateOwnedDraft(message, sender, forget) {
+  const scope = message.scope;
+  const revokeRoute = forget && message.type === 'MOONDESK_REVOKE_DRAFT_ROUTE';
+  if (!revokeRoute && (typeof scope !== 'string' || scope[64] !== ':' ||
+      !validAccountFingerprint(scope.slice(0, 64)) ||
+      !/^[a-f0-9]{64}$/.test(message.digest || '') ||
+      (!forget && !/^[a-f0-9-]{36}$/i.test(message.epoch || '')))) throw new Error('draft_receipt_invalid');
+  if (!Number.isInteger(sender?.tab?.id) || sender?.frameId !== 0) throw new Error('draft_sender_not_top_frame');
+  if (sender.documentLifecycle && sender.documentLifecycle !== 'active') throw new Error('draft_sender_inactive');
+  let senderOrigin;
+  try { senderOrigin = new URL(sender.url || sender.tab.url).origin; }
+  catch { throw new Error('draft_sender_origin_invalid'); }
+  if (senderOrigin !== 'https://chatgpt.com' ||
+      (sender.origin && sender.origin !== senderOrigin)) throw new Error('draft_sender_origin_invalid');
+
+  const expectedRoute = revokeRoute ? message.route : scope.slice(65).toLowerCase();
+  if (typeof expectedRoute !== 'string' || !/^(fresh|[0-9a-f-]{16,64})$/i.test(expectedRoute)) throw new Error('draft_scope_unconfirmed');
+  const senderRoute = ownedDraftRoute(sender.url || sender.tab.url);
+  const tabRoute = ownedDraftRoute(sender.tab.url || sender.url);
+  let routeReconciled = false;
+  // A revoke only removes authority; allow a top-frame ChatGPT sender to
+  // revoke its reported route even if navigation invalidated its metadata.
+  if (!revokeRoute && (senderRoute !== expectedRoute || tabRoute !== expectedRoute)) {
+    // Same-document navigation can leave sender metadata and the tab URL out of
+    // agreement. Never accept a claimed route by itself: independently confirm
+    // the current tab URL and the active top-frame document when they disagree.
+    if (!senderRoute || !tabRoute || !sender.documentId ||
+        sender.documentLifecycle !== 'active') throw new Error('draft_scope_unconfirmed');
+    let current;
+    try {
+      const tab = await chrome.tabs.get(sender.tab.id);
+      if (ownedDraftRoute(tab.url) !== expectedRoute ||
+          (tab.pendingUrl && ownedDraftRoute(tab.pendingUrl) !== expectedRoute)) {
+        throw new Error('draft_tab_route_mismatch');
+      }
+      const results = await chrome.scripting.executeScript({
+        target: { tabId: sender.tab.id, frameIds: [0] },
+        func: () => location.href
+      });
+      current = results?.find(result => result.frameId === 0);
+    } catch (error) {
+      if (error?.message === 'draft_tab_route_mismatch') throw error;
+      throw new Error('draft_document_probe_failed');
+    }
+    if (!current || current.documentId !== sender.documentId ||
+        ownedDraftRoute(current.result) !== expectedRoute) throw new Error('draft_document_route_mismatch');
+    routeReconciled = true;
+  }
+  {
+    const now = Date.now();
+    let saved;
+    try { saved = (await chrome.storage.local.get(DRAFT_JOURNAL))[DRAFT_JOURNAL]; }
+    catch { throw new Error('draft_journal_read_failed'); }
+    const current = (Array.isArray(saved) ? saved : []).filter(entry =>
+      entry && typeof entry.scope === 'string' && /^[a-f0-9]{64}$/.test(entry.digest || '') &&
+      Number.isFinite(entry.at) && entry.at <= now && now - entry.at < DRAFT_TTL &&
+      (revokeRoute ? entry.scope.slice(65).toLowerCase() !== expectedRoute :
+        (entry.scope !== scope || entry.digest !== message.digest))
+    );
+    if (!forget) current.push({ scope, digest: message.digest, epoch: message.epoch, at: now });
+    try { await chrome.storage.local.set({ [DRAFT_JOURNAL]: current.slice(-DRAFT_LIMIT) }); }
+    catch { throw new Error('draft_journal_write_failed'); }
+    return routeReconciled ? { recorded: true, routeReconciled: true } : true;
+  }
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message.type !== 'string') return false;
   const task = (() => {
@@ -2266,6 +2367,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       case 'MOONDESK_SET_PROFILE': return setProfile(message);
       case 'MOONDESK_DISCOVER_MODELS': return discoverModelCatalog({ force: true });
       case 'MOONDESK_CLEAR_WORKERS': return clearWorkers(message);
+      case 'MOONDESK_RECORD_OWNED_DRAFT': return recordOwnedDraft(message, sender);
+      case 'MOONDESK_FORGET_OWNED_DRAFT': return recordOwnedDraft(message, sender, true);
+      case 'MOONDESK_REVOKE_DRAFT_ROUTE': return recordOwnedDraft(message, sender, true);
       case 'MOONDESK_PROVIDER_CORRELATION': return (async () => {
         const context = chatContextFromUrl(sender?.tab?.url || sender?.url || '');
         if (!context || !Number.isInteger(sender?.tab?.id)) {

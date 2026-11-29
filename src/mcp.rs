@@ -8611,6 +8611,18 @@ mod tests {
         );
         assert!(command.target_client_pinned_by_request);
         assert!(command.anchor_context.is_none());
+        assert!(
+            command
+                .launch
+                .opening_message
+                .contains("Use the generalized MoonDesk Worker connector for all lifecycle calls")
+        );
+        assert!(
+            !command
+                .launch
+                .opening_message
+                .contains("Use the existing MoonDesk workspace connector")
+        );
         assert_eq!(
             command.launch.anchor_session_digest.as_deref(),
             Some(
@@ -11369,6 +11381,18 @@ mod tests {
                 .launch
                 .opening_message
                 .contains("Test Workspace")
+        );
+        assert!(
+            launch_command
+                .launch
+                .opening_message
+                .contains("Use the existing MoonDesk workspace connector")
+        );
+        assert!(
+            !launch_command
+                .launch
+                .opening_message
+                .contains("generalized MoonDesk Worker connector")
         );
         assert!(launch_command.launch.opening_message.contains(&worker_id));
         assert!(launch_command.launch.opening_message.contains(&task_id));

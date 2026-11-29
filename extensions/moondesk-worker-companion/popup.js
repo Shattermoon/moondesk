@@ -114,12 +114,15 @@ function profileText(profile) {
 
 function supportedEfforts(model) {
   const unique = new Map();
+  const ambiguous = new Set();
   for (const choice of model?.choices || []) {
     const config = PROVIDER_TO_CONFIG_EFFORT[choice.effort];
     if (!config || !choice.id) continue;
-    if (!unique.has(config)) unique.set(config, { provider: choice.effort, config, modelKey: choice.id });
+    const prior = unique.get(config);
+    if (prior && prior.modelKey !== choice.id) ambiguous.add(config);
+    else if (!prior) unique.set(config, { provider: choice.effort, config, modelKey: choice.id });
   }
-  return [...unique.values()];
+  return [...unique.values()].filter((effort) => !ambiguous.has(effort.config));
 }
 
 function profileBelongsToModel(profile, model) {
@@ -128,6 +131,15 @@ function profileBelongsToModel(profile, model) {
     model &&
     (profile.modelKey === model.id || (model.choices || []).some((choice) => choice.id === profile.modelKey))
   );
+}
+
+function configuredEffort(profile, model) {
+  if (!profileBelongsToModel(profile, model)) return null;
+  const choices = supportedEfforts(model).filter((choice) =>
+    choice.modelKey === profile.modelKey || model.id === profile.modelKey
+  );
+  return choices.find((choice) => choice.config === profile.reasoningEffort) ||
+    (profile.reasoningEffort === 'extra_high' ? choices.find((choice) => choice.config === 'max') : null) || null;
 }
 
 function isPreferredDefaultModel(model) {
@@ -152,13 +164,17 @@ function renderEfforts() {
     select.append(option);
   }
   if (profileBelongsToModel(currentProfile, selectedModel)) {
-    let matching = [...select.options].find((option) => option.value === currentProfile.reasoningEffort);
-    // Legacy saved Extra High profiles remain usable when the current picker exposes the same
-    // lane as Max. Prefer the exact legacy xhigh option whenever the provider still offers it.
-    if (!matching && currentProfile.reasoningEffort === 'extra_high') {
-      matching = [...select.options].find((option) => option.value === 'max');
+    const matching = configuredEffort(currentProfile, selectedModel);
+    if (matching) select.value = matching.config;
+    else {
+      // A stale saved profile must not make the UI look as if a replacement was selected.
+      const placeholder = document.createElement('option');
+      placeholder.value = '';
+      placeholder.textContent = 'Choose an available effort';
+      placeholder.disabled = true;
+      select.prepend(placeholder);
+      select.value = '';
     }
-    if (matching) select.value = matching.value;
   } else if (isPreferredDefaultModel(selectedModel)) {
     const preferred = [...select.options].find((option) => option.value === DEFAULT_WORKER_EFFORT);
     if (preferred) select.value = preferred.value;
@@ -189,7 +205,9 @@ function renderCatalog() {
   const preferredDefault = usable.find(isPreferredDefaultModel);
   const selected = configured || preferredDefault || usable[0];
   if (selected) select.value = selected.id;
-  $('catalogStatus').textContent = `${usable.length} model${usable.length === 1 ? '' : 's'} available`;
+  $('catalogStatus').textContent = currentProfile && !configuredEffort(currentProfile, configured)
+    ? 'Saved profile not confirmed by this catalog. Choose an available model and effort, then Save.'
+    : `${usable.length} model${usable.length === 1 ? '' : 's'} available`;
   renderEfforts();
 }
 

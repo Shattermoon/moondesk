@@ -12,6 +12,8 @@
   const pendingProviderCorrelations = new Map();
   let providerCorrelationTimer = null;
   let workerLaunchResetGeneration = 0;
+  // Only this isolated content-script instance may authorize a fallback for a specific launch.
+  let preparedFallback = null;
 
   function validProviderCorrelation(value) {
     if (!value || typeof value !== 'object') return null;
@@ -170,6 +172,8 @@
     if (!commandId || !launchToken || !placement || !launch?.taskMarker || !launch?.openingMessage || !launch?.executionProfile) {
       return { state: 'failed', reason: 'invalid_launch_payload' };
     }
+    preparedFallback = null;
+    const draftRevision = DOM.draftInteractionRevision?.();
     const existingThread = launch.openMode === 'existing_thread';
     const workerConversation = existingThread ? DOM.conversationIdFromPath() : null;
     const targetProjectId = existingThread ? (DOM.projectIdFromPath() || null) : null;
@@ -239,12 +243,25 @@
         ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'pro'].includes(value)
       ))].sort().join(',') || 'none'
       : 'unknown';
-    const modelSelected = await DOM.selectModelSettings(launch.executionProfile, (code, detail) => {
+    const selectModel = () => DOM.selectModelSettings(launch.executionProfile, (code, detail) => {
       if (typeof code === 'string' && /^[a-z_]{1,64}$/.test(code)) modelFailure = code;
       if (code === 'effort_unavailable' && detail) {
         modelFailureDetail = `:available=${effortList(detail.availableEfforts)};disabled=${effortList(detail.unavailableEfforts)}`;
       }
-    }, stillOnTarget);
+    }, stillOnTarget, (selection) => {
+      if (stillOnTarget() && launch.executionProfile.reasoningEffort === 'extra_high' &&
+          selection?.model === launch.executionProfile.modelKey && selection.reasoningEffort === 'high') {
+        preparedFallback = { commandId, launchToken, taskMarker: launch.taskMarker, selection };
+      }
+    });
+    let modelSelected = await selectModel();
+    // One bounded retry when native closure reverted an otherwise confirmed pair.
+    // This occurs before prompt insertion, and never retries Send.
+    if (!modelSelected && modelFailure === 'selection_changed_after_close' && stillOnTarget()) {
+      modelFailure = 'selection_unconfirmed';
+      modelFailureDetail = '';
+      modelSelected = await selectModel();
+    }
     if (!modelSelected) {
       return { state: 'failed', reason: `model_or_effort_unconfirmed:${modelFailure}${modelFailureDetail}` };
     }
@@ -260,7 +277,7 @@
     // selectModelSettings already requires an account-evaluated exact choice and confirmed picker
     // closure. Do not make Send depend on a second independent picker traversal. When the closed
     // native trigger exposes the route-stamped selection, retain it as diagnostic evidence only.
-    const selection = DOM.visibleModelSelection?.(launch.executionProfile) || null;
+    const selection = preparedFallback?.selection || DOM.visibleModelSelection?.(launch.executionProfile) || null;
     if (DOM.taskMarkerPresent(launch.taskMarker)) {
       const evidence = DOM.workerEvidence(launch.taskMarker);
       return {
@@ -271,8 +288,13 @@
         evidence
       };
     }
-    if (!DOM.preparedPromptMatches?.(launch.openingMessage) && !DOM.insertPrompt(launch.openingMessage)) {
-      return { state: 'failed', reason: 'prompt_insert_unconfirmed' };
+    let insertionFailure = 'unconfirmed';
+    if (!(await DOM.insertPrompt(launch.openingMessage, {
+      accountFingerprint: message.accountFingerprint,
+      stillCurrent: () => stillOnTarget() && DOM.draftInteractionRevision?.() === draftRevision,
+      failure: reason => { insertionFailure = reason; }
+    }))) {
+      return { state: 'failed', reason: 'prompt_insert_unconfirmed:' + insertionFailure };
     }
     return {
       state: 'ready',
@@ -304,14 +326,23 @@
     if (!stillOnPreparedTarget()) {
       return { state: 'failed', reason: 'prepared_launch_target_changed' };
     }
-    const selection = await DOM.selectedModelAndEffort(launch.executionProfile);
-    if (!selection || !stillOnPreparedTarget()) {
+    const fallback = preparedFallback &&
+      preparedFallback.commandId === commandId && preparedFallback.launchToken === launchToken &&
+      preparedFallback.taskMarker === launch.taskMarker &&
+      launch.executionProfile.reasoningEffort === 'extra_high' &&
+      preparedFallback.selection.model === launch.executionProfile.modelKey
+      ? preparedFallback.selection : null;
+    const profile = fallback ? { modelKey: fallback.model, reasoningEffort: 'high' } : launch.executionProfile;
+    const selection = await DOM.selectedModelAndEffort(profile);
+    if (!selection || (fallback && (selection.model !== fallback.model || selection.reasoningEffort !== 'high')) ||
+        !stillOnPreparedTarget()) {
       return {
         state: 'failed',
         reason: stillOnPreparedTarget() ? 'model_or_effort_unconfirmed_before_send' : 'prepared_launch_target_changed'
       };
     }
-    return DOM.commitSendOnce(launch.openingMessage, launch.taskMarker, stillOnPreparedTarget);
+    const result = await DOM.commitSendOnce(launch.openingMessage, launch.taskMarker, stillOnPreparedTarget);
+    return fallback ? { ...result, selection } : result;
   }
 
   async function reconcileWorker(message) {
@@ -444,6 +475,7 @@
     ) {
       return { state: 'failed', reason: 'worker_recovery_task_changed' };
     }
+    const draftRevision = DOM.draftInteractionRevision?.();
     const stillCurrent = () => DOM.conversationIdFromPath() === expectedConversationId;
     if (!stillCurrent()) {
       return { state: 'failed', reason: 'worker_recovery_target_changed' };
@@ -475,11 +507,16 @@
       return { state: 'failed', reason: 'worker_recovery_composer_not_ready', evidence: recoveryEvidence(marker) };
     }
     const ready = recoveryEvidence(marker);
-    if (!ready.composerEmpty) {
-      return { state: 'superseded', reason: 'worker_recovery_existing_draft', evidence: ready };
-    }
-    if (!DOM.insertPrompt(prompt)) {
-      return { state: 'failed', reason: 'worker_recovery_prompt_insert_unconfirmed', evidence: ready };
+    let insertionFailure = 'unconfirmed';
+    if (!(await DOM.insertPrompt(prompt, {
+      accountFingerprint: message.accountFingerprint,
+      stillCurrent: () => stillCurrent() && DOM.draftInteractionRevision?.() === draftRevision,
+      failure: reason => { insertionFailure = reason; }
+    }))) {
+      if (['existing_draft', 'composer_attachments', 'composer_user_interaction', 'composer_changed'].includes(insertionFailure.split(':')[0])) {
+        return { state: 'superseded', reason: 'worker_recovery_existing_draft', evidence: ready };
+      }
+      return { state: 'failed', reason: 'worker_recovery_prompt_insert_unconfirmed:' + insertionFailure, evidence: ready };
     }
     const committed = await DOM.commitSendOnce(prompt, marker, stillCurrent);
     if (committed?.state !== 'committed') {
@@ -548,6 +585,7 @@
     }
     if (message.type === 'MOONDESK_CLEAR_WORKER_LAUNCHES') {
       workerLaunchResetGeneration += 1;
+      preparedFallback = null;
       try { sessionStorage.removeItem(LAUNCH_SESSION_KEY); } catch {}
       pendingProviderCorrelations.clear();
       if (providerCorrelationTimer) clearInterval(providerCorrelationTimer);

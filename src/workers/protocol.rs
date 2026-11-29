@@ -462,6 +462,11 @@ pub async fn handle(
     launch_context: WorkerLaunchContext<'_>,
 ) -> Result<Value, String> {
     let worker_target_count = launch_context.worker_target_count;
+    let connector = if launch_context.local_ide_core {
+        prompt::WorkerConnector::Generalized
+    } else {
+        prompt::WorkerConnector::Workspace
+    };
     let action = required_string(arguments, "action")?;
     match action {
         "spawn" => {
@@ -506,6 +511,7 @@ pub async fn handle(
                 &assignment,
                 &receipt,
                 claim_operation_id,
+                connector,
             );
             let (target_client_id, anchor_context) = launch_context
                 .anchor_route
@@ -697,6 +703,7 @@ pub async fn handle(
                 &receipt.display_id,
                 &receipt.worker_id,
                 &receipt.task_id,
+                connector,
             );
             let dedupe_key = format!("worker:{}:task:{}", receipt.worker_id, receipt.task_id);
             let launch = match launch_context
@@ -2111,6 +2118,18 @@ mod tests {
             .next()
             .expect("reuse command remains");
         assert_eq!(command.target_client_id.as_deref(), Some("extension-a"));
+        assert!(
+            command
+                .launch
+                .opening_message
+                .contains("Use the existing MoonDesk workspace connector")
+        );
+        assert!(
+            !command
+                .launch
+                .opening_message
+                .contains("generalized MoonDesk Worker connector")
+        );
         assert_eq!(
             command
                 .anchor_context

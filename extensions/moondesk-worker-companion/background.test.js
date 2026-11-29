@@ -199,6 +199,154 @@ async function flushMicrotasks() {
   await new Promise((resolve) => setImmediate(resolve));
 }
 
+test('owned-draft journal serializes concurrent workers and keeps only bounded, current fingerprints', async () => {
+  const key = 'moondesk-owned-drafts-v1';
+  const account = 'a'.repeat(64);
+  const scope = account + ':fresh';
+  const expired = { scope, digest: 'e'.repeat(64), at: Date.now() - 8 * 24 * 60 * 60 * 1000 };
+  const bg = loadBackground({ initialStored: { [key]: [expired] } });
+  const sender = { tab: { id: 1, url: 'https://chatgpt.com/' }, frameId: 0, url: 'https://chatgpt.com/' };
+  const record = digest => bg.dispatchRuntimeMessage({ type: 'MOONDESK_RECORD_OWNED_DRAFT', scope, digest, epoch: '11111111-2222-4333-8444-555555555555' }, sender);
+  const digests = Array.from({ length: 52 }, (_, i) => i.toString(16).padStart(64, '0'));
+  const responses = await Promise.all(digests.map(record));
+  assert.ok(responses.every(response => response.ok && response.result === true));
+  const stored = await bg.evaluate("chrome.storage.local.get('moondesk-owned-drafts-v1')");
+  assert.equal(stored[key].length, 48);
+  assert.deepEqual(Array.from(stored[key], entry => entry.digest), digests.slice(-48));
+  assert.ok(stored[key].every(entry => entry.scope === scope));
+  await record(digests[4]);
+  const updated = await bg.evaluate("chrome.storage.local.get('moondesk-owned-drafts-v1')");
+  assert.equal(updated[key].length, 48);
+  assert.equal(updated[key].at(-1).digest, digests[4]);
+});
+
+test('owned-draft journal rejects foreign routes, subframes, malformed digests and non-ChatGPT pages', async () => {
+  const bg = loadBackground();
+  const scope = 'a'.repeat(64) + ':fresh';
+  const sender = { tab: { id: 1 }, frameId: 0, url: 'https://chatgpt.com/' };
+  const message = { type: 'MOONDESK_RECORD_OWNED_DRAFT', scope, digest: 'b'.repeat(64), epoch: '11111111-2222-4333-8444-555555555555' };
+  for (const [value, from] of [
+    [message, { ...sender, url: 'https://example.com/' }],
+    [message, { ...sender, url: 'https://chatgpt.com/c/11111111-2222-3333-4444-555555555555' }],
+    [message, { ...sender, frameId: 1 }],
+    [{ ...message, digest: 'not-a-digest' }, sender]
+  ]) {
+    const response = await bg.dispatchRuntimeMessage(value, from);
+    assert.equal(response.ok, false);
+  }
+  const stored = await bg.evaluate("chrome.storage.local.get('moondesk-owned-drafts-v1')");
+  assert.equal(stored['moondesk-owned-drafts-v1'], undefined);
+});
+
+test('owned-draft journal accepts normal existing conversation sender', async () => {
+  const bg = loadBackground();
+  const id = '11111111-2222-3333-4444-555555555555';
+  const url = 'https://chatgpt.com/c/' + id;
+  const response = await bg.dispatchRuntimeMessage({
+    type: 'MOONDESK_RECORD_OWNED_DRAFT', scope: 'a'.repeat(64) + ':' + id, digest: 'b'.repeat(64), epoch: '11111111-2222-4333-8444-555555555555'
+  }, { tab: { id: 1, url }, frameId: 0, url, documentLifecycle: 'active' });
+  assert.equal(response.ok, true);
+  assert.equal(response.result, true);
+});
+
+test('owned-draft journal reconciles stale SPA sender route only with independent live tab and document proof', async () => {
+  const id = '11111111-2222-3333-4444-555555555555';
+  const url = 'https://chatgpt.com/c/' + id;
+  const documentId = 'active-worker-document';
+  const message = {
+    type: 'MOONDESK_RECORD_OWNED_DRAFT', scope: 'a'.repeat(64) + ':' + id, digest: 'b'.repeat(64), epoch: '11111111-2222-4333-8444-555555555555'
+  };
+  const sender = {
+    tab: { id: 1, url }, frameId: 0, url: 'https://chatgpt.com/', documentId, documentLifecycle: 'active'
+  };
+  const bg = loadBackground({
+    existingTabs: { 1: { id: 1, url } },
+    scriptingExecuteImpl: options => {
+      assert.equal(options.target.tabId, 1);
+      assert.equal(options.target.frameIds.length, 1);
+      assert.equal(options.target.frameIds[0], 0);
+      return [{ frameId: 0, documentId, result: url }];
+    }
+  });
+  const response = await bg.dispatchRuntimeMessage(message, sender);
+  assert.equal(response.ok, true);
+  assert.equal(response.result.recorded, true);
+  assert.equal(response.result.routeReconciled, true);
+  const stored = await bg.evaluate("chrome.storage.local.get('moondesk-owned-drafts-v1')");
+  assert.equal(stored['moondesk-owned-drafts-v1'][0].scope, message.scope);
+
+  // The same stale metadata is not sufficient when the current document differs.
+  const invalid = loadBackground({
+    existingTabs: { 1: { id: 1, url } },
+    scriptingExecuteImpl: () => [{ frameId: 0, documentId: 'replacement-document', result: url }]
+  });
+  const rejected = await invalid.dispatchRuntimeMessage(message, sender);
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.error, 'draft_document_route_mismatch');
+  const missing = await invalid.evaluate("chrome.storage.local.get('moondesk-owned-drafts-v1')");
+  assert.equal(missing['moondesk-owned-drafts-v1'], undefined);
+
+  const foreign = loadBackground({ existingTabs: { 1: { id: 1, url: 'https://chatgpt.com/' } } });
+  assert.equal((await foreign.dispatchRuntimeMessage(message, sender)).error, 'draft_tab_route_mismatch');
+  assert.equal((await bg.dispatchRuntimeMessage(message, { ...sender, documentLifecycle: 'cached' })).error, 'draft_sender_inactive');
+  assert.equal((await bg.dispatchRuntimeMessage(message, { ...sender, documentId: undefined })).error, 'draft_scope_unconfirmed');
+});
+
+test('revocation cannot overtake RECORD during asynchronous SPA document validation', async () => {
+  const key = 'moondesk-owned-drafts-v1';
+  const route = '11111111-2222-3333-4444-555555555555';
+  const url = 'https://chatgpt.com/c/' + route;
+  const documentId = 'active-document';
+  let releaseProbe, enteredProbe;
+  const entered = new Promise(resolve => { enteredProbe = resolve; });
+  const gate = new Promise(resolve => { releaseProbe = resolve; });
+  const bg = loadBackground({
+    existingTabs: { 1: { id: 1, url } },
+    scriptingExecuteImpl: async () => {
+      enteredProbe();
+      await gate;
+      return [{ frameId: 0, documentId, result: url }];
+    }
+  });
+  const sender = { tab: { id: 1, url }, frameId: 0, url: 'https://chatgpt.com/',
+    documentId, documentLifecycle: 'active' };
+  const message = {
+    type: 'MOONDESK_RECORD_OWNED_DRAFT', scope: 'a'.repeat(64) + ':' + route,
+    digest: 'b'.repeat(64), epoch: '11111111-2222-4333-8444-555555555555'
+  };
+  const record = bg.dispatchRuntimeMessage(message, sender);
+  await entered;
+  let revoked = false;
+  const revoke = bg.dispatchRuntimeMessage({ type: 'MOONDESK_REVOKE_DRAFT_ROUTE', route }, sender)
+    .then(result => { revoked = true; return result; });
+  await flushMicrotasks();
+  assert.equal(revoked, false);
+  releaseProbe();
+  assert.equal((await record).ok, true);
+  assert.equal((await revoke).ok, true);
+  const stored = await bg.evaluate("chrome.storage.local.get('moondesk-owned-drafts-v1')");
+  assert.equal(stored[key].length, 0);
+});
+
+test('route revocation removes only the target route, across accounts, even with stale sender metadata', async () => {
+  const key = 'moondesk-owned-drafts-v1';
+  const route = '11111111-2222-3333-4444-555555555555';
+  const epoch = '11111111-2222-4333-8444-555555555555';
+  const entries = ['a'.repeat(64) + ':' + route, 'b'.repeat(64) + ':' + route, 'a'.repeat(64) + ':fresh']
+    .map(scope => ({ scope, digest: 'c'.repeat(64), epoch, at: Date.now() }));
+  const bg = loadBackground({ initialStored: { [key]: entries } });
+  const sender = { tab: { id: 1, url: 'https://chatgpt.com/c/' + route },
+    url: 'https://chatgpt.com/', frameId: 0, documentLifecycle: 'active' };
+  assert.equal((await bg.dispatchRuntimeMessage({ type: 'MOONDESK_REVOKE_DRAFT_ROUTE', route }, sender)).ok, true);
+  const stored = await bg.evaluate("chrome.storage.local.get('moondesk-owned-drafts-v1')");
+  assert.equal(stored[key].length, 1);
+  assert.equal(stored[key][0].scope, entries[2].scope);
+  assert.equal((await bg.dispatchRuntimeMessage({ type: 'MOONDESK_REVOKE_DRAFT_ROUTE', route: 'fresh' },
+    { ...sender, url: 'https://example.com/' })).ok, false);
+  assert.equal((await bg.dispatchRuntimeMessage({ type: 'MOONDESK_REVOKE_DRAFT_ROUTE', route: 'fresh' },
+    { ...sender, frameId: 1 })).ok, false);
+});
+
 test('companion HTTP paths used by the extension match server route constants', () => {
   const routes = [...serverSource.matchAll(/pub const (COMPANION_[A-Z_]+_ROUTE): &str = "([^"]+)";/g)]
     .map(([, name, route]) => ({ name, route }))
@@ -1079,7 +1227,7 @@ test('bridge discovery prefers an exact runtime match over another MoonDesk vers
             app: 'moondesk-worker-companion',
             appVersion: manifest.version,
             protocolVersion: 2,
-            companionRuntimeRevision: 24
+            companionRuntimeRevision: 26
           };
         }
       };
@@ -1107,7 +1255,7 @@ test('bridge discovery prefers an exact runtime match over another MoonDesk vers
 
   const { evaluate, runtimeReloads } = loadBackground({ fetchImpl });
   const hello = await evaluate('discoverBridge(freshState())');
-  assert.equal(hello.companionRuntimeRevision, 24);
+  assert.equal(hello.companionRuntimeRevision, 26);
   assert.equal(runtimeReloads.length, 0);
 });
 
@@ -1220,7 +1368,7 @@ test('compatible bridge clears the one-shot runtime reload marker for a future m
             app: 'moondesk-worker-companion',
             appVersion: manifest.version,
             protocolVersion: 2,
-            companionRuntimeRevision: 24
+            companionRuntimeRevision: 26
           };
         }
       };
@@ -1233,7 +1381,7 @@ test('compatible bridge clears the one-shot runtime reload marker for a future m
   });
 
   const hello = await evaluate('discoverBridge(freshState())');
-  assert.equal(hello.companionRuntimeRevision, 24);
+  assert.equal(hello.companionRuntimeRevision, 26);
   const stored = await evaluate(`chrome.storage.local.get('${reloadKey}')`);
   assert.equal(stored[reloadKey], undefined);
 });
@@ -1251,7 +1399,7 @@ test('automatic pairing proves the extension was loaded from the MoonDesk-prepar
             app: 'moondesk-worker-companion',
             appVersion: manifest.version,
             protocolVersion: 2,
-            companionRuntimeRevision: 24
+            companionRuntimeRevision: 26
           };
         }
       };
@@ -1293,7 +1441,7 @@ test('source and release-ZIP installs without a bootstrap capability expose Manu
         app: 'moondesk-worker-companion',
         appVersion: manifest.version,
         protocolVersion: 2,
-        companionRuntimeRevision: 24
+        companionRuntimeRevision: 26
       };
       return {
         ok: true,
@@ -1414,7 +1562,7 @@ test('release version mismatch reloads the unpacked companion even when protocol
             app: 'moondesk-worker-companion',
             appVersion: '0.13.0',
             protocolVersion: 2,
-            companionRuntimeRevision: 24
+            companionRuntimeRevision: 26
           };
         }
       };
@@ -2654,7 +2802,7 @@ test('isolated model readback fails closed when only an adjacent reasoning effor
   };
   const context = vm.createContext({
     window: pageWindow,
-    document: { querySelector() { return null; }, querySelectorAll() { return []; } },
+    document: { addEventListener() {}, querySelector() { return null; }, querySelectorAll() { return []; } },
     location: { origin: 'https://chatgpt.com', pathname: '/' },
     crypto: webcrypto,
     URL,
@@ -2707,7 +2855,7 @@ test('isolated model readback accepts a legacy Extra High profile when the curre
   };
   const context = vm.createContext({
     window: pageWindow,
-    document: { querySelector() { return null; }, querySelectorAll() { return []; } },
+    document: { addEventListener() {}, querySelector() { return null; }, querySelectorAll() { return []; } },
     location: { origin: 'https://chatgpt.com', pathname: '/' },
     crypto: webcrypto,
     URL,
@@ -2763,7 +2911,7 @@ test('legacy GPT-5.6 Sol default resolves to ChatGPT live gpt-5-6-thinking execu
   };
   const context = vm.createContext({
     window: pageWindow,
-    document: { querySelector() { return null; }, querySelectorAll() { return []; } },
+    document: { addEventListener() {}, querySelector() { return null; }, querySelectorAll() { return []; } },
     location: { origin: 'https://chatgpt.com', pathname: '/' },
     crypto: webcrypto,
     URL,
@@ -2830,7 +2978,7 @@ test('model selection reuses an already confirmed exact model and effort without
   const context = vm.createContext({
     window: pageWindow,
     // No createElement: the test fails immediately if selection tries to open the native picker.
-    document: { querySelector() { return null; }, querySelectorAll() { return []; } },
+    document: { addEventListener() {}, querySelector() { return null; }, querySelectorAll() { return []; } },
     location: { origin: 'https://chatgpt.com', pathname: '/' },
     crypto: webcrypto,
     URL,
@@ -2881,7 +3029,7 @@ test('legacy GPT-5.6 Sol compatibility never admits the separate Pro execution i
   };
   const context = vm.createContext({
     window: pageWindow,
-    document: { querySelector() { return null; }, querySelectorAll() { return []; } },
+    document: { addEventListener() {}, querySelector() { return null; }, querySelectorAll() { return []; } },
     location: { origin: 'https://chatgpt.com', pathname: '/' },
     crypto: webcrypto,
     URL,

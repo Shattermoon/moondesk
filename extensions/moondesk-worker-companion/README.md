@@ -16,6 +16,7 @@ It intentionally owns only a small surface:
 - create every fresh worker as an ordinary ChatGPT conversation, regardless of the Core's Project membership;
 - select and read back the requested model + reasoning effort;
 - insert the worker bootstrap and click Send once;
+- recover restored application-owned worker drafts using a bounded account- and conversation-scoped fingerprint journal; preserve unknown drafts, user edits and attachments, and never retry an uncertain Send;
 - reconcile ambiguous sends by looking for the durable task marker, never by blindly clicking Send again;
 - never expose failed worker launches as delayed manual replay buttons; proven pre-Send fresh-launch failures automatically free their worker slot, while failed durable-worker wakes return that worker to idle;
 - provide an explicit **Clear workers** reset for the current Core that removes idle/retired and proven pre-Send-failed MoonDesk worker history/bindings without deleting ChatGPT conversations, while refusing active or ambiguous work.
@@ -42,5 +43,17 @@ The user-browser CDP executor and isolated-world page helper include portions de
 Workers V1 deliberately keeps fresh placement simple: every fresh worker starts as an ordinary ChatGPT conversation, even when the Core is inside a ChatGPT Project. Core Project metadata is used only for exact Core routing/diagnostics; MoonDesk never clones the Core conversation as a worker bootstrap. Later tasks for the same durable worker reuse its exact confirmed worker conversation, including legacy worker conversations that were previously created inside a Project.
 
 Multiple Chromium browser installations can remain paired at once. Fresh workers are routed to the browser that positively observes the exact Core conversation; once a worker thread exists, reuse stays pinned to the browser that owns that exact worker thread unless a safe recovery path is established. A running worker whose tab is closed remains running with `attachmentState: detached`; MoonDesk does not automatically declare it idle from silence alone because Workers V1 does not yet carry the turn/request-level provenance needed to distinguish a late old-turn call from a new assignment safely.
+
+### Draft recovery and validation
+
+The Companion keeps at most 48 SHA-256 ownership receipts for seven days in its own browser-profile storage. Receipts contain an account fingerprint, a fresh-chat or exact-conversation scope, a prompt fingerprint, an ownership epoch and a timestamp, not the raw prompt. Recovery requires a matching receipt and epoch, an unchanged editor and no attachments; one recognized Markdown escape layer can be reversed for matching without collapsing whitespace. Trusted user interaction invalidates receipts for that route across tabs (conservatively across accounts in the same browser profile), with a persistent page-storage epoch as a deny-only fence against delayed revocation. The page-storage value alone never grants ownership. Unrecognized or expired drafts, legacy receipts without an epoch, and drafts whose page storage was cleared remain protected and may require manual review.
+
+For a native Chromium regression smoke using an isolated profile and a synthetic local composer:
+
+```powershell
+node extensions/moondesk-worker-companion/prompt-insert-browser-smoke.js "C:/Program Files/Google/Chrome/Application/chrome.exe"
+```
+
+This checks browser-native insertion, restored draft replacement after navigation, attachment and foreign-draft preservation, trusted edits and one Send click. It does not replace signed-in worker lifecycle validation.
 
 Workers remain experimental until the signed-in normal-chat connector/tool-context and multi-browser browser-E2E matrix pass.

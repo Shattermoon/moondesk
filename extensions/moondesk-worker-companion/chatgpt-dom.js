@@ -1054,22 +1054,32 @@
   }
 
   // Read authored line breaks independently of background-tab layout.
-  function authoredComposerText(box) {
-    if (!box?.childNodes) return composerText(box);
+  function authoredComposerText(box, preserveWhitespace = false) {
+    if (!box?.childNodes) {
+      const text = typeof box?.innerText === 'string' ? box.innerText : box?.textContent || '';
+      return preserveWhitespace ? text : text.trim();
+    }
     const blocks = /^(P|DIV|LI|PRE|BLOCKQUOTE|H[1-6])$/;
     const read = (node) => {
-      if (node.nodeType === 3) return node.nodeValue || '';
-      if (/^(STYLE|SCRIPT|NOSCRIPT|TEMPLATE)$/.test(node.nodeName)) return '';
-      if (node.nodeName === 'BR') return '\n';
-      let result = '';
+      if (node.nodeType === 3) return { text: node.nodeValue || '', synthetic: false };
+      if (/^(STYLE|SCRIPT|NOSCRIPT|TEMPLATE)$/.test(node.nodeName)) return { text: '', synthetic: false };
+      if (node.nodeName === 'BR') return { text: '\n', synthetic: false };
+      let text = '', synthetic = false;
       for (const child of node.childNodes || []) {
-        if (blocks.test(child.nodeName) && result && !result.endsWith('\n')) result += '\n';
-        result += read(child);
-        if (blocks.test(child.nodeName) && !result.endsWith('\n')) result += '\n';
+        if (blocks.test(child.nodeName) && text && !text.endsWith('\n')) {
+          text += '\n'; synthetic = true;
+        }
+        const next = read(child);
+        if (next.text) { text += next.text; synthetic = next.synthetic; }
+        if (blocks.test(child.nodeName) && !text.endsWith('\n')) {
+          text += '\n'; synthetic = true;
+        }
       }
-      return result;
+      return { text, synthetic };
     };
-    return read(box).trim();
+    const { text, synthetic } = read(box);
+    // Only discard the boundary break introduced by this DOM traversal, not authored spaces.
+    return preserveWhitespace ? (synthetic ? text.slice(0, -1) : text) : text.trim();
   }
 
   function promptMatches(box, value) {
@@ -1087,13 +1097,265 @@
     );
   }
 
-  function insertPrompt(value) {
+  // Persist only bounded fingerprints of verified native insertions, never task text or claim tokens.
+  // A fresh-chat draft may be restored in another tab. Existing threads have their own scope.
+  const DRAFT_JOURNAL = 'moondesk-owned-drafts-v1';
+  const DRAFT_TTL = 7 * 24 * 60 * 60 * 1000;
+  const DRAFT_LIMIT = 48;
+  const touchedRoutes = new Set();
+  let preparedDraft = null;
+  let pendingDraft = null;
+  let retainedDraft = null;
+  let draftRevision = 0;
+  const draftInteractionRevision = () => draftRevision;
+  let nativeEditing = false;
+  const draftRoute = () => location.pathname;
+  const ownershipRoute = () => conversationIdFromPath()?.toLowerCase() ||
+    (location.pathname === '/' ? 'fresh' : null);
+  // This page-storage value is only a denial fence, never proof of ownership.
+  // Rotate synchronously on takeover so a reload cannot race the background
+  // revocation. Missing/cleared storage never revives an old journal entry.
+  const draftEpochKey = route => 'moondesk-owned-draft-epoch-v1:' + route;
+  function draftEpoch(route, rotate = false) {
+    if (!route) return null;
+    try {
+      const key = draftEpochKey(route);
+      let epoch = localStorage.getItem(key);
+      if (rotate || !/^[a-f0-9-]{36}$/i.test(epoch || '')) {
+        epoch = crypto.randomUUID();
+        localStorage.setItem(key, epoch);
+      }
+      return localStorage.getItem(key) === epoch ? epoch : null;
+    } catch { return null; }
+  }
+  const draftScope = (account) => /^[a-f0-9]{64}$/i.test(account || '')
+    ? account.toLowerCase() + ':' + (conversationIdFromPath() || (location.pathname === '/' ? 'fresh' : 'unsupported'))
+    : null;
+  const exactDraft = (box) => {
+    const text = authoredComposerText(box, true).replace(/\r\n/g, '\n');
+    return text.trim() ? text : '';
+  };
+
+  function hasComposerAttachments(box = composer()) {
+    const form = box?.closest('form');
+    if (!form) return true;
+    // Upload tiles may be siblings of the editor. Treat unknown rich content as foreign.
+    const host = form.parentElement || form;
+    const selector = '[data-composer-attachments], [data-inline-file-uploading], [role="progressbar"], ' +
+      '[data-testid="file-attachment"], [data-testid*="attachment-preview" i], [data-testid*="file-preview" i], ' +
+      '[data-testid*="remove-file" i], [data-testid*="remove-attachment" i], ' +
+      '[role="group"][aria-label]:has([data-default-action="true"] button), ' +
+      'button[aria-label^="Remove file" i], button[aria-label^="Remove attachment" i], ' +
+      'button[aria-label^="Remove image" i]';
+    return [...host.querySelectorAll(selector)].some(node =>
+      renderedComposerNode(node) && (!node.matches('[data-composer-attachments]') || node.childElementCount > 0)
+    ) || [...host.querySelectorAll('input[type="file"]')].some(node => node.files?.length) ||
+      Boolean(box.querySelector('[contenteditable="false"], img, video, [data-type="mention"]'));
+  }
+
+  for (const event of ['beforeinput', 'input', 'change', 'keydown', 'paste', 'drop', 'pointerdown']) {
+    document.addEventListener(event, (e) => {
+      if (!e.isTrusted || (nativeEditing && (event === 'beforeinput' || event === 'input'))) return;
+      const box = composer();
+      const form = box?.closest('form');
+      if (box && (box.contains(e.target) || (form && form.contains(e.target) &&
+          ['change', 'paste', 'drop'].includes(event)))) {
+        touchedRoutes.add(draftRoute());
+        draftRevision++;
+        const receipt = pendingDraft || preparedDraft || retainedDraft;
+        pendingDraft = null;
+        preparedDraft = null;
+        retainedDraft = null;
+        const route = ownershipRoute();
+        if (route) {
+          // Revoke even a restored draft whose receipt lives only in storage.
+          // Route-wide invalidation is deliberately conservative across accounts.
+          draftEpoch(route, true);
+          void chrome.runtime.sendMessage({ type: 'MOONDESK_REVOKE_DRAFT_ROUTE', route }).catch(() => {});
+        }
+        if (receipt?.route === draftRoute()) {
+          for (const digest of receipt.digests) {
+            void chrome.runtime.sendMessage({ type: 'MOONDESK_FORGET_OWNED_DRAFT',
+              scope: receipt.scope, digest }).catch(() => {});
+          }
+        }
+      }
+    }, true);
+  }
+
+  async function draftDigest(text) {
+    const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+    return Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  // The provider can restore literal prompts with one layer of Markdown escapes.
+  // Do not collapse whitespace or strip arbitrary characters: only the known
+  // escape pairs, and only when the resulting bytes match a prior exact receipt.
+  function restoredMarkdownText(text) {
+    return text.replace(/\\([!-/:-@[-`{-~]|\n)/g, '$1');
+  }
+
+  async function readDraftJournal() {
+    const saved = (await chrome.storage.local.get(DRAFT_JOURNAL))[DRAFT_JOURNAL];
+    return (Array.isArray(saved) ? saved : []).filter(entry =>
+      entry && typeof entry.scope === 'string' && /^[a-f0-9]{64}$/.test(entry.digest || '') &&
+      Number.isFinite(entry.at) && entry.at <= Date.now() && Date.now() - entry.at < DRAFT_TTL
+    ).slice(-DRAFT_LIMIT);
+  }
+
+  // Compare against the original authorized prompt using the same whitespace
+  // equivalence as native insertion verification, not a transient DOM snapshot.
+  // This is only valid for a draft we just inserted/verified under an unchanged
+  // interaction revision. Existing draft ownership still requires exact receipts.
+  function preparedDraftCurrent(value) {
     const box = composer();
-    if (!visible(box) || generating() || composerText(box) || authoredComposerText(box) || typeof value !== 'string' || !value) return false;
+    if (!preparedDraft || preparedDraft.route !== draftRoute() ||
+        preparedDraft.revision !== draftRevision || preparedDraft.expected !== value ||
+        draftEpoch(preparedDraft.scope.slice(65)) !== preparedDraft.epoch ||
+        !box?.isConnected || hasComposerAttachments(box) ||
+        !preparedPromptMatches(value)) return false;
+    if (exactDraft(box) !== preparedDraft.initialText) preparedDraft.representationChanged = true;
+    if (box !== preparedDraft.box) {
+      if (preparedDraft.rebound) return false;
+      preparedDraft.box = box;
+      preparedDraft.rebound = true;
+    }
+    return true;
+  }
+
+  async function insertPrompt(value, { accountFingerprint, stillCurrent = () => true, failure = () => {} } = {}) {
+    const reject = reason => { failure(reason); return false; };
+    const box = composer(), route = draftRoute(), scope = draftScope(accountFingerprint), revision = draftRevision;
+    if (!visible(box) || !composerWritable() || generating() || typeof value !== 'string' || !value) return reject('composer_not_ready');
+    if (!scope || scope.endsWith(':unsupported')) return reject('draft_scope_unconfirmed');
+    if (!stillCurrent()) return reject('composer_user_interaction');
+    if (hasComposerAttachments(box)) return reject('composer_attachments');
+    const epoch = draftEpoch(scope.slice(65));
+    if (!epoch) return reject('draft_ownership_unconfirmed:epoch');
+    const existing = exactDraft(box);
+    if (existing && touchedRoutes.has(route)) return reject('composer_user_interaction');
+    if (!existing && composerText(box)) return reject('composer_text_ambiguous');
+    const sameRoute = () => draftRoute() === route && revision === draftRevision && draftEpoch(scope.slice(65)) === epoch;
+    const changeReason = () => {
+      if (draftRoute() !== route) return 'route_changed';
+      if (revision !== draftRevision || draftEpoch(scope.slice(65)) !== epoch) return 'trusted_interaction';
+      if (!stillCurrent()) return 'launch_authority_lost';
+      const current = composer();
+      if (!current?.isConnected) return 'editor_missing';
+      if (!box.isConnected || current !== box) return 'editor_replaced';
+      if (!composerWritable()) return 'editor_readonly';
+      if (generating()) return 'generating';
+      if (hasComposerAttachments(box)) return 'attachments_present';
+      if (exactDraft(box) !== existing || (!existing && composerText(box))) return 'text_changed';
+      return null;
+    };
+    let receipt;
+    let journalStage = 'read';
+    try {
+      const journal = await readDraftJournal();
+      journalStage = 'lookup';
+      if (existing) {
+        let digest = await draftDigest(existing);
+        const known = () => journal.some(entry => entry.scope === scope && entry.digest === digest && entry.epoch === epoch);
+        if (!known()) {
+          const restored = restoredMarkdownText(existing);
+          if (restored === existing) return reject('existing_draft');
+          digest = await draftDigest(restored);
+          if (!known()) return reject('existing_draft');
+        }
+        if (!sameRoute() && draftRoute() === route) {
+          await chrome.runtime.sendMessage({ type: 'MOONDESK_FORGET_OWNED_DRAFT', scope, digest });
+          return reject('composer_user_interaction');
+        }
+      }
+      const beforeEdit = changeReason();
+      if (beforeEdit) return reject('composer_changed:before_edit:' + beforeEdit);
+      const expected = value.replace(/\r\n/g, '\n');
+      if (existing !== expected && !nativeInsertPrompt(box, value, changeReason, reject)) return false;
+
+      // The native editor can be replaced by React as part of the edit itself. Follow
+      // exactly one replacement only when it shows the authorized text with no user activity.
+      const inserted = composer();
+      if (!sameRoute() || !inserted?.isConnected || !composerWritable() || generating() ||
+          hasComposerAttachments(inserted) || !promptMatches(inserted, value)) return reject('text_mismatch');
+      const text = exactDraft(inserted);
+      const disposition = !existing ? 'empty' : existing === expected ? 'owned_reused' : 'owned_replaced';
+      receipt = { route, scope, epoch, revision, expected: value, box: inserted, initialText: text,
+        representationChanged: false, routeReconciled: false, rebound: inserted !== box, disposition,
+        digests: new Set(), recordedTexts: new Set() };
+      const stabilityReason = () => {
+        if (draftRoute() !== route) return 'route_changed';
+        if (revision !== draftRevision || draftEpoch(scope.slice(65)) !== epoch) return 'trusted_interaction';
+        const current = composer();
+        if (!current?.isConnected) return 'editor_missing';
+        if (!composerWritable()) return 'editor_readonly';
+        if (generating()) return 'generating';
+        if (hasComposerAttachments(current)) return 'attachments_present';
+        if (!promptMatches(current, value)) {
+          return restoredMarkdownText(exactDraft(current)) !== exactDraft(current) &&
+            compact(restoredMarkdownText(exactDraft(current))) === compact(value)
+            ? 'markdown_representation_changed' : 'text_changed';
+        }
+        if (exactDraft(current) !== receipt.initialText) receipt.representationChanged = true;
+        if (current !== receipt.box) {
+          if (receipt.rebound) return 'editor_replaced_again';
+          receipt.box = current;
+          receipt.rebound = true;
+        }
+        return null;
+      };
+      pendingDraft = receipt;
+      retainedDraft = receipt;
+      // Preserve exact fingerprints of representations actually observed, including
+      // a renderer's whitespace-only rewrite during asynchronous hashing/storage.
+      // Never broaden stale-draft ownership to arbitrary whitespace variants.
+      let snapshot = text;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        journalStage = 'digest';
+        const digest = await draftDigest(snapshot);
+        const beforeRecord = stabilityReason();
+        if (beforeRecord) return reject('composer_changed:before_record:' + beforeRecord);
+        receipt.digests.add(digest);
+        journalStage = 'record_transport';
+        const recorded = await chrome.runtime.sendMessage({
+          type: 'MOONDESK_RECORD_OWNED_DRAFT', scope, digest, epoch
+        });
+        if (recorded?.ok !== true) {
+          const allowed = new Set([
+            'draft_receipt_invalid', 'draft_sender_not_top_frame', 'draft_sender_inactive',
+            'draft_sender_origin_invalid', 'draft_scope_unconfirmed', 'draft_tab_route_mismatch',
+            'draft_document_probe_failed', 'draft_document_route_mismatch',
+            'draft_journal_read_failed', 'draft_journal_write_failed'
+          ]);
+          const reason = allowed.has(recorded?.error) ? recorded.error : 'unconfirmed_response';
+          return reject('draft_ownership_unconfirmed:record:' + reason);
+        }
+        if (recorded.result !== true && recorded.result?.recorded !== true) {
+          return reject('draft_ownership_unconfirmed:record:invalid_response');
+        }
+        receipt.routeReconciled ||= recorded.result?.routeReconciled === true;
+        receipt.recordedTexts.add(snapshot);
+        const afterRecord = stabilityReason();
+        if (afterRecord) return reject('composer_changed:after_record:' + afterRecord);
+        const current = exactDraft(composer());
+        if (receipt.recordedTexts.has(current)) break;
+        if (attempt === 2) return reject('composer_changed:after_record:representation_unstable');
+        snapshot = current;
+      }
+      // Ownership is recorded independently of Send authority: a canceled launch can leave
+      // our verified edit behind, but it must never continue to Send.
+      if (!stillCurrent()) return reject('composer_changed:after_record:launch_authority_lost');
+      preparedDraft = receipt;
+      return true;
+    } catch { return reject('draft_ownership_unconfirmed:' + journalStage); }
+    finally { if (pendingDraft === receipt) pendingDraft = null; }
+  }
+
+  function nativeInsertPrompt(box, value, changeReason, reject) {
     try {
       box.focus();
       const selection = document.getSelection();
-      if (!selection) return false;
+      if (!selection) return reject('selection_missing');
       selection.selectAllChildren(box);
       const fragment = document.createElement('p');
       // The shell Markdown serializer needs the native literal-paste mark to preserve
@@ -1110,14 +1372,19 @@
         host.append(document.createTextNode(line));
       });
       // One native edit, only while the same editor owns the browser selection.
-      if (!box.isConnected || composer() !== box || document.activeElement !== box ||
-          !selection.rangeCount || !box.contains(selection.anchorNode) ||
-          !box.contains(selection.focusNode)) return false;
-      if (!document.execCommand('insertHTML', false, fragment.innerHTML)) return false;
+      const beforeNative = changeReason();
+      if (beforeNative) return reject('composer_changed:before_native:' + beforeNative);
+      if (document.activeElement !== box) return reject('composer_not_focused');
+      if (!selection.rangeCount || !box.contains(selection.anchorNode) ||
+          !box.contains(selection.focusNode)) return reject('selection_changed');
+      nativeEditing = true;
+      try {
+        if (!document.execCommand('insertHTML', false, fragment.innerHTML)) return reject('native_edit_rejected');
+      } finally { nativeEditing = false; }
       // The native edit supplies its own input event; no duplicate synthetic input.
-      return box.isConnected && composer() === box && promptMatches(box, value);
+      return true;
     } catch {
-      return false;
+      return reject('insertion_exception');
     }
   }
 
@@ -1130,7 +1397,7 @@
       generating: generating(),
       userTurnCount: userMessages().length,
       assistantTurnCount: assistantMessages().length,
-      composerEmpty: composerText().length === 0 && authoredComposerText(composer()).length === 0
+      composerEmpty: composerText().length === 0 && authoredComposerText(composer()).length === 0 && !hasComposerAttachments()
     };
   }
 
@@ -1138,7 +1405,7 @@
     if (!stillCurrent()) return { state: 'failed', reason: 'prepared_launch_target_changed' };
     let box = composer();
     if (!box || !composerWritable() || generating()) return { state: 'failed', reason: 'composer_not_ready' };
-    if (!promptMatches(box, expectedPrompt)) {
+    if (!preparedDraftCurrent(expectedPrompt)) {
       return { state: 'failed', reason: 'prepared_prompt_changed' };
     }
     const routeChanged = {};
@@ -1157,7 +1424,10 @@
       userTurnCount: userMessages().length,
       assistantTurnCount: assistantMessages().length,
       markerPresent: taskMarkerPresent(marker),
-      composerHadPrompt: true
+      composerHadPrompt: true,
+      draftDisposition: preparedDraft?.disposition || null,
+      draftRepresentationChanged: preparedDraft?.representationChanged === true,
+      draftRouteReconciled: preparedDraft?.routeReconciled === true
     };
 
     // Let synchronous React input work settle, then re-prove both the exact draft and native
@@ -1171,7 +1441,7 @@
       !box ||
       !composerWritable() ||
       generating() ||
-      !promptMatches(box, expectedPrompt) ||
+      !preparedDraftCurrent(expectedPrompt) ||
       !currentButton ||
       currentButton !== button ||
       currentButton.disabled ||
@@ -1179,6 +1449,8 @@
     ) {
       return { state: 'failed', reason: 'prepared_prompt_changed_before_send' };
     }
+    baseline.draftRepresentationChanged = preparedDraft.representationChanged;
+    preparedDraft = null;
     currentButton.click();
     return { state: 'committed', baseline };
   }
@@ -1215,6 +1487,7 @@
     visibleModelSelection,
     selectedModelAndEffort,
     preparedPromptMatches,
+    draftInteractionRevision,
     insertPrompt,
     workerEvidence,
     commitSendOnce,

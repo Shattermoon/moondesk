@@ -173,6 +173,7 @@
       return { state: 'failed', reason: 'invalid_launch_payload' };
     }
     preparedFallback = null;
+    const draftRevision = DOM.draftInteractionRevision?.();
     const existingThread = launch.openMode === 'existing_thread';
     const workerConversation = existingThread ? DOM.conversationIdFromPath() : null;
     const targetProjectId = existingThread ? (DOM.projectIdFromPath() || null) : null;
@@ -287,8 +288,13 @@
         evidence
       };
     }
-    if (!DOM.preparedPromptMatches?.(launch.openingMessage) && !DOM.insertPrompt(launch.openingMessage)) {
-      return { state: 'failed', reason: 'prompt_insert_unconfirmed' };
+    let insertionFailure = 'unconfirmed';
+    if (!(await DOM.insertPrompt(launch.openingMessage, {
+      accountFingerprint: message.accountFingerprint,
+      stillCurrent: () => stillOnTarget() && DOM.draftInteractionRevision?.() === draftRevision,
+      failure: reason => { insertionFailure = reason; }
+    }))) {
+      return { state: 'failed', reason: 'prompt_insert_unconfirmed:' + insertionFailure };
     }
     return {
       state: 'ready',
@@ -469,6 +475,7 @@
     ) {
       return { state: 'failed', reason: 'worker_recovery_task_changed' };
     }
+    const draftRevision = DOM.draftInteractionRevision?.();
     const stillCurrent = () => DOM.conversationIdFromPath() === expectedConversationId;
     if (!stillCurrent()) {
       return { state: 'failed', reason: 'worker_recovery_target_changed' };
@@ -500,11 +507,16 @@
       return { state: 'failed', reason: 'worker_recovery_composer_not_ready', evidence: recoveryEvidence(marker) };
     }
     const ready = recoveryEvidence(marker);
-    if (!ready.composerEmpty) {
-      return { state: 'superseded', reason: 'worker_recovery_existing_draft', evidence: ready };
-    }
-    if (!DOM.insertPrompt(prompt)) {
-      return { state: 'failed', reason: 'worker_recovery_prompt_insert_unconfirmed', evidence: ready };
+    let insertionFailure = 'unconfirmed';
+    if (!(await DOM.insertPrompt(prompt, {
+      accountFingerprint: message.accountFingerprint,
+      stillCurrent: () => stillCurrent() && DOM.draftInteractionRevision?.() === draftRevision,
+      failure: reason => { insertionFailure = reason; }
+    }))) {
+      if (['existing_draft', 'composer_attachments', 'composer_user_interaction', 'composer_changed'].includes(insertionFailure.split(':')[0])) {
+        return { state: 'superseded', reason: 'worker_recovery_existing_draft', evidence: ready };
+      }
+      return { state: 'failed', reason: 'worker_recovery_prompt_insert_unconfirmed:' + insertionFailure, evidence: ready };
     }
     const committed = await DOM.commitSendOnce(prompt, marker, stillCurrent);
     if (committed?.state !== 'committed') {

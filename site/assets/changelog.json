@@ -1,0 +1,1396 @@
+[
+  {
+    "tag": "v0.16.1",
+    "date": "2026-11-29",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.16.1",
+    "headline": "More reliable worker launches and draft recovery.",
+    "summary": "Workers replace recognized stale drafts, pick a valid model and reasoning effort, and keep Core workers on the right connector.",
+    "added": [],
+    "improved": [
+      {
+        "t": "Automatically replace recognized stale MoonDesk worker drafts while keeping unknown drafts, user edits, and attachments. Legacy drafts without a valid ownership receipt may need one-time manual review.",
+        "pr": 77
+      },
+      {
+        "t": "Verify the worker’s model and reasoning-effort selection, with a High fallback when Extra High is unavailable.",
+        "pr": 77
+      },
+      {
+        "t": "Restore workspace connector routing for browser-based Core workers, while keeping the generalized Worker connector for local IDE Core workers.",
+        "pr": 77
+      }
+    ],
+    "fixed": [],
+    "prs": [
+      77
+    ]
+  },
+  {
+    "tag": "v0.16.0",
+    "date": "2026-11-28",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.16.0",
+    "headline": "IDE workers, a local Codex bridge, and a clearer README.",
+    "summary": "Workers can run without a browser through a local Codex MCP bridge, recover more reliably, and the README is easier to scan.",
+    "added": [
+      {
+        "t": "Browserless IDE orchestration and a local Codex MCP bridge, with a generalized worker connector for independent worker conversations.",
+        "pr": 75
+      }
+    ],
+    "improved": [
+      {
+        "t": "The README is easier to scan for setup, Workers, browser control, workspaces, handoffs, and safety boundaries.",
+        "pr": 74
+      },
+      {
+        "t": "Worker prompt insertion and submit checks in background tabs keep multiline content and guard against the editor being replaced.",
+        "pr": 75
+      },
+      {
+        "t": "Model and reasoning-effort compatibility reports which choices are available or disabled when a requested setting cannot be selected.",
+        "pr": 75
+      },
+      {
+        "t": "Worker lifecycle recovery, account-bound conversation checks, task registration, and failure diagnostics.",
+        "pr": 75
+      },
+      {
+        "t": "Companion connection reliability, and worker browser tab control is restored.",
+        "pr": 75
+      }
+    ],
+    "fixed": [
+      {
+        "t": "Platform checks still compile under newer Clippy.",
+        "pr": 76
+      }
+    ],
+    "prs": [
+      74,
+      75,
+      76
+    ]
+  },
+  {
+    "tag": "v0.15.1",
+    "date": "2026-10-12",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.15.1",
+    "headline": "Update notices show real changelog bullets.",
+    "summary": "GitHub Releases now publish the changelog from every merged PR in the release, and in-app update notices show those bullets clearly.",
+    "added": [],
+    "improved": [
+      {
+        "t": "GitHub Releases publish validated user-facing changelog bullets from all merged PRs in the release, including earlier changes whose release was deferred.",
+        "pr": 63
+      },
+      {
+        "t": "Releases reject untouched templates, hidden comments, mixed internal-only markers, unexpected direct commits, and changed release metadata before moving Git refs.",
+        "pr": 63
+      },
+      {
+        "t": "Update notices show clear top-level changelog bullets, keep wrapped bullet text, and stay compatible with older releases and skipped-version upgrades.",
+        "pr": 63
+      },
+      {
+        "t": "Release automation keeps Worker Companion packaging and checks the release body before npm publication.",
+        "pr": 63
+      }
+    ],
+    "fixed": [],
+    "prs": [
+      63
+    ]
+  },
+  {
+    "tag": "v0.15.0",
+    "date": "2026-10-11",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.15.0",
+    "headline": "Control a tab in your own browser through Companion.",
+    "summary": "With the Companion extension installed, ChatGPT can attach to one eligible tab in your browser, read and click it, then release it without closing the tab.",
+    "added": [
+      {
+        "t": "user_browser tools attach to an exact tab in your own Chrome, Edge, Brave, Arc, or Chromium through the Companion extension, with a visible control indicator while attached.",
+        "pr": 73
+      },
+      {
+        "t": "Control is bound to the ChatGPT conversation that attached the tab. Active ChatGPT orchestration tabs stay protected, and releasing control does not close the tab.",
+        "pr": 73
+      }
+    ],
+    "improved": [],
+    "fixed": [],
+    "prs": [
+      73
+    ]
+  },
+  {
+    "tag": "v0.14.1",
+    "date": "2026-10-10",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.14.1",
+    "headline": "A simpler description of worker tools.",
+    "summary": "The model-facing worker tool text is shorter, so ChatGPT has less noise when it starts a worker.",
+    "added": [],
+    "improved": [
+      {
+        "t": "Simplify the model-facing worker tool description so ChatGPT sees a shorter, clearer contract.",
+        "pr": 72
+      }
+    ],
+    "fixed": [],
+    "prs": [
+      72
+    ]
+  },
+  {
+    "tag": "v0.14.0",
+    "date": "2026-10-10",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.14.0",
+    "headline": "Hardened experimental Workers.",
+    "summary": "Workers recover more reliably from launch and claim failures, and Companion release tests follow the current version.",
+    "added": [],
+    "improved": [
+      {
+        "t": "Harden experimental worker reliability around launch, claim, and recovery.",
+        "pr": 69
+      },
+      {
+        "t": "Worker Companion release tests follow the current packaged version.",
+        "pr": 71
+      }
+    ],
+    "fixed": [],
+    "prs": [
+      69,
+      71
+    ]
+  },
+  {
+    "tag": "v0.13.6",
+    "date": "2026-09-21",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.13.6",
+    "headline": "Protected system folders cannot be workspaces.",
+    "summary": "MoonDesk refuses to use directories such as System32 or /etc as a workspace root.",
+    "added": [],
+    "improved": [],
+    "fixed": [
+      {
+        "t": "Block protected system directories from being added as workspaces.",
+        "pr": 70
+      }
+    ],
+    "prs": [
+      70
+    ]
+  },
+  {
+    "tag": "v0.13.5",
+    "date": "2026-09-21",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.13.5",
+    "headline": "Windows ngrok startup no longer crashes on TLS.",
+    "summary": "The Windows host installs a rustls crypto provider before ngrok starts, so the tunnel comes up instead of panicking.",
+    "added": [],
+    "improved": [],
+    "fixed": [
+      {
+        "t": "Prevent a rustls provider panic that crashed ngrok TLS startup on Windows.",
+        "pr": 68
+      }
+    ],
+    "prs": [
+      68
+    ]
+  },
+  {
+    "tag": "v0.13.4",
+    "date": "2026-09-20",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.13.4",
+    "headline": "A more reliable native browser.",
+    "summary": "Waits, forms, dialogs, uploads, screenshots, and network inspection hold up without restarting a healthy Chromium session.",
+    "added": [],
+    "improved": [
+      {
+        "t": "Console and network inspection follow the current navigation by default, can include preserved history, and export request and response bodies inside the workspace.",
+        "pr": 67
+      },
+      {
+        "t": "Verbose snapshots expose richer accessibility data, and performance traces can be written as gzip JSON.",
+        "pr": 67
+      }
+    ],
+    "fixed": [
+      {
+        "t": "Browser waits no longer restart a healthy Chromium session when a page condition times out, and multi-text waits succeed when any requested text appears.",
+        "pr": 67
+      },
+      {
+        "t": "DOM automation resolves snapshot element IDs correctly and fills text fields, selects, checkboxes, switches, and radio controls.",
+        "pr": 67
+      },
+      {
+        "t": "JavaScript dialogs and beforeunload prompts are handled natively, so mouse, keyboard, and text actions can open a dialog without hanging the session.",
+        "pr": 67
+      },
+      {
+        "t": "Emulation resets cleanly, the last logical tab is protected, file-chooser uploads work through the connector, and screenshot options are validated.",
+        "pr": 67
+      }
+    ],
+    "prs": [
+      67
+    ]
+  },
+  {
+    "tag": "v0.13.3",
+    "date": "2026-09-19",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.13.3",
+    "headline": "Incompatible Linux runtimes are refused up front.",
+    "summary": "MoonDesk checks the Linux host before it starts, instead of failing later with a harder-to-read error.",
+    "added": [],
+    "improved": [],
+    "fixed": [
+      {
+        "t": "Reject incompatible Linux runtimes at startup with a clear error.",
+        "pr": 62
+      }
+    ],
+    "prs": [
+      62
+    ]
+  },
+  {
+    "tag": "v0.13.2",
+    "date": "2026-09-19",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.13.2",
+    "headline": "Safer recovery when a release is interrupted.",
+    "summary": "Release recovery and compatibility checks fail closed instead of publishing a half-finished version.",
+    "added": [],
+    "improved": [
+      {
+        "t": "Harden release recovery and compatibility checks so an interrupted publish cannot ship a broken package.",
+        "pr": 61
+      }
+    ],
+    "fixed": [],
+    "prs": [
+      61
+    ]
+  },
+  {
+    "tag": "v0.13.1",
+    "date": "2026-09-19",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.13.1",
+    "headline": "Updates wait for npm to catch up.",
+    "summary": "Fresh installs and in-app updates tolerate the short delay after a version is published to npm.",
+    "added": [],
+    "improved": [],
+    "fixed": [
+      {
+        "t": "Tolerate npm release propagation so a just-published version can be installed without a false failure.",
+        "pr": 60
+      }
+    ],
+    "prs": [
+      60
+    ]
+  },
+  {
+    "tag": "v0.13.0",
+    "date": "2026-09-19",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.13.0",
+    "headline": "MoonDesk now owns Chromium itself.",
+    "summary": "The managed browser is a pinned Chrome for Testing build, driven over CDP, with cookies isolated per workspace and tabs owned by the conversation that opened them.",
+    "added": [
+      {
+        "t": "A native managed browser runtime: MoonDesk downloads a verified Chrome for Testing build and controls it over the Chrome DevTools Protocol, with no Playwright sidecar.",
+        "pr": 59
+      },
+      {
+        "t": "Each workspace gets its own browser cookies and storage. Tabs belong to the ChatGPT conversation that opened them.",
+        "pr": 59
+      }
+    ],
+    "improved": [],
+    "fixed": [],
+    "prs": [
+      59
+    ]
+  },
+  {
+    "tag": "v0.12.0",
+    "date": "2026-09-17",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.12.0",
+    "headline": "A single-line progress bar when the binary downloads.",
+    "summary": "First-time npm install shows one compact progress bar instead of a noisy download log.",
+    "added": [
+      {
+        "t": "Show a single-line bootstrap progress bar while npm downloads the native MoonDesk binary.",
+        "pr": 56
+      }
+    ],
+    "improved": [],
+    "fixed": [],
+    "prs": [
+      56
+    ]
+  },
+  {
+    "tag": "v0.11.8",
+    "date": "2026-09-16",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.11.8",
+    "headline": "Browser tabs stay inside their workspace and chat.",
+    "summary": "A conversation cannot inspect or click another workspace’s tabs, or another chat’s tabs in the same workspace.",
+    "added": [],
+    "improved": [],
+    "fixed": [
+      {
+        "t": "Isolate browser tabs across workspaces and ChatGPT conversations sharing the host Chromium.",
+        "pr": 52
+      }
+    ],
+    "prs": [
+      52
+    ]
+  },
+  {
+    "tag": "v0.11.7",
+    "date": "2026-09-16",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.11.7",
+    "headline": "Uploads can use files outside the workspace when you allow both.",
+    "summary": "In the dual upload mode, the agent can stage a file you pick from elsewhere on disk, without weakening workspace output paths.",
+    "added": [],
+    "improved": [],
+    "fixed": [
+      {
+        "t": "Allow explicitly selected readable files outside the workspace in the dual upload mode.",
+        "pr": 49
+      }
+    ],
+    "prs": [
+      49
+    ]
+  },
+  {
+    "tag": "v0.11.6",
+    "date": "2026-09-16",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.11.6",
+    "headline": "macOS Terminal draws and types correctly.",
+    "summary": "Apple Terminal no longer drops input or leaves the dashboard looking wrong after a redraw.",
+    "added": [],
+    "improved": [],
+    "fixed": [
+      {
+        "t": "Harden macOS Terminal rendering and input so the dashboard stays readable and keys are not dropped.",
+        "pr": 58
+      }
+    ],
+    "prs": [
+      58
+    ]
+  },
+  {
+    "tag": "v0.11.5",
+    "date": "2026-09-16",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.11.5",
+    "headline": "Windows background jobs no longer draw over the dashboard.",
+    "summary": "PowerShell and other console-aware child processes used to paint over MoonDesk. They now run off the dashboard’s console surface.",
+    "added": [],
+    "improved": [],
+    "fixed": [
+      {
+        "t": "Background PowerShell and other console-aware children no longer draw over the MoonDesk dashboard on Windows.",
+        "pr": 57
+      },
+      {
+        "t": "MoonDesk-owned background commands and browser tooling keep captured stdout and stderr, cancellation, and process-tree cleanup.",
+        "pr": 57
+      }
+    ],
+    "prs": [
+      57
+    ]
+  },
+  {
+    "tag": "v0.11.4",
+    "date": "2026-09-16",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.11.4",
+    "headline": "A simpler README.",
+    "summary": "Setup, tools, and safety are easier to find in the project README.",
+    "added": [],
+    "improved": [
+      {
+        "t": "Simplify and refresh the README so setup and safety are easier to scan.",
+        "pr": 55
+      }
+    ],
+    "fixed": [],
+    "prs": [
+      55
+    ]
+  },
+  {
+    "tag": "v0.11.3",
+    "date": "2026-09-15",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.11.3",
+    "headline": "Fresh-install --version stays machine-readable.",
+    "summary": "Binary download progress goes to stderr, so moondesk --version stays clean even on a first install.",
+    "added": [],
+    "improved": [],
+    "fixed": [
+      {
+        "t": "Keep native binary download progress off stdout so commands such as moondesk --version stay machine-readable on a fresh install.",
+        "pr": 54
+      }
+    ],
+    "prs": [
+      54
+    ]
+  },
+  {
+    "tag": "v0.11.2",
+    "date": "2026-09-15",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.11.2",
+    "headline": "A rustls security update.",
+    "summary": "The TLS stack is updated for RUSTSEC-2026-0285. MoonDesk behavior is unchanged.",
+    "added": [],
+    "improved": [],
+    "fixed": [
+      {
+        "t": "Update rustls from 0.23.37 to 0.23.45 to resolve RUSTSEC-2026-0285.",
+        "pr": 53
+      }
+    ],
+    "prs": [
+      53
+    ]
+  },
+  {
+    "tag": "v0.11.1",
+    "date": "2026-09-15",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.11.1",
+    "headline": "You can see the native binary download.",
+    "summary": "npm install shows progress while the MoonDesk binary is fetched.",
+    "added": [],
+    "improved": [
+      {
+        "t": "Show native binary download progress during npm install.",
+        "pr": 51
+      }
+    ],
+    "fixed": [],
+    "prs": [
+      51
+    ]
+  },
+  {
+    "tag": "v0.11.0",
+    "date": "2026-09-15",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.11.0",
+    "headline": "Hand a session to a new ChatGPT chat.",
+    "summary": "Unfinished work can move to a new conversation, with Git and job drift checked first.",
+    "added": [
+      {
+        "t": "Manual session handoffs so unfinished work can be resumed in a new ChatGPT conversation, with Git and job drift verification.",
+        "pr": 48
+      }
+    ],
+    "improved": [
+      {
+        "t": "Repository agent instructions so coding agents working in the checkout follow the same safety and changelog rules.",
+        "pr": 50
+      }
+    ],
+    "fixed": [],
+    "prs": [
+      48,
+      50
+    ]
+  },
+  {
+    "tag": "v0.10.2",
+    "date": "2026-09-12",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.10.2",
+    "headline": "Windows config saves through sharing locks.",
+    "summary": "Antivirus or another process holding config.toml open no longer traps MoonDesk in a retry loop.",
+    "added": [],
+    "improved": [],
+    "fixed": [
+      {
+        "t": "Recover from Windows sharing locks when antivirus or another process temporarily holds config.toml open.",
+        "pr": 47
+      }
+    ],
+    "prs": [
+      47
+    ]
+  },
+  {
+    "tag": "v0.10.1",
+    "date": "2026-09-12",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.10.1",
+    "headline": "The tunnel recovers from local 502s.",
+    "summary": "A brief local upstream failure no longer leaves ngrok looking permanently down.",
+    "added": [],
+    "improved": [],
+    "fixed": [
+      {
+        "t": "Recover from local ngrok upstream 502s instead of leaving the tunnel looking dead.",
+        "pr": 46
+      }
+    ],
+    "prs": [
+      46
+    ]
+  },
+  {
+    "tag": "v0.10.0",
+    "date": "2026-09-10",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.10.0",
+    "headline": "Headless browser by default, safer Windows config, and a pasteable ngrok token.",
+    "summary": "The agent browser starts hidden, Windows config lives in one canonical path without resetting workspaces, and pasting an ngrok token no longer triggers quit.",
+    "added": [
+      {
+        "t": "Switch the agent browser between hidden and visible from MoonDesk, or with set_browser_presentation when a login or other human step is needed.",
+        "pr": 45
+      },
+      {
+        "t": "Settings includes a masked Set ngrok authtoken action next to the static-domain setting.",
+        "pr": 45
+      }
+    ],
+    "improved": [
+      {
+        "t": "The agent browser starts headless by default at 1280×800. Screenshots and view_page still show the page to the agent.",
+        "pr": 45
+      },
+      {
+        "t": "Windows config lives at %USERPROFILE%\\.moondesk\\config.toml. Existing workspaces, names, roots, and connector slugs are migrated, not reset.",
+        "pr": 45
+      }
+    ],
+    "fixed": [
+      {
+        "t": "Pasting an ngrok authtoken that contains q no longer triggers MoonDesk’s quit shortcut. Esc cancels credential entry.",
+        "pr": 45
+      },
+      {
+        "t": "Automatic saves can no longer recreate a config file you deleted. A failed authtoken replace keeps the previous working token.",
+        "pr": 45
+      },
+      {
+        "t": "Changing presentation on a live session asks for confirmation, because Chromium must restart. A failed visible start no longer reports a successful headless rollback.",
+        "pr": 45
+      }
+    ],
+    "prs": [
+      45
+    ]
+  },
+  {
+    "tag": "v0.9.6",
+    "date": "2026-09-08",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.9.6",
+    "headline": "fill_form and wait_for work through the existing browser tools.",
+    "summary": "Connector-expanded browser operations route through the pinned browser_command contract instead of being rejected as unknown tools.",
+    "added": [
+      {
+        "t": "Connector compatibility for fill_form and wait_for, without exposing a second DevTools tool catalog.",
+        "pr": 44
+      }
+    ],
+    "improved": [
+      {
+        "t": "fill_form keeps values that begin with -, reports the zero-based field that failed, and says how many earlier fields already completed.",
+        "pr": 44
+      },
+      {
+        "t": "wait_for uses real page text and ARIA semantics. Ordinary timeouts no longer restart the shared browser session.",
+        "pr": 44
+      }
+    ],
+    "fixed": [
+      {
+        "t": "upload_file and take_heapsnapshot pass through workspace staging, including mixed named-path and positional arguments.",
+        "pr": 44
+      },
+      {
+        "t": "Closing the selected tab picks a surviving page first, so the next browser action does not target a closed tab.",
+        "pr": 44
+      }
+    ],
+    "prs": [
+      44
+    ]
+  },
+  {
+    "tag": "v0.9.5",
+    "date": "2026-09-07",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.9.5",
+    "headline": "Windows shell understands &&, ||, and NAME=value.",
+    "summary": "Agent-style command chains run on Windows PowerShell 5.1 without rewriting operators inside quotes, comments, or here-strings.",
+    "added": [],
+    "improved": [
+      {
+        "t": "run_command and start_command handle &&, ||, and leading NAME=value on Windows PowerShell 5.1.",
+        "pr": 43
+      },
+      {
+        "t": "Boolean-chain rewriting uses PowerShell’s tokenizer, so operators inside comments, quotes, and here-strings are left alone.",
+        "pr": 43
+      },
+      {
+        "t": "Environment prefixes apply only to the command they belong to, then restore the previous process environment.",
+        "pr": 43
+      },
+      {
+        "t": "Hosts in PowerShell Constrained Language Mode fall back to ordinary PowerShell instead of failing during setup.",
+        "pr": 43
+      }
+    ],
+    "fixed": [],
+    "prs": [
+      43
+    ]
+  },
+  {
+    "tag": "v0.9.4",
+    "date": "2026-09-05",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.9.4",
+    "headline": "One lazy, isolated browser for the whole host.",
+    "summary": "Chromium starts on first use, uses a temporary profile, and is shared by ChatGPT tools and the moondesk browser CLI. It never attaches to your personal browser.",
+    "added": [
+      {
+        "t": "A lazy host-owned browser runtime shared by browser_command, view_page, and moondesk browser, with an isolated temporary Chromium profile.",
+        "pr": 42
+      },
+      {
+        "t": "A stable two-tool MCP browser surface (browser_command and view_page) instead of forwarding raw DevTools schemas.",
+        "pr": 42
+      }
+    ],
+    "improved": [
+      {
+        "t": "Browser files stay inside the workspace through staging and copy-back. Local file:, chrome:, and javascript: navigation is blocked.",
+        "pr": 42
+      },
+      {
+        "t": "A timed-out browser action terminates the owned Chromium tree before the next action can run.",
+        "pr": 42
+      }
+    ],
+    "fixed": [],
+    "prs": [
+      42
+    ]
+  },
+  {
+    "tag": "v0.9.3",
+    "date": "2026-09-03",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.9.3",
+    "headline": "Paper theme text stays readable.",
+    "summary": "The light Paper theme keeps its warm background and explicit foreground in prompts and overlays, so labels no longer disappear.",
+    "added": [],
+    "improved": [],
+    "fixed": [
+      {
+        "t": "Paper keeps its warm full-screen background in standalone prompts, quit confirmation, update confirmation, and changelog dialogs.",
+        "pr": 41
+      },
+      {
+        "t": "Visible text and control labels use an explicit readable foreground on Paper, including ngrok authentication overlays.",
+        "pr": 41
+      }
+    ],
+    "prs": [
+      41
+    ]
+  },
+  {
+    "tag": "v0.9.2",
+    "date": "2026-09-03",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.9.2",
+    "headline": "Five more terminal themes, including a light Paper theme.",
+    "summary": "Tokyo Night, Dracula, Gruvbox, Matrix, and Paper join Concise and Neon. Paper is a warm light theme; the others still use your terminal background.",
+    "added": [
+      {
+        "t": "Tokyo Night, Dracula, Gruvbox, Matrix, and Paper themes, alongside the existing Concise default and Neon.",
+        "pr": 40
+      },
+      {
+        "t": "Theme-aware modal colors so prompts and setup screens follow the selected palette.",
+        "pr": 40
+      }
+    ],
+    "improved": [],
+    "fixed": [],
+    "prs": [
+      40
+    ]
+  },
+  {
+    "tag": "v0.9.1",
+    "date": "2026-09-03",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.9.1",
+    "headline": "One live activity lane, and honest Sol cost estimates.",
+    "summary": "Status shows a single live flow. Idle history no longer stays on screen just because a chat is connected.",
+    "added": [],
+    "improved": [
+      {
+        "t": "GPT-5.6 Sol tool-cost estimates use current promotional rates, with approximate pricing instead of fake precision.",
+        "pr": 39
+      }
+    ],
+    "fixed": [
+      {
+        "t": "Status shows one live activity lane, with each workspace’s flow kept separate.",
+        "pr": 39
+      },
+      {
+        "t": "Workspace filters include MCP flows, and idle historical flows no longer stay visible just because a remote connection is active.",
+        "pr": 39
+      }
+    ],
+    "prs": [
+      39
+    ]
+  },
+  {
+    "tag": "v0.9.0",
+    "date": "2026-09-02",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.9.0",
+    "headline": "See what changed, in the app, after an update.",
+    "summary": "After MoonDesk updates itself, a changelog dialog shows the notes for the versions you jumped.",
+    "added": [
+      {
+        "t": "In-app update changelogs after a successful self-update, including skipped versions.",
+        "pr": 38
+      }
+    ],
+    "improved": [
+      {
+        "t": "Updates jump directly to the latest release instead of stepping through every version in between.",
+        "pr": 38
+      }
+    ],
+    "fixed": [],
+    "prs": [
+      38
+    ]
+  },
+  {
+    "tag": "v0.8.0",
+    "date": "2026-09-02",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.8.0",
+    "headline": "Focus the dashboard on one workspace.",
+    "summary": "Logs, jobs, and flow status can follow the selected workspace, including on a wide terminal.",
+    "added": [
+      {
+        "t": "Dashboard workspace focus so logs, jobs, and observability follow the workspace you select.",
+        "pr": 36
+      }
+    ],
+    "improved": [],
+    "fixed": [
+      {
+        "t": "Wide dashboard flow status stays readable instead of wrapping away.",
+        "pr": 36
+      }
+    ],
+    "prs": [
+      36
+    ]
+  },
+  {
+    "tag": "v0.7.1",
+    "date": "2026-09-02",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.7.1",
+    "headline": "Read-only paths behave the same everywhere.",
+    "summary": "The external-read policy is simpler, and read-only path checks agree across tools.",
+    "added": [],
+    "improved": [
+      {
+        "t": "Simplify the external read policy so allowed reads outside the workspace are consistent.",
+        "pr": 37
+      }
+    ],
+    "fixed": [
+      {
+        "t": "Keep read-only path semantics consistent across tools.",
+        "pr": 37
+      }
+    ],
+    "prs": [
+      37
+    ]
+  },
+  {
+    "tag": "v0.7.0",
+    "date": "2026-09-02",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.7.0",
+    "headline": "The model can look at images on disk.",
+    "summary": "Native vision tools send a workspace image to the model without uploading it anywhere else.",
+    "added": [
+      {
+        "t": "Native model vision tools so ChatGPT can look at images inside the workspace.",
+        "pr": 35
+      }
+    ],
+    "improved": [
+      {
+        "t": "Harden native vision access so only workspace-readable images are sent.",
+        "pr": 35
+      }
+    ],
+    "fixed": [],
+    "prs": [
+      35
+    ]
+  },
+  {
+    "tag": "v0.6.7",
+    "date": "2026-09-01",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.6.7",
+    "headline": "Activity panels show your local time.",
+    "summary": "Logs and job times use the host’s local offset instead of UTC-only stamps.",
+    "added": [],
+    "improved": [],
+    "fixed": [
+      {
+        "t": "Show local time in activity panels, using the host’s real UTC offset.",
+        "pr": 34
+      }
+    ],
+    "prs": [
+      34
+    ]
+  },
+  {
+    "tag": "v0.6.6",
+    "date": "2026-09-01",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.6.6",
+    "headline": "--version exits instead of hanging.",
+    "summary": "moondesk --version and -V print the version and return, even when the rest of the host would wait on setup.",
+    "added": [],
+    "improved": [],
+    "fixed": [
+      {
+        "t": "Make the version flag exit cleanly after printing, instead of continuing into the interactive host.",
+        "pr": 33
+      }
+    ],
+    "prs": [
+      33
+    ]
+  },
+  {
+    "tag": "v0.6.5",
+    "date": "2026-09-01",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.6.5",
+    "headline": "The developer shell and browser start cleanly again.",
+    "summary": "Background commands use your normal shell, and the remote browser process tree is owned and cleaned up on every platform.",
+    "added": [],
+    "improved": [],
+    "fixed": [
+      {
+        "t": "Restore the unrestricted developer shell for run_command and start_command.",
+        "pr": 32
+      },
+      {
+        "t": "Own the remote browser process tree and keep browser launch platform-clean.",
+        "pr": 32
+      }
+    ],
+    "prs": [
+      32
+    ]
+  },
+  {
+    "tag": "v0.6.4",
+    "date": "2026-08-30",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.6.4",
+    "headline": "Destructive-command guards stop false-alarming.",
+    "summary": "Windows paths and wrapped executables parse correctly, so a safe command is no longer blocked as destructive.",
+    "added": [],
+    "improved": [],
+    "fixed": [
+      {
+        "t": "Avoid destructive-guard false positives on wrapped commands and Windows paths.",
+        "pr": 31
+      },
+      {
+        "t": "Validate wrapped command executables and preserve Windows command paths.",
+        "pr": 31
+      }
+    ],
+    "prs": [
+      31
+    ]
+  },
+  {
+    "tag": "v0.6.3",
+    "date": "2026-08-29",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.6.3",
+    "headline": "Destructive workspace operations are blocked.",
+    "summary": "Shell commands that would wipe a workspace fail closed, including when the safety pattern itself cannot be compiled.",
+    "added": [
+      {
+        "t": "Guard destructive workspace operations in the developer shell, and inspect the surrounding command context before allowing them.",
+        "pr": 30
+      }
+    ],
+    "improved": [],
+    "fixed": [
+      {
+        "t": "Fail closed if a safety regular expression cannot be compiled, instead of running the command unguarded.",
+        "pr": 30
+      }
+    ],
+    "prs": [
+      30
+    ]
+  },
+  {
+    "tag": "v0.6.2",
+    "date": "2026-08-28",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.6.2",
+    "headline": "Windows toolchain checks are stable.",
+    "summary": "The Windows developer-toolchain smoke no longer flakes, so a real install problem is easier to see.",
+    "added": [],
+    "improved": [
+      {
+        "t": "Stabilize the Windows toolchain smoke so release checks fail only on real problems.",
+        "pr": 29
+      }
+    ],
+    "fixed": [],
+    "prs": [
+      29
+    ]
+  },
+  {
+    "tag": "v0.6.1",
+    "date": "2026-08-27",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.6.1",
+    "headline": "npm attestation checks retry instead of failing once.",
+    "summary": "A brief npm outage during publish no longer aborts a good release.",
+    "added": [],
+    "improved": [],
+    "fixed": [
+      {
+        "t": "Retry npm attestation verification when the registry is briefly unavailable.",
+        "pr": 28
+      }
+    ],
+    "prs": [
+      28
+    ]
+  },
+  {
+    "tag": "v0.6.0",
+    "date": "2026-08-27",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.6.0",
+    "headline": "Pick a workspace folder with Explorer.",
+    "summary": "Adding a workspace on Windows opens the native folder picker, on its own thread so the dashboard does not freeze.",
+    "added": [
+      {
+        "t": "Use the Windows Explorer folder picker when adding a workspace.",
+        "pr": 27
+      }
+    ],
+    "improved": [],
+    "fixed": [
+      {
+        "t": "Run the Explorer picker on its own thread so the dashboard stays responsive.",
+        "pr": 27
+      }
+    ],
+    "prs": [
+      27
+    ]
+  },
+  {
+    "tag": "v0.5.5",
+    "date": "2026-08-27",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.5.5",
+    "headline": "Quitting the shared host asks first.",
+    "summary": "Shutting down MoonDesk confirms, then finishes cleanup so workspaces and the tunnel do not linger.",
+    "added": [],
+    "improved": [
+      {
+        "t": "Confirm before shutting down the shared host, then finish graceful cleanup.",
+        "pr": 26
+      }
+    ],
+    "fixed": [],
+    "prs": [
+      26
+    ]
+  },
+  {
+    "tag": "v0.5.4",
+    "date": "2026-08-26",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.5.4",
+    "headline": "Windows launcher and self-update survive Defender.",
+    "summary": "Quarantined binaries are diagnosed instead of failing silently, and nested update wrappers are avoided.",
+    "added": [],
+    "improved": [],
+    "fixed": [
+      {
+        "t": "Diagnose Windows binaries quarantined by Defender instead of failing with a generic error.",
+        "pr": 24
+      },
+      {
+        "t": "Avoid nested update wrappers that could relaunch the wrong MoonDesk binary.",
+        "pr": 24
+      }
+    ],
+    "prs": [
+      24
+    ]
+  },
+  {
+    "tag": "v0.5.3",
+    "date": "2026-08-26",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.5.3",
+    "headline": "Background command polling stays in order.",
+    "summary": "Job output timestamps stay monotonic, and polling a running job no longer misses a finish.",
+    "added": [],
+    "improved": [],
+    "fixed": [
+      {
+        "t": "Harden background command polling so a finished job is not left looking as if it is still running.",
+        "pr": 23
+      },
+      {
+        "t": "Keep command output timing monotonic across polls.",
+        "pr": 23
+      }
+    ],
+    "prs": [
+      23
+    ]
+  },
+  {
+    "tag": "v0.5.2",
+    "date": "2026-08-26",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.5.2",
+    "headline": "ngrok auth recovers, and the saved URL can be revealed.",
+    "summary": "A failed tunnel login can be retried, and a saved connector URL can be shown from the dashboard.",
+    "added": [],
+    "improved": [],
+    "fixed": [
+      {
+        "t": "Recover ngrok authentication after a failed attempt, and reveal a saved connector URL from the dashboard.",
+        "pr": 22
+      }
+    ],
+    "prs": [
+      22
+    ]
+  },
+  {
+    "tag": "v0.5.1",
+    "date": "2026-08-25",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.5.1",
+    "headline": "Click the masked URL on the right row.",
+    "summary": "Reveal hit-areas follow wrapped dashboard rows, so the connector URL you click is the one that unmasks.",
+    "added": [],
+    "improved": [
+      {
+        "t": "Refresh project documentation to match the current dashboard and connector flow.",
+        "pr": 21
+      }
+    ],
+    "fixed": [
+      {
+        "t": "Reveal masked URLs from stable hit areas that stay aligned when a row wraps.",
+        "pr": 21
+      }
+    ],
+    "prs": [
+      21
+    ]
+  },
+  {
+    "tag": "v0.5.0",
+    "date": "2026-08-25",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.5.0",
+    "headline": "See how many browser pages are open.",
+    "summary": "The dashboard shows the DevTools page count so you can tell when Chromium still has tabs open.",
+    "added": [
+      {
+        "t": "Surface the DevTools page count in the dashboard.",
+        "pr": 20
+      }
+    ],
+    "improved": [],
+    "fixed": [],
+    "prs": [
+      20
+    ]
+  },
+  {
+    "tag": "v0.4.2",
+    "date": "2026-08-25",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.4.2",
+    "headline": "Browser tooling works on Windows.",
+    "summary": "Remote Chromium is discovered, launched, and cleaned up on Windows, including unique profiles and owned process trees.",
+    "added": [],
+    "improved": [],
+    "fixed": [
+      {
+        "t": "Support Windows browser tooling: discover Chromium, parse command lines, and own the DevTools process tree.",
+        "pr": 19
+      },
+      {
+        "t": "Give remote browser profiles unique directories and clean them up after the session ends.",
+        "pr": 19
+      },
+      {
+        "t": "Confirm remote browser exit before cleanup so a still-running Chromium is not deleted out from under itself.",
+        "pr": 19
+      }
+    ],
+    "prs": [
+      19
+    ]
+  },
+  {
+    "tag": "v0.4.1",
+    "date": "2026-08-23",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.4.1",
+    "headline": "Every release is scanned for known Rust vulnerabilities.",
+    "summary": "cargo-audit runs in CI on an isolated install, so a vulnerable crate cannot ship unnoticed.",
+    "added": [],
+    "improved": [
+      {
+        "t": "Add a RustSec dependency audit to CI, isolated from the rest of the build.",
+        "pr": 17
+      }
+    ],
+    "fixed": [],
+    "prs": [
+      17
+    ]
+  },
+  {
+    "tag": "v0.4.0",
+    "date": "2026-08-23",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.4.0",
+    "headline": "The dashboard knows about running shell jobs.",
+    "summary": "Background commands show up as jobs you can watch, poll, and cancel, instead of disappearing into the shell.",
+    "added": [
+      {
+        "t": "Command job awareness in the dashboard: running shell jobs are listed, polled, and cancellable.",
+        "pr": 18
+      }
+    ],
+    "improved": [],
+    "fixed": [],
+    "prs": [
+      18
+    ]
+  },
+  {
+    "tag": "v0.3.2",
+    "date": "2026-08-23",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.3.2",
+    "headline": "A newer ngrok SDK, and stable Windows process tests.",
+    "summary": "The tunnel client moves to ngrok SDK 0.19.0, and Windows process tests run one at a time so they stop stepping on each other.",
+    "added": [],
+    "improved": [
+      {
+        "t": "Update the ngrok SDK to 0.19.0.",
+        "pr": 15
+      },
+      {
+        "t": "Serialize Windows process tests so they do not flake under parallel load.",
+        "pr": 16
+      }
+    ],
+    "fixed": [],
+    "prs": [
+      15,
+      16
+    ]
+  },
+  {
+    "tag": "v0.3.1",
+    "date": "2026-08-22",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.3.1",
+    "headline": "A newer terminal stack.",
+    "summary": "Ratatui and Crossterm are updated, so the dashboard stays compatible with current terminals.",
+    "added": [],
+    "improved": [
+      {
+        "t": "Modernize Ratatui and Crossterm so the dashboard renders on current terminals.",
+        "pr": 14
+      }
+    ],
+    "fixed": [],
+    "prs": [
+      14
+    ]
+  },
+  {
+    "tag": "v0.3.0",
+    "date": "2026-08-22",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.3.0",
+    "headline": "Workspace MCP stays strict without breaking developer tools.",
+    "summary": "File tools stay inside the workspace. Your normal shell, Git, and language tools still run as you.",
+    "added": [],
+    "improved": [
+      {
+        "t": "Harden workspace MCP file tools without breaking developer-shell access to Git, compilers, and the rest of your environment.",
+        "pr": 13
+      }
+    ],
+    "fixed": [
+      {
+        "t": "Stabilize Windows validation edge cases found in the workspace security review.",
+        "pr": 13
+      }
+    ],
+    "prs": [
+      13
+    ]
+  },
+  {
+    "tag": "v0.2.0",
+    "date": "2026-08-21",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.2.0",
+    "headline": "MoonDesk can update itself safely.",
+    "summary": "In-app update downloads a verified GitHub release, checks the SHA-256, then replaces the running binary.",
+    "added": [
+      {
+        "t": "A safe self-update flow: download the GitHub release, verify the checksum, then replace the running binary.",
+        "pr": 12
+      }
+    ],
+    "improved": [],
+    "fixed": [],
+    "prs": [
+      12
+    ]
+  },
+  {
+    "tag": "v0.1.4",
+    "date": "2026-08-21",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.1.4",
+    "headline": "npm provenance verifies correctly.",
+    "summary": "Installs can check that the published package was built by GitHub Actions with trusted publishing.",
+    "added": [],
+    "improved": [],
+    "fixed": [
+      {
+        "t": "Fix npm provenance verification and authenticate attestations during publish.",
+        "pr": 11
+      }
+    ],
+    "prs": [
+      11
+    ]
+  },
+  {
+    "tag": "v0.1.3",
+    "date": "2026-08-21",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.1.3",
+    "headline": "npm install of the binary is more reliable.",
+    "summary": "Release publishing checks more before a version goes live, including the native binary bootstrap.",
+    "added": [],
+    "improved": [
+      {
+        "t": "Harden release publishing and npm install of the native binary.",
+        "pr": 10
+      }
+    ],
+    "fixed": [],
+    "prs": [
+      10
+    ]
+  },
+  {
+    "tag": "v0.1.2",
+    "date": "2026-08-21",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.1.2",
+    "headline": "Only merged main pull requests release.",
+    "summary": "A version cannot ship from an unmerged branch or a direct push to main.",
+    "added": [],
+    "improved": [
+      {
+        "t": "Release only from merged pull requests on main.",
+        "pr": 9
+      }
+    ],
+    "fixed": [],
+    "prs": [
+      9
+    ]
+  },
+  {
+    "tag": "v0.1.1",
+    "date": "2026-08-21",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.1.1",
+    "headline": "npm packages publish with GitHub’s identity.",
+    "summary": "Releases use npm trusted publishing, so the package is signed by GitHub Actions instead of a long-lived token.",
+    "added": [],
+    "improved": [
+      {
+        "t": "Switch npm releases to trusted publishing.",
+        "pr": 8
+      }
+    ],
+    "fixed": [],
+    "prs": [
+      8
+    ]
+  },
+  {
+    "tag": "v0.1.0",
+    "date": "2026-08-20",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.1.0",
+    "headline": "Hello, MoonDesk.",
+    "summary": "The first public release: a local MCP host that turns ChatGPT into a coding agent on your machine, with many workspaces through one tunnel.",
+    "added": [
+      {
+        "t": "A local MCP host for ChatGPT: files, search, shell jobs, and browser tools, with no OpenAI API key.",
+        "pr": 4
+      },
+      {
+        "t": "Many workspaces on one process and one ngrok tunnel. Each ChatGPT connector is routed by a secret slug to its own project folder.",
+        "pr": 5
+      },
+      {
+        "t": "A dashboard for status, workspaces, logs, keys, and shell jobs, with the ClippyMoon mascot.",
+        "pr": 1
+      },
+      {
+        "t": "Background command jobs you can start, poll, and cancel, with bounded captured output.",
+        "pr": 4
+      },
+      {
+        "t": "Read-only, one-tool, and multi-tool modes, plus first-launch ngrok domain setup.",
+        "pr": 4
+      },
+      {
+        "t": "Hidden MCP URLs by default, token usage in the TUI, and a self-contained npm binary install.",
+        "pr": 4
+      }
+    ],
+    "improved": [
+      {
+        "t": "Automated GitHub Releases from merged pull requests, with provenance on the npm package.",
+        "pr": 6
+      }
+    ],
+    "fixed": [],
+    "prs": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ]
+  }
+]

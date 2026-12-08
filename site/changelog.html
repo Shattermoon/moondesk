@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Changelog · MoonDesk</title>
+  <meta name="description" content="Every MoonDesk release since August 2026: what was added, improved, and fixed.">
+  <meta name="theme-color" content="#09090b">
+  <link rel="icon" href="assets/mascot.png" type="image/png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="assets/base.css">
+  <script>document.documentElement.classList.add("js");</script>
+  <style>
+    html { scroll-behavior: auto; }
+    .top { padding: 72px 0 28px; }
+    .top h1 { margin: 14px 0 16px; font-size: clamp(2.4rem, 5vw, 3.6rem); }
+    .top .sub { max-width: 38rem; }
+    .toolbar { padding: 0 0 40px; border-top: 0; }
+    .find { display: flex; align-items: center; gap: 10px; height: 48px; padding: 0 16px; border: 1px solid var(--line-2); border-radius: 12px; background: var(--raise); }
+    .find svg { width: 16px; height: 16px; color: var(--faint); flex-shrink: 0; }
+    .find input { flex: 1; min-width: 0; border: 0; background: transparent; color: var(--ink); font: 500 .95rem var(--sans); outline: none; }
+    .find input::placeholder { color: var(--faint); }
+    .filters { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+    .filters button { height: 34px; padding: 0 14px; border-radius: 999px; border: 1px solid var(--line-2); background: transparent; color: var(--muted); font: 500 .85rem var(--sans); cursor: pointer; }
+    .filters button:hover { color: var(--ink); border-color: var(--line-2); background: var(--soft); }
+    .filters button[aria-pressed="true"] { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+    .count { margin: 22px 0 0; font: .8rem var(--mono); color: var(--faint); }
+    .log { padding: 0 0 120px; border-top: 0; }
+    .rel { padding: 36px 0 40px; border-top: 1px solid var(--line); scroll-margin-top: 88px; content-visibility: auto; contain-intrinsic-size: auto 480px; }
+    .rel:first-child { border-top: 0; padding-top: 8px; }
+    .rel .bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; font: 500 .82rem var(--mono); }
+    .rel .v { color: var(--muted); }
+    .rel .v:hover { color: var(--ink); }
+    .rel .latest { font: 500 .66rem var(--mono); letter-spacing: .04em; text-transform: uppercase; color: var(--bg); background: var(--ink); border-radius: 999px; padding: 2px 8px; }
+    .rel .d { margin-left: auto; color: var(--faint); font-weight: 400; }
+    .rel h2 { font-size: clamp(1.35rem, 2.4vw, 1.7rem); line-height: 1.2; letter-spacing: -.03em; margin: 0 0 10px; text-wrap: pretty; }
+    .rel .lede { color: var(--ink-2); margin: 0 0 22px; max-width: 42rem; font-size: 1.02rem; }
+    .rel h3 { font-size: .78rem; letter-spacing: .12em; text-transform: uppercase; color: var(--faint); font-weight: 500; margin: 22px 0 10px; }
+    .rel ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; max-width: 46rem; }
+    .rel li { position: relative; padding-left: 18px; color: var(--ink-2); font-size: .98rem; line-height: 1.55; }
+    .rel li::before { content: ""; position: absolute; left: 2px; top: .7em; width: 5px; height: 5px; border-radius: 50%; background: var(--line-2); }
+    .rel li a.more { color: var(--muted); text-decoration: none; margin-left: 6px; font-size: .88em; white-space: nowrap; }
+    .rel li a.more:hover { color: var(--ink); }
+    .empty { padding: 48px 0; color: var(--muted); }
+    .state { padding: 40px 0; color: var(--muted); }
+    .state a { color: var(--acc); text-decoration: underline; text-underline-offset: 3px; }
+    @media (max-width: 640px) {
+      .top { padding: 48px 0 20px; }
+      .rel .d { margin-left: 0; width: 100%; }
+      .rel { padding: 28px 0 32px; }
+    }
+  </style>
+</head>
+<body>
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <symbol id="i-gh" viewBox="0 0 16 16"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></symbol>
+    <symbol id="i-search" viewBox="0 0 16 16"><path fill="none" stroke="currentColor" stroke-width="1.5" d="M11.2 11.2 14 14m-2.2-6.1a4.9 4.9 0 1 1-9.8 0 4.9 4.9 0 0 1 9.8 0Z"/></symbol>
+  </svg>
+
+  <nav id="nav">
+    <div class="wrap">
+      <a class="brand" href="./"><img class="mark px" src="assets/mascot.png" alt="" width="25" height="25">MoonDesk</a>
+      <div class="links">
+        <a class="hs" href="./#how">How it works</a>
+        <a class="hs" href="./#features">Features</a>
+        <a class="hs" href="./#start">Quickstart</a>
+        <a class="hs" href="changelog.html" aria-current="page">Changelog</a>
+        <a class="pill" href="https://github.com/Shattermoon/moondesk"><svg><use href="#i-gh"/></svg>GitHub</a>
+      </div>
+    </div>
+  </nav>
+
+  <main>
+    <header class="top">
+      <div class="wrap">
+        <span class="eyebrow">What's new</span>
+        <h1>Changelog</h1>
+        <p class="sub">Every MoonDesk release since August 2026. New things you can do, easier ways to run the host, and fixes that keep files, the shell, the browser, and Workers in line.</p>
+      </div>
+    </header>
+
+    <section class="toolbar">
+      <div class="wrap">
+        <label class="find">
+          <svg aria-hidden="true"><use href="#i-search"/></svg>
+          <input id="q" type="search" placeholder="Search updates" aria-label="Search updates" autocomplete="off" spellcheck="false">
+        </label>
+        <div class="filters" role="group" aria-label="Filter by kind of change">
+          <button type="button" data-kind="all" aria-pressed="true">All changes</button>
+          <button type="button" data-kind="added">Added</button>
+          <button type="button" data-kind="improved">Improved</button>
+          <button type="button" data-kind="fixed">Fixed</button>
+        </div>
+        <p class="count" id="count"></p>
+      </div>
+    </section>
+
+    <section class="log">
+      <div class="wrap" id="list"></div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap">
+      <div class="row">
+        <a class="brand" href="./"><img class="mark px" src="assets/mascot.png" alt="" width="25" height="25">MoonDesk</a>
+        <div class="fl2">
+          <a href="https://github.com/Shattermoon/moondesk">GitHub</a>
+          <a href="https://www.npmjs.com/package/moondesk">npm</a>
+          <a href="changelog.html">Changelog</a>
+          <a href="https://github.com/Shattermoon/moondesk/blob/main/LICENSE">MIT License</a>
+        </div>
+      </div>
+      <div class="people">
+        <div>
+          <span class="lbl">Contributors</span>
+          <ul>
+            <li><a href="https://nkcbuilds.com"><img src="https://github.com/nkcbuilds.png?size=64" alt="" width="28" height="28" loading="lazy"><span><b>nkcbuilds</b><small>nkcbuilds.com</small></span></a></li>
+            <li><a href="https://ashpeak.me"><img src="https://github.com/ashpeak.png?size=64" alt="" width="28" height="28" loading="lazy"><span><b>ashpeak</b><small>ashpeak.me</small></span></a></li>
+          </ul>
+        </div>
+        <p class="dis">MoonDesk is an independent open-source project. It is not affiliated with or endorsed by OpenAI.</p>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+  (function () {
+    "use strict";
+    var REPO = "https://github.com/Shattermoon/moondesk";
+    var nav = document.getElementById("nav");
+    var list = document.getElementById("list");
+    var countEl = document.getElementById("count");
+    var qEl = document.getElementById("q");
+    var kind = "all";
+    var query = "";
+    var data = [];
+
+    addEventListener("scroll", function () { nav.classList.toggle("scrolled", scrollY > 8); }, { passive: true });
+    document.querySelector(".filters").addEventListener("click", function (e) {
+      var b = e.target.closest("button[data-kind]");
+      if (!b) return;
+      kind = b.getAttribute("data-kind");
+      document.querySelectorAll(".filters button").forEach(function (x) { x.setAttribute("aria-pressed", String(x === b)); });
+      draw();
+    });
+    qEl.addEventListener("input", function () { query = qEl.value.trim().toLowerCase(); draw(); });
+
+    function esc(t) { return String(t).replace(/[&<>"']/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]; }); }
+    function textOf(item) { return typeof item === "string" ? item : item.t; }
+    function prOf(item) { return typeof item === "string" ? null : item.pr || null; }
+    function hay(r) {
+      var parts = [r.tag, r.headline, r.summary];
+      ["added", "improved", "fixed"].forEach(function (k) { (r[k] || []).forEach(function (it) { parts.push(textOf(it)); }); });
+      return parts.join(" ").toLowerCase();
+    }
+    function fmtDate(iso) {
+      var d = new Date(iso + "T00:00:00Z");
+      return d.toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" });
+    }
+    function bullets(items) {
+      return "<ul>" + items.map(function (it) {
+        var pr = prOf(it);
+        return "<li>" + esc(textOf(it)) + (pr ? '<a class="more" href="' + REPO + "/pull/" + pr + '">Learn more ↗</a>' : "") + "</li>";
+      }).join("") + "</ul>";
+    }
+    function section(title, items) {
+      if (!items || !items.length) return "";
+      return "<h3>" + title + "</h3>" + bullets(items);
+    }
+
+    function draw() {
+      var shown = data.filter(function (r) {
+        if (kind !== "all" && !(r[kind] && r[kind].length)) return false;
+        if (query && hay(r).indexOf(query) < 0) return false;
+        return true;
+      });
+      var n = shown.length;
+      countEl.textContent = n + (n === 1 ? " update" : " updates") + " · Newest first";
+      if (!shown.length) {
+        list.innerHTML = '<p class="empty">No updates match that search.</p>';
+        return;
+      }
+      list.innerHTML = shown.map(function (r) {
+        var body = kind === "all"
+          ? section("Added", r.added) + section("Improved", r.improved) + section("Fixed", r.fixed)
+          : section(kind.charAt(0).toUpperCase() + kind.slice(1), r[kind]);
+        return '<article class="rel" id="' + esc(r.tag) + '">' +
+          '<div class="bar"><a class="v" href="' + esc(r.url) + '">' + esc(r.tag) + "</a>" +
+          (data[0] && r.tag === data[0].tag ? '<span class="latest">Latest</span>' : "") +
+          '<span class="d">' + esc(fmtDate(r.date)) + "</span></div>" +
+          "<h2>" + esc(r.headline) + "</h2>" +
+          '<p class="lede">' + esc(r.summary) + "</p>" +
+          body +
+          "</article>";
+      }).join("");
+      if (location.hash) {
+        var t = document.getElementById(decodeURIComponent(location.hash.slice(1)));
+        if (t) t.scrollIntoView();
+      }
+    }
+
+    fetch("assets/changelog.json")
+      .then(function (res) { if (!res.ok) throw new Error(res.status); return res.json(); })
+      .then(function (rows) { data = rows; draw(); })
+      .catch(function () {
+        list.innerHTML = '<div class="state">Changelog data could not be loaded. <a href="' + REPO + '">Open the GitHub repo</a>.</div>';
+      });
+  })();
+  </script>
+</body>
+</html>

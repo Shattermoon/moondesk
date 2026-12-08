@@ -82,7 +82,7 @@ export function isVersionOnlyReleaseCommit(sha, command = git) {
       metadata[1] !== '41898282+github-actions[bot]@users.noreply.github.com' ||
       !/^chore\(release\): v\d+\.\d+\.\d+$/.test(metadata[2] ?? '')) return false;
   const files = command('diff-tree', '--no-commit-id', '--name-only', '-r', sha).split(/\r?\n/).filter(Boolean);
-  const allowed = new Set(['package.json', 'Cargo.toml', 'Cargo.lock', 'extensions/moondesk-worker-companion/manifest.json']);
+  const allowed = new Set(['package.json', 'Cargo.toml', 'Cargo.lock', 'extensions/moondesk-worker-companion/manifest.json', 'site/assets/changelog.json']);
   return files.length >= 3 && files.every((file) => allowed.has(file));
 }
 

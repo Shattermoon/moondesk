@@ -128,13 +128,16 @@ If you touch `npm/`, `package.json`, release scripts, update behavior, binary bo
 node --check .github/scripts/npm-oidc-preflight.mjs
 node --check .github/scripts/pr-changelog.mjs
 node --check .github/scripts/pr-changelog.test.mjs
+node --check .github/scripts/site-changelog.mjs
+node --check .github/scripts/site-changelog.test.mjs
 node --check .github/scripts/verify-npm-provenance.mjs
 node --check npm/moondesk.js
 node --check npm/install-binary.js
 node --check npm/update-manager.js
 node --check .github/scripts/verify-npm-package.mjs
 node --check .github/scripts/verify-managed-browser-manifest.mjs
-node --test .github/scripts/pr-changelog.test.mjs
+node --test .github/scripts/pr-changelog.test.mjs .github/scripts/release-prs.test.mjs .github/scripts/site-changelog.test.mjs
+node .github/scripts/site-changelog.mjs validate site/assets/changelog.json
 node --test npm/install-binary.test.js npm/update-manager.test.js npm/moondesk.test.js
 node .github/scripts/verify-managed-browser-manifest.mjs
 node .github/scripts/verify-npm-package.mjs
@@ -265,7 +268,7 @@ Maintainers can explicitly override the bump by applying exactly one of:
 - `release:minor`
 - `release:major`
 
-The automated release pipeline validates the merged source and the merged PR's `## Changelog`, creates a versioned candidate, builds and smoke-tests all supported release targets, renders the GitHub Release notes from that validated changelog, creates/verifies release assets and checksums, publishes npm through Trusted Publishing/OIDC, verifies provenance, and performs a fresh-install bootstrap test.
+The automated release pipeline validates the merged source and the merged PR's `## Changelog`, creates a versioned candidate, writes `site/assets/changelog.json` from those changelog bullets, builds and smoke-tests all supported release targets, renders the GitHub Release notes from that validated changelog, creates/verifies release assets and checksums, publishes npm through Trusted Publishing/OIDC, verifies provenance, and performs a fresh-install bootstrap test. GitHub Pages then publishes `site/` from the GitHub Release. Do not hand-edit the site changelog on a normal feature/fix PR.
 
 See [`docs/RELEASING.md`](docs/RELEASING.md) before modifying release automation.
 

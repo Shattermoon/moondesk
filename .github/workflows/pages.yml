@@ -2,8 +2,12 @@ name: Pages
 
 # Publishes the static project website in site/ to GitHub Pages.
 # Repository settings must use "GitHub Actions" as the Pages source.
+# Release publication is the deploy path for changelog.json written on the
+# version commit: GITHUB_TOKEN pushes to main do not retrigger this workflow.
 on:
   workflow_dispatch:
+  release:
+    types: [published]
   push:
     branches: [main]
     paths:

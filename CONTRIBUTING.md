@@ -268,7 +268,7 @@ Maintainers can explicitly override the bump by applying exactly one of:
 - `release:minor`
 - `release:major`
 
-The automated release pipeline validates the merged source and the merged PR's `## Changelog`, creates a versioned candidate, writes `site/assets/changelog.json` from those changelog bullets, builds and smoke-tests all supported release targets, renders the GitHub Release notes from that validated changelog, creates/verifies release assets and checksums, publishes npm through Trusted Publishing/OIDC, verifies provenance, and performs a fresh-install bootstrap test. GitHub Pages then publishes `site/` from the GitHub Release. Do not hand-edit the site changelog on a normal feature/fix PR.
+The automated release pipeline validates the merged source and the merged PR's `## Changelog`, creates a versioned candidate, writes `site/assets/changelog.json` from those changelog bullets, builds and smoke-tests all supported release targets, renders the GitHub Release notes from that validated changelog, creates/verifies release assets and checksums, publishes npm through Trusted Publishing/OIDC, verifies provenance, and performs a fresh-install bootstrap test. After the GitHub Release is verified, the release job dispatches the Pages workflow against that tag so the website changelog goes live. Do not hand-edit the site changelog on a normal feature/fix PR.
 
 See [`docs/RELEASING.md`](docs/RELEASING.md) before modifying release automation.
 

@@ -4,7 +4,7 @@ import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
 import { dirname } from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { NO_USER_VISIBLE_CHANGELOG, validateChangelog } from "./pr-changelog.mjs";
+import { NO_USER_VISIBLE_CHANGELOG, markdownLineRecords, validateChangelog } from "./pr-changelog.mjs";
 
 const TAG_RE = /^v\d+\.\d+\.\d+$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -21,11 +21,27 @@ function stripMarkdown(text) {
 
 export function parseChangelogBullets(changelog) {
   if (!changelog || changelog.trim() === NO_USER_VISIBLE_CHANGELOG) return [];
+  const records = markdownLineRecords(String(changelog).replace(/\r\n?/g, "\n").split("\n"));
   const bullets = [];
-  for (const line of String(changelog).replace(/\r\n?/g, "\n").split("\n")) {
-    const match = /^[-*+][ \t]+(\S.*)$/.exec(line);
-    if (match) bullets.push(stripMarkdown(match[1]));
+  let current = null;
+  for (const record of records) {
+    const visible = record.visible;
+    const item = /^[-*+][ \t]+(\S.*)$/.exec(visible);
+    if (item) {
+      if (current) bullets.push(stripMarkdown(current));
+      current = item[1];
+      continue;
+    }
+    if (current && /^[ \t]+\S/.test(visible)) {
+      current += ` ${visible.trim()}`;
+      continue;
+    }
+    if (current) {
+      bullets.push(stripMarkdown(current));
+      current = null;
+    }
   }
+  if (current) bullets.push(stripMarkdown(current));
   return bullets;
 }
 

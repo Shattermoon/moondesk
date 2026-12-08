@@ -19,7 +19,7 @@ function trimBlankLines(lines) {
   return lines.slice(start, end).join("\n");
 }
 
-function markdownLineRecords(lines) {
+export function markdownLineRecords(lines) {
   const records = [];
   let fence = null;
   let inHtmlComment = false;

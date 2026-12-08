@@ -39,6 +39,13 @@ test("parses markdown bullets and strips links", () => {
   assert.deepEqual(parseChangelogBullets("No user-visible changelog."), []);
 });
 
+test("ignores fenced sample bullets and keeps continuation lines", () => {
+  assert.deepEqual(
+    parseChangelogBullets("- Fixed startup.\n\n```text\n- sample output\n```\n- Improved recovery.\n  Existing sessions must reconnect."),
+    ["Fixed startup.", "Improved recovery. Existing sessions must reconnect."],
+  );
+});
+
 test("builds a site entry from validated PR changelogs", () => {
   const entry = buildSiteChangelogEntry({
     tag: "v0.17.0",

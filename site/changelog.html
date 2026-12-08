@@ -137,6 +137,7 @@
     var kind = "all";
     var query = "";
     var data = [];
+    var hashDone = false;
 
     addEventListener("scroll", function () { nav.classList.toggle("scrolled", scrollY > 8); }, { passive: true });
     document.querySelector(".filters").addEventListener("click", function (e) {
@@ -196,7 +197,8 @@
           body +
           "</article>";
       }).join("");
-      if (location.hash) {
+      if (!hashDone && location.hash) {
+        hashDone = true;
         var t = document.getElementById(decodeURIComponent(location.hash.slice(1)));
         if (t) t.scrollIntoView();
       }

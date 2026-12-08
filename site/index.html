@@ -787,7 +787,7 @@
           <div class="qx-h"><span class="tag">Optional</span><h3>Add the Companion</h3><p>Only needed for Workers, or to let ChatGPT work in a tab of your own browser.</p></div>
           <ol>
             <li><b>Open the folder.</b> In MoonDesk, go to Settings → Workers → Open Worker Companion folder.</li>
-            <li><b>Load the extension.</b> Open <code>chrome://extensions</code> (or <code>edge://</code>, <code>brave://</code>), turn on Developer mode, choose Load unpacked, and select that folder.</li>
+            <li><b>Load the extension.</b> Open <code>chrome://extensions</code> (or <code>edge://extensions</code>, <code>brave://extensions</code>), turn on Developer mode, choose Load unpacked, and select that folder.</li>
             <li><b>Open ChatGPT in that browser.</b> The Companion finds MoonDesk and pairs on its own.</li>
             <li><b>Save a Worker profile.</b> In the Companion popup, choose a model and reasoning effort, then save.</li>
           </ol>
@@ -1036,7 +1036,12 @@
         b.addEventListener("click", function () { go(i); });
         b.addEventListener("keydown", function (e) {
           var d = e.key === "ArrowRight" ? 1 : e.key === "ArrowLeft" ? -1 : 0;
-          if (d) { e.preventDefault(); go(cur + d); stepsEl.children[Math.max(0, Math.min(STEPS.length - 1, cur + d))].focus(); }
+          if (d) {
+            e.preventDefault();
+            var next = Math.max(0, Math.min(STEPS.length - 1, cur + d));
+            go(next);
+            stepsEl.children[next].focus();
+          }
         });
         stepsEl.appendChild(b);
       });

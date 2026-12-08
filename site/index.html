@@ -88,6 +88,7 @@
     .moon-box { display: grid; place-items: center; }
     .moon-box img { width: 190px; height: 190px; }
     .t-keys { padding: 8px 14px; margin-bottom: 14px; color: #bdbdbd; white-space: nowrap; }
+    .t-keys > span { display: inline-block; margin-right: 12px; white-space: nowrap; }
     .t-keys b { color: #f472b6; font-weight: 500; }
     .t-row2 { display: grid; grid-template-columns: minmax(0, .9fr) minmax(0, 1.5fr); gap: 10px; height: 262px; }
     .logs { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; justify-content: flex-end; height: 100%; overflow: hidden; }
@@ -402,6 +403,39 @@
       .qx { grid-template-columns: 1fr; }
       .qx-f { grid-column: auto; }
     }
+    @media (max-width: 720px) {
+      .tui-fit { overflow: visible; }
+      .tui {
+        position: relative;
+        width: 100%;
+        transform: none !important;
+        font-size: 12px;
+        line-height: 1.4;
+        padding: 12px 10px 10px;
+      }
+      .t-row1 {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) 108px;
+        grid-template-rows: auto auto;
+        height: auto;
+        gap: 12px;
+        margin-bottom: 12px;
+      }
+      .t-row1 > .box:first-child { grid-column: 1 / -1; }
+      .moon-box { padding: 8px; }
+      .moon-box img { width: 88px; height: 88px; }
+      .kv { grid-template-columns: 78px minmax(0, 1fr); column-gap: 8px; padding-left: 6px; }
+      .kv dd { white-space: normal; overflow: visible; text-overflow: unset; overflow-wrap: anywhere; }
+      .conn { margin: 10px 0 0 6px; }
+      .conn .wire { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; white-space: normal; }
+      .conn .wire span { flex: 1 1 64px; min-width: 48px; overflow: hidden; }
+      .t-title { overflow-wrap: anywhere; }
+      .t-keys { white-space: normal; line-height: 1.75; padding: 10px 12px 8px; }
+      .t-row2 { display: grid; grid-template-columns: 1fr; height: auto; gap: 12px; }
+      .t-row2 > .box { height: 196px; }
+      .logs li { white-space: normal; }
+      .cmds li { grid-template-columns: 18px minmax(0, 64px) minmax(0, 1fr) minmax(0, 92px); gap: 6px; }
+    }
     @media (max-width: 640px) {
       .wrap { padding: 0 16px; }
       .links .hs { display: none; }
@@ -522,7 +556,7 @@
               </div>
               <div class="box moon-box"><span class="lg">ClippyMoon</span><img class="px" src="assets/clippymoon.gif" alt="" width="190" height="190"></div>
             </div>
-            <div class="box t-keys"><span class="lg">Keys · Focus: Shell Commands</span><b>[q]</b> Quit &nbsp; <b>[w]</b> Manage &nbsp; <b>[Tab]</b> Focus &nbsp; <b>[↑/↓]</b> Navigate &nbsp; <b>[PgUp/PgDn]</b> Page &nbsp; <b>[Enter/Space]</b> Open/Select &nbsp; <b>[c]</b> Clear View</div>
+            <div class="box t-keys"><span class="lg">Keys · Focus: Shell Commands</span><span><b>[q]</b> Quit</span><span><b>[w]</b> Manage</span><span><b>[Tab]</b> Focus</span><span><b>[↑/↓]</b> Navigate</span><span><b>[PgUp/PgDn]</b> Page</span><span><b>[Enter/Space]</b> Open/Select</span><span><b>[c]</b> Clear View</span></div>
             <div class="t-row2">
               <div class="box"><span class="lg">Logs</span><ul class="logs" id="t-logs"></ul></div>
               <div class="box focus"><span class="lg">Shell Commands [focused]</span><ul class="cmds" id="t-cmds"></ul></div>
@@ -909,9 +943,16 @@
     /* ── TUI replica ─────────────────────── */
     (function () {
       var fit = $("#tui-fit"), el = $("#tui-el"), spacer = h("div", ""); spacer.style.height = "1px"; fit.appendChild(spacer);
-      var TUI_W = 1040;
+      var TUI_W = 1040, FLUID = 720;
       function resize() {
-        var s = Math.max(.56, Math.min(1, fit.clientWidth / TUI_W));
+        if (fit.clientWidth < FLUID) {
+          el.style.transform = "";
+          fit.style.height = "";
+          spacer.style.display = "none";
+          return;
+        }
+        spacer.style.display = "";
+        var s = Math.min(1, fit.clientWidth / TUI_W);
         el.style.transform = "scale(" + s + ")";
         fit.style.height = (el.offsetHeight * s) + "px";
         spacer.style.width = (TUI_W * s) + "px";

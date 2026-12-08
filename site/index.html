@@ -1,0 +1,1179 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MoonDesk — Turn ChatGPT into a local coding agent</title>
+  <meta name="description" content="MoonDesk is an open-source local MCP host that gives ChatGPT files, shell jobs, browser automation, many workspaces, workers, and handoffs — through one tunnel. No OpenAI API key.">
+  <meta property="og:title" content="MoonDesk">
+  <meta property="og:description" content="Turn ChatGPT into a local coding agent. Many projects, many agents, one local MCP host, one tunnel.">
+  <meta property="og:type" content="website">
+  <meta property="og:image" content="assets/clippymoon.gif">
+  <meta name="theme-color" content="#ffffff">
+  <link rel="icon" href="assets/clippymoon.gif" type="image/gif">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <script>document.documentElement.classList.add("js");</script>
+  <style>
+    :root {
+      --bg: #ffffff;
+      --ink: #0a0a0a;
+      --ink-2: #3d3d3d;
+      --muted: #737373;
+      --faint: #a3a3a3;
+      --line: #e8e8e8;
+      --line-2: #d4d4d4;
+      --soft: #f6f6f6;
+      --term: #0a0a0a;
+      --term-ink: #ededed;
+      --term-dim: #7a7a7a;
+      --sun: #f5a524;
+      --sun-ink: #b45309;
+      --sun-soft: #fff6e6;
+      --ws1: #2563eb;
+      --ws2: #7c3aed;
+      --ws3: #059669;
+      --ok: #16a34a;
+      --bad: #e11d48;
+      --sans: "Geist", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      --ease: cubic-bezier(.32, .72, 0, 1);
+      color-scheme: light;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    html { -webkit-text-size-adjust: 100%; scroll-behavior: smooth; }
+    body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.6 var(--sans); -webkit-font-smoothing: antialiased; overflow-x: hidden; }
+    a { color: inherit; text-decoration: none; }
+    img { display: block; }
+    code, .mono { font-family: var(--mono); }
+    ::selection { background: var(--sun); color: var(--ink); }
+    .wrap { max-width: 1160px; margin: 0 auto; padding: 0 24px; }
+    .px { image-rendering: pixelated; }
+
+    /* ── nav ─────────────────────────────── */
+    nav { position: sticky; top: 0; z-index: 20; background: rgba(255,255,255,.82); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); border-bottom: 1px solid transparent; transition: border-color .3s; }
+    nav.scrolled { border-bottom-color: var(--line); }
+    nav .wrap { height: 64px; display: flex; align-items: center; justify-content: space-between; }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; letter-spacing: -.02em; }
+    .brand img { width: 24px; height: 24px; }
+    .links { display: flex; align-items: center; gap: 26px; font-size: .9rem; color: var(--muted); }
+    .links a:hover { color: var(--ink); }
+    .pill { display: inline-flex; align-items: center; gap: 8px; height: 34px; padding: 0 14px; border-radius: 999px; background: var(--ink); color: var(--bg) !important; font-weight: 500; }
+    .pill svg { width: 15px; height: 15px; }
+
+    /* ── type ────────────────────────────── */
+    .eyebrow { font: 500 .74rem var(--mono); letter-spacing: .14em; text-transform: uppercase; color: var(--sun-ink); display: inline-flex; gap: 10px; align-items: center; }
+    .eyebrow::before { content: ""; width: 18px; height: 2px; border-radius: 2px; background: var(--sun); }
+    h1 { font-size: clamp(2.6rem, 5.6vw, 4.1rem); line-height: .98; letter-spacing: -.055em; font-weight: 600; margin: 22px 0 22px; }
+    h2 { font-size: clamp(2rem, 4.4vw, 3.3rem); line-height: 1.02; letter-spacing: -.045em; font-weight: 600; margin: 18px 0 16px; }
+    h1, h2 { text-wrap: balance; }
+    .logs li, .ticker div, .feed div, .jobs .out div { flex-shrink: 0; }
+    h3 { font-size: 1.2rem; letter-spacing: -.02em; font-weight: 600; margin: 0 0 8px; }
+    .lede { font-size: clamp(1.05rem, 1.6vw, 1.2rem); color: var(--ink-2); max-width: 34rem; margin: 0; }
+    .sub { color: var(--muted); max-width: 40rem; margin: 0; font-size: 1.05rem; }
+
+    /* ── hero ────────────────────────────── */
+    .hero { padding: 72px 0 56px; }
+    .hero .grid { display: grid; grid-template-columns: 1.05fr 1fr; gap: 40px; align-items: center; }
+    .install { display: inline-flex; align-items: center; gap: 14px; margin-top: 34px; height: 52px; padding: 0 6px 0 18px; border: 1px solid var(--line-2); border-radius: 12px; font: 500 .95rem var(--mono); max-width: 100%; background: var(--bg); }
+    .install .pr { color: var(--faint); user-select: none; }
+    .install code { white-space: nowrap; overflow-x: auto; }
+    .copy { height: 38px; padding: 0 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--soft); font: 500 .78rem var(--sans); color: var(--ink); cursor: pointer; display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; transition: background .2s; }
+    .copy:hover { background: #ececec; }
+    .copy svg { width: 14px; height: 14px; }
+    .cta { display: flex; gap: 10px; margin-top: 14px; flex-wrap: wrap; }
+    .btn { display: inline-flex; align-items: center; gap: 8px; height: 46px; padding: 0 20px; border-radius: 12px; font-weight: 500; font-size: .95rem; border: 1px solid var(--line-2); transition: background .2s, transform .2s var(--ease); }
+    .btn:hover { transform: translateY(-1px); background: var(--soft); }
+    .btn.dark { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+    .btn.dark:hover { background: #262626; }
+    .btn svg { width: 16px; height: 16px; }
+    .facts { display: flex; flex-wrap: wrap; gap: 8px 20px; margin: 30px 0 0; padding: 0; list-style: none; font: .8rem var(--mono); color: var(--muted); }
+    .facts li::before { content: "— "; color: var(--faint); }
+
+    .figure { position: relative; }
+    .figure .stage { border: 1px solid var(--line); border-radius: 20px; background: var(--bg); cursor: crosshair; }
+    .figure::before { content: ""; position: absolute; inset: -12% -8% -4%; z-index: -1; background: radial-gradient(45% 45% at 55% 45%, rgba(245,165,36,.22), transparent 70%), radial-gradient(35% 35% at 25% 75%, rgba(124,58,237,.12), transparent 70%), radial-gradient(35% 35% at 85% 80%, rgba(37,99,235,.12), transparent 70%); filter: blur(10px); }
+    .hero .grid > div:first-child, .figure { position: relative; z-index: 0; }
+    .figure .tags { position: absolute; top: 16px; left: 18px; right: 18px; display: flex; justify-content: space-between; font: .72rem var(--mono); color: var(--muted); pointer-events: none; z-index: 1; }
+    .figure .tags b { color: var(--ink); font-weight: 500; }
+    .figure .cap { margin: 12px 4px 0; font: .78rem var(--mono); color: var(--muted); display: flex; justify-content: space-between; gap: 12px; }
+
+    /* ── reveal ──────────────────────────── */
+    .js .rv { opacity: 0; transform: translateY(18px); transition: opacity .9s var(--ease), transform .9s var(--ease); transition-delay: var(--d, 0s); }
+    .js .rv.in { opacity: 1; transform: none; }
+
+    section { padding: 120px 0; border-top: 1px solid var(--line); }
+    .head { display: grid; grid-template-columns: 1fr 1fr; gap: 40px; align-items: end; margin-bottom: 56px; }
+    .head .sub { justify-self: end; }
+
+    /* ── TUI ─────────────────────────────── */
+    .tui-sec { background: var(--term); color: var(--term-ink); border-top: 0; }
+    .tui-sec .eyebrow, .tui-sec .sub { color: var(--term-dim); }
+    .tui-sec .sub code { color: var(--term-ink); }
+    .tui-fit { position: relative; width: 100%; overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; }
+    .tui {
+      position: absolute; top: 0; left: 0; width: 1040px; transform-origin: 0 0;
+      font: 13.5px/1.42 var(--mono); color: #d6d6d6; background: #050505;
+      border: 1px solid #262626; border-radius: 14px; padding: 14px; box-shadow: 0 40px 120px -40px rgba(255,255,255,.08);
+    }
+    .tui .chrome { display: flex; gap: 7px; margin: 0 0 12px 2px; }
+    .tui .chrome i { width: 10px; height: 10px; border-radius: 50%; background: #2a2a2a; }
+    .box { position: relative; border: 1.5px solid #4b5578; border-radius: 6px; padding: 12px 14px 10px; }
+    .box > .lg { position: absolute; top: -10px; left: 10px; padding: 0 5px; background: #050505; color: #8b95c9; }
+    .box.focus { border-color: #f472b6; }
+    .box.focus > .lg { color: #f472b6; }
+    .t-title { padding: 9px 14px; font-weight: 600; color: #c4a5ff; margin-bottom: 14px; }
+    .t-row1 { display: grid; grid-template-columns: 1.7fr 1fr .85fr; gap: 10px; height: 318px; margin-bottom: 14px; }
+    .kv { display: grid; grid-template-columns: 96px 1fr; column-gap: 10px; padding-left: 14px; margin: 0; }
+    .kv dt { color: #fff; font-weight: 600; }
+    .kv dd { margin: 0; color: #7dd3fc; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .kv .on { color: #7dd3fc; }
+    .kv .ok { color: #4ade80; } .kv .bad { color: #f87171; } .kv .dim { color: #8b95c9; }
+    .kv .blk { color: #555; letter-spacing: -1px; }
+    .conn { margin: 14px 0 0 14px; }
+    .conn .st { color: #7dd3fc; font-weight: 600; }
+    .conn .wire { color: #4ade80; font-weight: 600; white-space: pre; }
+    .conn .wire b { color: #8b95c9; font-weight: 600; } .conn .wire i { font-style: normal; color: #c4a5ff; }
+    .conn .wire span { color: #555; }
+    .ws-list { list-style: none; margin: 0; padding: 0; }
+    .ws-list li { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #7dd3fc; transition: color .3s; }
+    .ws-list li .m { display: inline-block; width: 16px; color: #8b95c9; }
+    .ws-list li.sel { color: #fff; font-weight: 600; }
+    .ws-list li.act { color: #fff; }
+    .ws-list li.act .m { color: #4ade80; }
+    .ws-list li .s { color: #7dd3fc; }
+    .ws-list li.act .s { color: #4ade80; }
+    .moon-box { display: grid; place-items: center; }
+    .moon-box img { width: 190px; height: 190px; }
+    .t-keys { padding: 8px 14px; margin-bottom: 14px; color: #bdbdbd; white-space: nowrap; }
+    .t-keys b { color: #f472b6; font-weight: 500; }
+    .t-row2 { display: grid; grid-template-columns: .9fr 1.5fr; gap: 10px; height: 262px; }
+    .logs { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; justify-content: flex-end; height: 100%; overflow: hidden; }
+    .logs li { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #cfcfcf; animation: tin .35s var(--ease) both; }
+    .logs li .tm { color: #8b95c9; } .logs li .lv { color: #7dd3fc; }
+    .logs li:last-child { color: #fff; font-weight: 600; }
+    .cmds { list-style: none; margin: 0; padding: 0; }
+    .cmds li { display: grid; grid-template-columns: 22px 92px 1fr 130px; gap: 8px; white-space: nowrap; animation: tin .35s var(--ease) both; padding: 1px 0; }
+    .cmds li .id { color: #777; } .cmds li .w { color: #c4a5ff; overflow: hidden; text-overflow: ellipsis; } .cmds li .c { color: #fff; overflow: hidden; text-overflow: ellipsis; }
+    .cmds li .s { text-align: right; color: #4ade80; } .cmds li .s.run { color: #fbbf24; }
+    @keyframes tin { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+    .blink { animation: blink 1s steps(1) infinite; }
+    @keyframes blink { 50% { opacity: 0; } }
+    .tui-notes { display: grid; grid-template-columns: repeat(4, 1fr); gap: 24px; margin-top: 48px; }
+    .tui-notes div { border-top: 1px solid #262626; padding-top: 16px; font-size: .92rem; color: var(--term-dim); }
+    .tui-notes b { display: block; color: var(--term-ink); font-weight: 500; margin-bottom: 4px; }
+
+    /* ── flow (how it works) ─────────────── */
+    .flow-wrap { border: 1px solid var(--line); border-radius: 20px; overflow: hidden; }
+    .steps { display: grid; grid-template-columns: repeat(5, 1fr); border-bottom: 1px solid var(--line); }
+    .steps button { all: unset; cursor: pointer; padding: 18px 20px 16px; border-right: 1px solid var(--line); position: relative; transition: background .25s; }
+    .steps button:last-child { border-right: 0; }
+    .steps button:hover { background: var(--soft); }
+    .steps button:focus-visible { outline: 1.5px solid var(--ink); outline-offset: -3px; }
+    .steps .n { font: .72rem var(--mono); color: var(--faint); }
+    .steps .t { display: block; font-weight: 600; letter-spacing: -.01em; margin-top: 2px; color: var(--muted); transition: color .25s; }
+    .steps button[aria-selected="true"] .t { color: var(--ink); }
+    .steps .bar { position: absolute; left: 0; bottom: -1px; height: 2px; width: 0; background: var(--sun); }
+    .steps button[aria-selected="true"] .bar { animation: fillbar var(--dur, 6s) linear forwards; }
+    .paused .steps button[aria-selected="true"] .bar { animation: none; width: 100%; }
+    @keyframes fillbar { to { width: 100%; } }
+    .flow-body { display: grid; grid-template-columns: 1fr 300px; }
+    .flow-svg { padding: 12px; border-right: 1px solid var(--line); min-width: 0; }
+    .flow-svg svg { width: 100%; height: auto; display: block; overflow: visible; }
+    .flow-side { padding: 26px 24px; display: flex; flex-direction: column; gap: 14px; }
+    .flow-side h3 { font-size: 1.25rem; margin: 0; }
+    .flow-side p { margin: 0; color: var(--ink-2); font-size: .95rem; }
+    .ticker { margin-top: auto; border-top: 1px solid var(--line); padding-top: 14px; font: .74rem/1.65 var(--mono); color: var(--muted); height: 150px; overflow: hidden; display: flex; flex-direction: column; justify-content: flex-end; }
+    .ticker div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; animation: tin .3s var(--ease) both; }
+    .ticker div:last-child { color: var(--ink); }
+
+    .fl text { font-family: var(--sans); fill: var(--ink); }
+    .fl .mono { font-family: var(--mono); }
+    .fl .card, .fl .boxr { fill: #fff; stroke: var(--line-2); stroke-width: 1; transition: stroke .3s; }
+    .fl .wire { fill: none; stroke: var(--line-2); stroke-width: 1; }
+    .fl .tube { fill: #fff; stroke: var(--ink); stroke-width: 1; }
+    .fl .tube-c { fill: none; stroke: var(--line-2); stroke-dasharray: 2 5; }
+    .fl .host { fill: none; stroke: var(--ink); stroke-width: 1; stroke-dasharray: 4 4; }
+    .fl .t1 { font-size: 14px; font-weight: 600; letter-spacing: -.01em; }
+    .fl .t2 { font-size: 11.5px; fill: var(--muted); }
+    .fl .t3 { font-size: 10.5px; fill: var(--muted); letter-spacing: .08em; text-transform: uppercase; }
+    .fl g.grp { transition: opacity .45s var(--ease); }
+    .fl.dim g.grp { opacity: .38; }
+    .fl.dim g.grp.on { opacity: 1; }
+    .fl .flash .card { stroke: var(--c, var(--ink)); stroke-width: 1.75; }
+    .fl .flash .boxr { stroke: var(--sun); stroke-width: 1.75; }
+    .fl .pk { fill: var(--c, var(--ink)); }
+    .fl .pk.back { fill: #fff; stroke: var(--c, var(--ink)); stroke-width: 2; }
+    .fl .wsdot { fill: var(--c); }
+    .fl .wire.c { stroke: var(--c); stroke-opacity: .45; }
+    .fl .tube { stroke: var(--sun); stroke-width: 1.5; }
+    .fl .tube-c { stroke: var(--sun); stroke-opacity: .5; }
+    .fl .call { font-family: var(--mono); font-size: 10px; fill: var(--ink); }
+    .fl .chip { fill: var(--soft); stroke: var(--line); }
+    .fl .chip-t { font-family: var(--mono); font-size: 9.5px; fill: var(--ink-2); }
+    .fl .chip.lit { fill: var(--c, var(--ink)); stroke: var(--c, var(--ink)); }
+    .fl .chip.lit + .chip-t { fill: #fff; }
+
+    /* ── features ────────────────────────── */
+    .feat { display: grid; grid-template-columns: 1fr 1.15fr; gap: 64px; align-items: center; padding: 72px 0; border-top: 1px solid var(--line); }
+    .feat.first { border-top: 0; padding-top: 0; }
+    .feat.flip .txt { order: 2; }
+    .feat .num { font: .74rem var(--mono); color: var(--sun-ink); }
+    .feat h3 { font-size: clamp(1.6rem, 2.8vw, 2.2rem); letter-spacing: -.04em; line-height: 1.08; margin: 10px 0 14px; }
+    .feat p { color: var(--ink-2); margin: 0 0 18px; }
+    .feat ul { list-style: none; padding: 0; margin: 0; display: grid; gap: 8px; font-size: .94rem; color: var(--ink-2); }
+    .feat ul li { position: relative; padding-left: 20px; }
+    .feat ul li::before { content: "↳"; position: absolute; left: 0; top: 0; color: var(--faint); font-family: var(--mono); font-size: .85rem; }
+    .feat ul code { font-size: .85em; }
+    .viz { border: 1px solid var(--line); border-radius: 18px; background: var(--bg); min-height: 340px; padding: 22px; position: relative; overflow: hidden; display: flex; flex-direction: column; justify-content: center; }
+    .viz .vt { position: absolute; top: 14px; left: 18px; font: .7rem var(--mono); color: var(--faint); letter-spacing: .06em; text-transform: uppercase; }
+    .viz .vb { margin-top: 26px; }
+
+    /* isolation */
+    .iso { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+    .iso .col { border: 1px solid var(--line); border-radius: 12px; padding: 12px; font: .74rem/1.75 var(--mono); color: var(--muted); transition: border-color .3s, background .3s; overflow: hidden; }
+    .iso .col b { display: flex; align-items: center; gap: 6px; color: var(--ink); font-weight: 600; font-size: .8rem; margin-bottom: 4px; }
+    .iso .col b::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--c); flex-shrink: 0; }
+    .iso .col.hot { border-color: var(--c); box-shadow: 0 0 0 3px color-mix(in srgb, var(--c) 14%, transparent); }
+    .iso .col.bad { border-color: var(--bad); background: #fff1f3; box-shadow: 0 0 0 3px rgba(225,29,72,.1); }
+    .feed { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 12px; font: .76rem/1.9 var(--mono); height: 128px; overflow: hidden; display: flex; flex-direction: column; justify-content: flex-end; }
+    .feed div { display: grid; grid-template-columns: 86px minmax(0, 1fr) auto; gap: 10px; white-space: nowrap; animation: tin .3s var(--ease) both; }
+    .feed div span:nth-child(1) { color: var(--muted); overflow: hidden; text-overflow: ellipsis; }
+    .feed div span:nth-child(2) { overflow: hidden; text-overflow: ellipsis; }
+    .feed .x { color: var(--bad); font-weight: 600; }
+    .feed .ok { color: var(--ok); }
+
+    /* jobs */
+    .jobs { font: .78rem/1.6 var(--mono); }
+    .jobs .row { display: grid; grid-template-columns: 26px 1fr 110px; gap: 10px; padding: 9px 0; border-bottom: 1px solid var(--line); align-items: center; }
+    .jobs .row .id { color: var(--faint); }
+    .jobs .row .st { text-align: right; color: var(--muted); }
+    .jobs .row .st.run { color: var(--sun-ink); }
+    .jobs .row .st.done { color: var(--ok); } .jobs .row .st.cx { color: var(--bad); }
+    .jobs .bar2 { grid-column: 2 / 4; height: 2px; background: var(--line); position: relative; overflow: hidden; margin-top: 4px; }
+    .jobs .bar2 i { position: absolute; inset: 0; width: 0; background: var(--ink); transition: width .4s linear; }
+    .jobs .out { margin-top: 14px; background: var(--term); color: #cfcfcf; border-radius: 10px; padding: 12px 14px; height: 120px; overflow: hidden; display: flex; flex-direction: column; justify-content: flex-end; }
+    .jobs .out div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; animation: tin .25s both; }
+    .jobs .out .hi { color: #fff; }
+
+    /* browser */
+    .br { border: 1px solid var(--ink); border-radius: 14px; padding: 32px 14px 14px; position: relative; }
+    .br > .lb, .ctx > .lb { position: absolute; top: 9px; left: 14px; font: .7rem var(--mono); color: var(--ink); }
+    .br > .lb2 { position: absolute; top: 9px; right: 14px; font: .7rem var(--mono); color: var(--muted); }
+    .ctxs { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .ctx { --c: var(--ws1); border: 1px dashed color-mix(in srgb, var(--c) 55%, transparent); background: color-mix(in srgb, var(--c) 3%, transparent); border-radius: 10px; padding: 30px 10px 10px; position: relative; min-height: 196px; }
+    .ctx > .lb { left: 10px; color: var(--muted); }
+    .ctx .jar { font: .66rem var(--mono); color: var(--muted); border-bottom: 1px solid var(--line); padding-bottom: 8px; margin-bottom: 4px; display: flex; gap: 6px; flex-wrap: wrap; }
+    .ctx .jar span { border: 1px solid var(--line); border-radius: 5px; padding: 0 5px; }
+    .tab { display: flex; align-items: center; gap: 8px; border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; font: .7rem var(--mono); margin-top: 6px; animation: tin .4s var(--ease) both; background: #fff; transition: border-color .3s; }
+    .tab i { width: 6px; height: 6px; border-radius: 50%; background: var(--line-2); flex-shrink: 0; transition: background .3s; }
+    .tab span:nth-child(2) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .tab.act { border-color: var(--c); } .tab.act i { background: var(--c); }
+    .ctx > .lb { color: var(--c) !important; }
+    .tab .own { margin-left: auto; color: var(--faint); flex-shrink: 0; }
+    .denied { position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%); font: .7rem var(--mono); background: var(--ink); color: #fff; padding: 5px 9px; border-radius: 6px; opacity: 0; transition: opacity .3s; white-space: nowrap; z-index: 2; }
+    .denied.on { opacity: 1; }
+
+    /* workers */
+    .wk { display: grid; grid-template-columns: 110px 1fr; gap: 18px; align-items: center; }
+    .core { border: 1px solid var(--ink); border-radius: 12px; padding: 14px 10px; text-align: center; font: .76rem var(--mono); color: var(--muted); }
+    .core b { display: block; font: 600 .95rem var(--sans); color: var(--ink); }
+    .lanes { display: grid; gap: 14px; }
+    .lane { display: grid; grid-template-columns: 70px 1fr; gap: 10px; align-items: center; font: .72rem var(--mono); }
+    .lane .nm { color: var(--ink); }
+    .track { display: grid; grid-template-columns: repeat(5, 1fr); position: relative; }
+    .track::before { content: ""; position: absolute; left: 10%; right: 10%; top: 6px; height: 1px; background: var(--line-2); }
+    .track span { position: relative; text-align: center; color: var(--faint); padding-top: 18px; font-size: .64rem; transition: color .3s; }
+    .track span::before { content: ""; position: absolute; top: 2px; left: 50%; margin-left: -4px; width: 8px; height: 8px; border-radius: 50%; background: #fff; border: 1px solid var(--line-2); transition: background .3s, border-color .3s, box-shadow .3s; }
+    .track span.done { color: var(--muted); }
+    .track span.done::before { background: var(--line-2); border-color: var(--line-2); }
+    .track span.cur { color: var(--ink); }
+    .track span.cur::before { background: var(--sun); border-color: var(--sun); box-shadow: 0 0 0 4px rgba(245,165,36,.2); }
+    .track span.cur:last-child::before { background: var(--ok); border-color: var(--ok); box-shadow: 0 0 0 4px rgba(22,163,74,.16); }
+    .wk-foot { margin-top: 22px; display: flex; justify-content: space-between; font: .72rem var(--mono); color: var(--muted); border-top: 1px solid var(--line); padding-top: 12px; }
+    .wk-foot span:first-child { color: var(--ink); }
+
+    /* handoff */
+    .ho { display: grid; grid-template-columns: 1fr 64px 1fr; align-items: center; gap: 8px; }
+    .conv { border: 1px solid var(--line); border-radius: 12px; padding: 12px; min-height: 160px; font: .72rem var(--mono); position: relative; }
+    .conv .hd { font-family: var(--sans); font-weight: 600; font-size: .85rem; margin-bottom: 10px; }
+    .conv .ln { height: 6px; border-radius: 3px; background: var(--soft); margin: 8px 0; }
+    .conv .ln.s { width: 60%; } .conv .ln.m { width: 82%; }
+    .conv.b .ln { background: transparent; transition: background .5s; }
+    .conv.b.got .ln { background: var(--line-2); }
+    .arrow { position: relative; height: 1px; background: var(--line-2); }
+    .doc { position: absolute; top: 50%; left: 0; width: 30px; height: 38px; margin-top: -19px; border: 1px solid var(--ink); border-radius: 5px; background: #fff; }
+    .doc::before, .doc::after { content: ""; position: absolute; left: 6px; right: 6px; height: 1px; background: var(--ink); top: 11px; }
+    .doc::after { top: 18px; right: 11px; }
+    .chk { margin-top: 18px; display: grid; gap: 6px; font: .76rem var(--mono); }
+    .chk div { display: grid; grid-template-columns: 22px 1fr auto; color: var(--faint); transition: color .3s; }
+    .chk div.ok { color: var(--ink); }
+    .chk div.ok span:first-child { color: var(--ok); }
+    .chk div .r { color: var(--muted); }
+
+    /* verify */
+    .vf { font: .78rem/1.7 var(--mono); }
+    .vf .st { display: grid; grid-template-columns: 20px 1fr; color: var(--faint); transition: color .3s; padding: 3px 0; }
+    .vf .st.ok { color: var(--ink); }
+    .vf .st.ok span:first-child { color: var(--ok); }
+    .hash { margin: 14px 0; border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; font-size: .72rem; word-break: break-all; }
+    .hash .lbl { color: var(--faint); display: block; margin-bottom: 2px; letter-spacing: .06em; }
+    .hash .m { color: var(--ok); } .hash .p { color: var(--line-2); }
+
+    /* ── tools ───────────────────────────── */
+    .tools { display: grid; grid-template-columns: repeat(3, 1fr); border: 1px solid var(--line); border-radius: 18px; overflow: hidden; }
+    .tg { padding: 24px; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+    .tg:nth-child(3n) { border-right: 0; }
+    .tg:nth-last-child(-n+3) { border-bottom: 0; }
+    .tg h4 { margin: 0 0 4px; font-size: .95rem; letter-spacing: -.01em; }
+    .tg p { margin: 0 0 14px; font-size: .86rem; color: var(--muted); }
+    .tg .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+    .tg .chips code { font-size: .72rem; border: 1px solid var(--line); border-radius: 6px; padding: 3px 7px; color: var(--ink-2); background: var(--soft); transition: background .2s, color .2s; }
+    .tg .chips code:hover { background: var(--sun); border-color: var(--sun); color: var(--ink); }
+
+    /* ── quickstart ──────────────────────── */
+    .qs { display: grid; grid-template-columns: repeat(4, 1fr); border-top: 1px solid var(--ink); }
+    .qs > div { padding: 24px 22px 0 0; }
+    .qs .n { font: .74rem var(--mono); color: var(--sun-ink); }
+    .qs h3 { margin: 8px 0 6px; }
+    .qs p { margin: 0 0 14px; color: var(--ink-2); font-size: .92rem; }
+    .qs pre { margin: 0; background: var(--term); color: #e5e5e5; border-radius: 10px; padding: 12px 14px; font: .76rem/1.6 var(--mono); overflow-x: auto; }
+    .qs code.i { font-size: .8rem; background: var(--soft); border: 1px solid var(--line); border-radius: 5px; padding: 1px 5px; }
+
+    /* ── safety ──────────────────────────── */
+    .safe { display: grid; grid-template-columns: repeat(2, 1fr); border-top: 1px solid var(--line); }
+    .safe > div { padding: 26px 26px 26px 0; border-bottom: 1px solid var(--line); display: grid; grid-template-columns: 40px 1fr; }
+    .safe > div:nth-child(odd) { border-right: 1px solid var(--line); }
+    .safe > div:nth-child(even) { padding-left: 26px; }
+    .safe .n { font: .74rem var(--mono); color: var(--sun-ink); padding-top: 4px; }
+    .safe h3 { font-size: 1.05rem; margin: 0 0 4px; }
+    .safe p { margin: 0; color: var(--muted); font-size: .94rem; }
+    .warn { margin-top: 28px; background: var(--sun-soft); border: 1px solid var(--sun); border-radius: 14px; padding: 18px 22px; font-size: .95rem; display: grid; grid-template-columns: 26px 1fr; }
+    .warn b { font-family: var(--mono); }
+
+    /* ── end ─────────────────────────────── */
+    .end { text-align: center; padding: 140px 0; }
+    .end img { width: 64px; height: 64px; margin: 0 auto 22px; }
+    .end h2 { max-width: 16ch; margin: 0 auto 18px; }
+    .end .sub { margin: 0 auto; }
+    footer { border-top: 1px solid var(--line); padding: 36px 0 48px; font-size: .86rem; color: var(--muted); }
+    footer .row { display: flex; justify-content: space-between; align-items: center; gap: 20px; flex-wrap: wrap; }
+    footer .row .brand { color: var(--ink); }
+    footer .fl2 { display: flex; gap: 22px; flex-wrap: wrap; }
+    footer .fl2 a:hover { color: var(--ink); }
+    footer .dis { margin: 16px 0 0; font-size: .78rem; color: var(--faint); }
+
+    /* ── responsive ──────────────────────── */
+    @media (max-width: 980px) {
+      .hero .grid { grid-template-columns: 1fr; }
+      .head { grid-template-columns: 1fr; gap: 0; } .head .sub { justify-self: start; margin-top: 8px; }
+      .flow-body { grid-template-columns: 1fr; }
+      .flow-svg { border-right: 0; border-bottom: 1px solid var(--line); }
+      .ticker { height: 100px; }
+      .feat { grid-template-columns: 1fr; gap: 32px; }
+      .feat.flip .txt { order: 0; }
+      .tools { grid-template-columns: 1fr 1fr; }
+      .tg:nth-child(3n) { border-right: 1px solid var(--line); }
+      .tg:nth-child(2n) { border-right: 0; }
+      .tg:nth-last-child(-n+3) { border-bottom: 1px solid var(--line); }
+      .tg:nth-last-child(-n+2) { border-bottom: 0; }
+      .qs { grid-template-columns: 1fr 1fr; row-gap: 20px; }
+      .tui-notes { grid-template-columns: 1fr 1fr; }
+    }
+    @media (max-width: 640px) {
+      .wrap { padding: 0 16px; }
+      .links .hs { display: none; }
+      .hero { padding-top: 40px; }
+      section { padding: 84px 0; }
+      .install { font-size: .82rem; gap: 10px; padding-left: 14px; }
+      .copy span { display: none; }
+      .steps button { padding: 12px 4px 10px; text-align: center; }
+      .steps .t { font-size: .72rem; }
+      .tools { grid-template-columns: 1fr; }
+      .tg { border-right: 0 !important; border-bottom: 1px solid var(--line) !important; }
+      .tg:last-child { border-bottom: 0 !important; }
+      .qs { grid-template-columns: 1fr; }
+      .qs > div { padding-right: 0; }
+      .safe { grid-template-columns: 1fr; }
+      .safe > div { border-right: 0 !important; padding-left: 0 !important; padding-right: 0; }
+      .iso { gap: 6px; }
+      .iso .col { padding: 8px; font-size: .6rem; }
+      .feed { font-size: .68rem; }
+      .feed div { grid-template-columns: 64px minmax(0, 1fr) auto; gap: 6px; }
+      .ctxs { grid-template-columns: 1fr; }
+      .ctx { min-height: 0; padding-bottom: 12px; }
+      .br { padding-bottom: 48px; }
+      .wk { grid-template-columns: 1fr; }
+      .lane { grid-template-columns: 58px 1fr; }
+      .tui-notes { grid-template-columns: 1fr; }
+      .viz { padding: 16px; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation-duration: 0s !important; transition: none !important; }
+      .js .rv { opacity: 1; transform: none; }
+    }
+  </style>
+</head>
+<body>
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <symbol id="i-gh" viewBox="0 0 16 16"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></symbol>
+  </svg>
+
+  <nav id="nav">
+    <div class="wrap">
+      <a class="brand" href="./"><img class="px" src="assets/clippymoon.gif" alt="" width="24" height="24">MoonDesk</a>
+      <div class="links">
+        <a class="hs" href="#tui">The app</a>
+        <a class="hs" href="#how">How it works</a>
+        <a class="hs" href="#features">Features</a>
+        <a class="hs" href="#start">Quickstart</a>
+        <a class="pill" href="https://github.com/Shattermoon/moondesk"><svg><use href="#i-gh"/></svg>GitHub</a>
+      </div>
+    </div>
+  </nav>
+
+  <main>
+    <!-- ═══ Hero ═══ -->
+    <header class="hero">
+      <div class="wrap grid">
+        <div>
+          <span class="eyebrow rv">Open-source local MCP host</span>
+          <h1 class="rv" style="--d:.06s">Turn ChatGPT into a local coding agent.</h1>
+          <p class="lede rv" style="--d:.12s">Files, shell jobs, a real browser, many projects and parallel workers — served to ChatGPT from your machine through one local host and one tunnel.</p>
+          <div class="rv" style="--d:.18s">
+            <div class="install"><span class="pr">$</span><code id="cmd1">npm install -g moondesk</code><button class="copy" data-copy="cmd1" type="button" aria-label="Copy install command"><svg><use href="#i-copy"/></svg><span>Copy</span></button></div>
+          </div>
+          <div class="cta rv" style="--d:.22s">
+            <a class="btn dark" href="#how">See how it works<svg><use href="#i-arrow"/></svg></a>
+            <a class="btn" href="https://github.com/Shattermoon/moondesk"><svg><use href="#i-gh"/></svg>GitHub</a>
+          </div>
+          <ul class="facts rv" style="--d:.28s">
+            <li>No OpenAI API key</li><li>No reverse engineering</li><li>Windows · macOS · Linux</li><li>MIT</li>
+          </ul>
+        </div>
+        <div class="figure rv" style="--d:.2s">
+          <div class="tags"><span>one host</span><span>workspace <b id="fig-read">rest</b></span></div>
+          <div class="stage" data-figure="cabinet"></div>
+          <div class="cap"><span>Each drawer is a workspace. Hover one.</span><span>01–05</span></div>
+        </div>
+      </div>
+    </header>
+
+    <!-- ═══ TUI ═══ -->
+    <section class="tui-sec" id="tui">
+      <div class="wrap">
+        <div class="head">
+          <div><span class="eyebrow rv">The app</span><h2 class="rv" style="--d:.06s">One terminal runs it all.</h2></div>
+          <p class="sub rv" style="--d:.12s">Run <code>moondesk</code> in a project. The dashboard shows the server, the tunnel, every workspace, live shell jobs, and each request as ChatGPT makes it.</p>
+        </div>
+        <div class="tui-fit rv" id="tui-fit" style="--d:.1s">
+          <div class="tui" id="tui-el" aria-label="Animated replica of the MoonDesk terminal dashboard" role="img">
+            <div class="chrome"><i></i><i></i><i></i></div>
+            <div class="box t-title">MoonDesk - Turns ChatGPT Web into a coding agent</div>
+            <div class="t-row1">
+              <div class="box"><span class="lg">Status</span>
+                <dl class="kv">
+                  <dt>Version</dt><dd>0.16.1</dd>
+                  <dt>Mode</dt><dd class="on">Both</dd>
+                  <dt>Tool mode</dt><dd>multi-tools</dd>
+                  <dt>Server</dt><dd id="t-server">STARTING</dd>
+                  <dt>ngrok</dt><dd id="t-ngrok">STARTING</dd>
+                  <dt>Browser</dt><dd id="t-browser">IDLE</dd>
+                  <dt>MCP URL</dt><dd>https://<span class="blk">▒▒▒▒▒▒▒▒</span>/<span class="blk">▒▒▒▒▒▒▒▒</span>/mcp &nbsp;Click to reveal</dd>
+                  <dt>Remote</dt><dd class="bad">X</dd>
+                  <dt>Session</dt><dd id="t-session">↓0 &nbsp;↑0 &nbsp;Σ0 &nbsp;ƒ0</dd>
+                  <dt>Browser</dt><dd>Shared agent browser · hidden (headless) · starts on demand</dd>
+                </dl>
+                <div class="conn"><div class="st" id="t-state">awaiting connection<span class="blink">_</span></div><div class="wire" id="t-wire">PC <span>------------------------------</span> <b>Web</b>   <b>Requests</b> <i>0</i></div></div>
+              </div>
+              <div class="box"><span class="lg">Workspaces</span>
+                <ul class="ws-list" id="t-ws"></ul>
+              </div>
+              <div class="box moon-box"><span class="lg">ClippyMoon</span><img class="px" src="assets/clippymoon.gif" alt="" width="190" height="190"></div>
+            </div>
+            <div class="box t-keys"><span class="lg">Keys · Focus: Shell Commands</span><b>[q]</b> Quit &nbsp; <b>[w]</b> Manage &nbsp; <b>[Tab]</b> Focus &nbsp; <b>[↑/↓]</b> Navigate &nbsp; <b>[PgUp/PgDn]</b> Page &nbsp; <b>[Enter/Space]</b> Open/Select &nbsp; <b>[c]</b> Clear View</div>
+            <div class="t-row2">
+              <div class="box"><span class="lg">Logs</span><ul class="logs" id="t-logs"></ul></div>
+              <div class="box focus"><span class="lg">Shell Commands [focused]</span><ul class="cmds" id="t-cmds"></ul></div>
+            </div>
+          </div>
+        </div>
+        <div class="tui-notes">
+          <div class="rv"><b>Status</b>Server, tunnel, browser runtime, and token totals at a glance.</div>
+          <div class="rv" style="--d:.06s"><b>Workspaces</b>Every project the host serves, each marked live while ChatGPT works in it.</div>
+          <div class="rv" style="--d:.12s"><b>Shell commands</b>Each job ChatGPT started, by workspace, with its state.</div>
+          <div class="rv" style="--d:.18s"><b>Logs</b>Startup, health checks, and every routed request.</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ═══ How it works ═══ -->
+    <section id="how">
+      <div class="wrap">
+        <div class="head">
+          <div><span class="eyebrow rv">How it works</span><h2 class="rv" style="--d:.06s">Many chats, many projects, one tunnel.</h2></div>
+          <p class="sub rv" style="--d:.12s">Every ChatGPT conversation and Worker speaks MCP to a connector URL. They all share one ngrok tunnel into one MoonDesk host, which routes each call to the right workspace by its secret slug.</p>
+        </div>
+        <div class="flow-wrap rv" id="flow">
+          <div class="steps" role="tablist" aria-label="How a request flows" id="flow-steps"></div>
+          <div class="flow-body">
+            <div class="flow-svg" id="flow-svg"></div>
+            <div class="flow-side">
+              <span class="eyebrow" id="flow-n">Step 01</span>
+              <h3 id="flow-h"></h3>
+              <p id="flow-p"></p>
+              <div class="ticker" id="flow-tick" aria-hidden="true"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ═══ Features ═══ -->
+    <section id="features">
+      <div class="wrap">
+        <div class="head">
+          <div><span class="eyebrow rv">The breakdown</span><h2 class="rv" style="--d:.06s">Everything a coding agent needs, handled properly.</h2></div>
+          <p class="sub rv" style="--d:.12s">Each surface has a boundary, an owner, and a cleanup path. Here is what happens underneath.</p>
+        </div>
+
+        <div class="feat first">
+          <div class="txt rv">
+            <span class="num">01 — Workspaces</span>
+            <h3>Many projects, one host, no crosstalk.</h3>
+            <p>Each workspace has its own root, secret URL, command jobs, history, quotas, handoffs, and browser storage. A connector only ever reaches its own workspace.</p>
+            <ul><li>File tools reject <code>../</code> traversal and symlink or junction escapes.</li><li>Jobs, output, and history are scoped per workspace.</li><li>Rotate or remove a workspace URL from the TUI.</li></ul>
+          </div>
+          <div class="viz rv" style="--d:.08s" id="v-iso">
+            <span class="vt">workspace boundaries</span>
+            <div class="vb">
+              <div class="iso">
+                <div class="col" data-ws="my-app" style="--c:var(--ws1)"><b>my-app</b>root ~/code/my-app<br>url /••a1/mcp<br>jobs own<br>ctx my-app</div>
+                <div class="col" data-ws="api-server" style="--c:var(--ws2)"><b>api-server</b>root ~/code/api<br>url /••c7/mcp<br>jobs own<br>ctx api-server</div>
+                <div class="col" data-ws="docs-site" style="--c:var(--ws3)"><b>docs-site</b>root ~/code/docs<br>url /••e4/mcp<br>jobs own<br>ctx docs-site</div>
+              </div>
+              <div class="feed" id="iso-feed"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="feat flip">
+          <div class="txt rv">
+            <span class="num">02 — Shell</span>
+            <h3>Real commands, owned from start to stop.</h3>
+            <p>Short commands run inline. Builds, tests, and dev servers run as background jobs that ChatGPT can poll, read, and cancel.</p>
+            <ul><li><code>start_command</code> → <code>poll_command</code> → <code>read_command_output</code>.</li><li>Output is bounded, so a noisy build can't flood the chat.</li><li>Cancel or timeout stops the whole process tree, not just its parent.</li></ul>
+          </div>
+          <div class="viz rv" style="--d:.08s" id="v-jobs">
+            <span class="vt">my-app · command jobs</span>
+            <div class="vb jobs">
+              <div class="row"><span class="id">1</span><span>npm run dev</span><span class="st run" id="j1">● running</span></div>
+              <div class="row"><span class="id">2</span><span>cargo test --locked</span><span class="st" id="j2">queued</span><div class="bar2"><i id="j2b"></i></div></div>
+              <div class="row"><span class="id">3</span><span>npx playwright test</span><span class="st" id="j3">queued</span></div>
+              <div class="out" id="j-out"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="feat">
+          <div class="txt rv">
+            <span class="num">03 — Browser</span>
+            <h3>One browser. Separate logins. Separate tabs.</h3>
+            <p>MoonDesk runs one pinned, checksum-verified Chrome for Testing and drives it directly over CDP. It never touches your personal profile.</p>
+            <ul><li>Cookies and storage are isolated per workspace context.</li><li>Tabs belong to the conversation that opened them.</li><li>Headless by default; switch to visible for logins or CAPTCHAs.</li></ul>
+          </div>
+          <div class="viz rv" style="--d:.08s" id="v-br">
+            <span class="vt">managed chromium</span>
+            <div class="vb">
+              <div class="br"><span class="lb">chromium · one per host</span><span class="lb2">cdp</span>
+                <div class="ctxs">
+                  <div class="ctx" id="ctx-a"><span class="lb">context · my-app</span><div class="jar"><span>session=••</span><span>localStorage</span></div><div class="tabs"></div></div>
+                  <div class="ctx" id="ctx-b" style="--c:var(--ws2)"><span class="lb">context · api-server</span><div class="jar"><span>auth=••</span><span>IndexedDB</span></div><div class="tabs"></div></div>
+                </div>
+                <div class="denied" id="br-denied">conv 3 → my-app tab ✕ not its tab</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="feat flip">
+          <div class="txt rv">
+            <span class="num">04 — Workers · experimental</span>
+            <h3>One Core conversation, parallel Workers.</h3>
+            <p>A Core chat delegates independent tasks to durable Worker chats through the optional Companion extension. Workers report back, finish, and wait idle to be reused.</p>
+            <ul><li>Up to 8 Workers per Core; 1–4 recommended.</li><li>The model and reasoning effort are verified before every assignment.</li><li>An uncertain Send is reconciled — never sent twice blindly.</li></ul>
+          </div>
+          <div class="viz rv" style="--d:.08s" id="v-wk">
+            <span class="vt">workers · lifecycle</span>
+            <div class="vb">
+              <div class="wk">
+                <div class="core"><b>Core</b>conversation</div>
+                <div class="lanes" id="wk-lanes"></div>
+              </div>
+              <div class="wk-foot"><span id="wk-msg">spawn → collect</span><span id="wk-count">0 / 3 idle</span></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="feat">
+          <div class="txt rv">
+            <span class="num">05 — Handoffs</span>
+            <h3>Long tasks survive a fresh conversation.</h3>
+            <p>When a chat gets long, save a checkpoint and resume it in a new conversation. MoonDesk compares the saved Git and job state with what's on disk now.</p>
+            <ul><li><code>create_handoff</code> saves goal, decisions, validation, and next steps.</li><li><code>resume_handoff</code> flags any drift since the checkpoint.</li><li>Secrets never belong in handoff text.</li></ul>
+          </div>
+          <div class="viz rv" style="--d:.08s" id="v-ho">
+            <span class="vt">handoff</span>
+            <div class="vb">
+              <div class="ho">
+                <div class="conv a"><div class="hd">Conversation A</div><div class="ln"></div><div class="ln m"></div><div class="ln s"></div><div class="ln"></div><div class="ln m"></div><div class="ln s"></div></div>
+                <div class="arrow"><div class="doc" id="ho-doc"></div></div>
+                <div class="conv b" id="ho-b"><div class="hd">Conversation B</div><div class="ln"></div><div class="ln m"></div><div class="ln s"></div></div>
+              </div>
+              <div class="chk" id="ho-chk">
+                <div><span>·</span><span>goal &amp; decisions restored</span><span class="r"></span></div>
+                <div><span>·</span><span>git HEAD compared</span><span class="r"></span></div>
+                <div><span>·</span><span>jobs compared</span><span class="r"></span></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="feat flip">
+          <div class="txt rv">
+            <span class="num">06 — Installs &amp; updates</span>
+            <h3>Verified before it ever runs.</h3>
+            <p>The npm package is a small launcher. On first run it downloads the native Rust binary for your platform and checks it against the SHA-256 published with the GitHub Release.</p>
+            <ul><li>A mismatch fails closed — nothing launches.</li><li>Release notes double as the in-app update changelog.</li><li>Antivirus quarantine is reported, not worked around.</li></ul>
+          </div>
+          <div class="viz rv" style="--d:.08s" id="v-vf">
+            <span class="vt">first run</span>
+            <div class="vb vf">
+              <div class="st"><span>·</span><span>npm install -g moondesk</span></div>
+              <div class="st"><span>·</span><span>download native binary from the GitHub Release</span></div>
+              <div class="hash"><span class="lbl">EXPECTED</span><span id="h-exp"></span><span class="lbl" style="margin-top:10px">ACTUAL</span><span id="h-act"></span></div>
+              <div class="st"><span>·</span><span>sha-256 match → launch moondesk</span></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ═══ Tools ═══ -->
+    <section id="tools">
+      <div class="wrap">
+        <div class="head">
+          <div><span class="eyebrow rv">The MCP surface</span><h2 class="rv" style="--d:.06s">The tools ChatGPT gets.</h2></div>
+          <p class="sub rv" style="--d:.12s">Served over MCP <code>2025-11-25</code>. Use the full toolset, or a reduced read-only mode.</p>
+        </div>
+        <div class="tools rv">
+          <div class="tg"><h4>Files</h4><p>Bounded to the workspace root.</p><div class="chips"><code>read</code><code>search</code><code>write</code><code>edit</code><code>delete</code><code>view_image</code><code>view_images</code></div></div>
+          <div class="tg"><h4>Commands</h4><p>Your normal developer shell.</p><div class="chips"><code>run_command</code><code>start_command</code><code>poll_command</code><code>list_commands</code><code>read_command_output</code><code>cancel_command</code></div></div>
+          <div class="tg"><h4>Managed browser</h4><p>Isolated Chromium over CDP.</p><div class="chips"><code>browser_state</code><code>browser_tabs</code><code>browser_navigate</code><code>browser_dom</code><code>browser_cua</code><code>browser_viewport</code><code>view_page</code><code>browser_command</code></div></div>
+          <div class="tg"><h4>Your browser</h4><p>Exact tabs, via the Companion.</p><div class="chips"><code>user_browser_tabs</code><code>user_browser_snapshot</code><code>user_browser_screenshot</code><code>user_browser_navigate</code><code>user_browser_action</code></div></div>
+          <div class="tg"><h4>Workers</h4><p>Delegate to parallel chats.</p><div class="chips"><code>workers</code><code>spawn</code><code>send</code><code>collect</code><code>reuse</code><code>retire</code></div></div>
+          <div class="tg"><h4>Guidance &amp; handoffs</h4><p>Instructions and checkpoints.</p><div class="chips"><code>moondesk_instruction</code><code>create_handoff</code><code>resume_handoff</code><code>complete_handoff</code></div></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ═══ Quickstart ═══ -->
+    <section id="start">
+      <div class="wrap">
+        <div class="head">
+          <div><span class="eyebrow rv">Quickstart</span><h2 class="rv" style="--d:.06s">Running in four steps.</h2></div>
+          <p class="sub rv" style="--d:.12s">Needs Node.js 20.19+, 22.12+ or 23+, and a free ngrok account with a static domain.</p>
+        </div>
+        <div class="qs rv">
+          <div><span class="n">01</span><h3>Install</h3><p>One global package.</p><pre>npm install -g moondesk</pre></div>
+          <div><span class="n">02</span><h3>Start in a project</h3><p>Pick Computer, Browser, or Both. First run asks for your ngrok token and domain.</p><pre>cd my-app
+moondesk</pre></div>
+          <div><span class="n">03</span><h3>Copy the URL</h3><p>Open <code class="i">[w] Workspaces</code> and copy the workspace's MCP URL. Treat it like a password.</p><pre>https://…/&lt;secret&gt;/mcp</pre></div>
+          <div><span class="n">04</span><h3>Connect ChatGPT</h3><p>Add it as a Custom Connector, then add the routing snippet from the <a href="https://github.com/Shattermoon/moondesk#5-add-this-to-chatgpt-custom-instructions" style="text-decoration:underline">README</a>.</p><pre>Authentication: None</pre></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ═══ Safety ═══ -->
+    <section id="safety">
+      <div class="wrap">
+        <div class="head">
+          <div><span class="eyebrow rv">Safety</span><h2 class="rv" style="--d:.06s">Powerful by design. Bounded where it counts.</h2></div>
+          <p class="sub rv" style="--d:.12s">MoonDesk can run commands and change files on your computer. Use it with projects and instructions you trust.</p>
+        </div>
+        <div class="safe rv">
+          <div><span class="n">01</span><div><h3>Workspace-bound files</h3><p>Canonical, filesystem-aware checks — not string prefixes — keep file tools inside the root.</p></div></div>
+          <div><span class="n">02</span><div><h3>Your profile stays yours</h3><p>The managed browser never inherits your cookies or logins. Your own tabs need the Companion and an explicit attach.</p></div></div>
+          <div><span class="n">03</span><div><h3>Secret connector URLs</h3><p>Each workspace URL is a credential. Never share it; rotate it if it leaks.</p></div></div>
+          <div><span class="n">04</span><div><h3>Read-only mode</h3><p>Expose a reduced toolset when a task doesn't need to change anything.</p></div></div>
+        </div>
+        <div class="warn rv"><b>!</b><span>Shell commands inherit your environment, credentials, and OS permissions. The workspace directory is not a sandbox — use a VM or container for untrusted code.</span></div>
+      </div>
+    </section>
+
+    <section class="end">
+      <div class="wrap">
+        <img class="px rv" src="assets/clippymoon.gif" alt="" width="64" height="64">
+        <h2 class="rv" style="--d:.06s">Give ChatGPT a desk.</h2>
+        <p class="sub rv" style="--d:.12s">Install MoonDesk, point it at a project, and start working.</p>
+        <div class="rv" style="--d:.18s">
+          <div class="install"><span class="pr">$</span><code id="cmd2">npm install -g moondesk</code><button class="copy" data-copy="cmd2" type="button" aria-label="Copy install command"><svg><use href="#i-copy"/></svg><span>Copy</span></button></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap">
+      <div class="row">
+        <a class="brand" href="./"><img class="px" src="assets/clippymoon.gif" alt="" width="24" height="24">MoonDesk</a>
+        <div class="fl2">
+          <a href="https://github.com/Shattermoon/moondesk">GitHub</a>
+          <a href="https://www.npmjs.com/package/moondesk">npm</a>
+          <a href="https://github.com/Shattermoon/moondesk/releases">Releases</a>
+          <a href="https://github.com/Shattermoon/moondesk/blob/main/CONTRIBUTING.md">Contributing</a>
+          <a href="https://github.com/Shattermoon/moondesk/blob/main/LICENSE">MIT License</a>
+        </div>
+      </div>
+      <p class="dis">Made by Shattermoon. MoonDesk is an independent open-source project and is not affiliated with or endorsed by OpenAI. The cabinet figure is drawn with Hairline.</p>
+    </div>
+  </footer>
+
+  <!-- Hairline: the kernel, unchanged, and a small host that mounts each figure into its [data-figure] stage. -->
+  <script src="hairline/kernel.js"></script>
+  <script>
+  window.hairline = function (figure) {
+    var stage = document.querySelector('[data-figure="' + figure.name + '"]');
+    if (!stage) return;
+    HL.inject(document);
+    stage.setAttribute("data-hairline", figure.name);
+    stage.setAttribute("data-hairline-theme", "light");
+    stage.setAttribute("role", "img");
+    stage.setAttribute("aria-label", figure.means);
+    var svg = HL.mk("svg", { viewBox: "0 0 400 320", "aria-hidden": "true" }, stage);
+    var out = document.getElementById("fig-read");
+    var read = { set textContent(v) { if (out) out.textContent = v; }, get textContent() { return out ? out.textContent : ""; } };
+    figure.mount({ stage: stage, svg: svg, read: read }, figure.range[1]);
+    if (figure.tour) HL.tour(stage, figure.tour);
+  };
+  </script>
+  <script type="module" src="hairline/cabinet.js"></script>
+
+  <script>
+  (function () {
+    "use strict";
+    var reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+    var $ = function (s, r) { return (r || document).querySelector(s); };
+    var sleep = function (ms) { return new Promise(function (r) { setTimeout(r, ms); }); };
+    function h(tag, cls, html) { var e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; }
+
+    /* nav */
+    var nav = $("#nav");
+    addEventListener("scroll", function () { nav.classList.toggle("scrolled", scrollY > 8); }, { passive: true });
+
+    /* reveal */
+    var rv = document.querySelectorAll(".rv");
+    if ("IntersectionObserver" in window && !reduced) {
+      var io = new IntersectionObserver(function (es) { es.forEach(function (e) { if (e.isIntersecting) { e.target.classList.add("in"); io.unobserve(e.target); } }); }, { threshold: .1, rootMargin: "0px 0px -40px 0px" });
+      rv.forEach(function (el) { io.observe(el); });
+    } else rv.forEach(function (el) { el.classList.add("in"); });
+
+    /* copy */
+    document.querySelectorAll("[data-copy]").forEach(function (b) {
+      b.addEventListener("click", function () {
+        if (!navigator.clipboard) return;
+        navigator.clipboard.writeText($("#" + b.dataset.copy).textContent).then(function () {
+          var s = b.querySelector("span"); if (s) s.textContent = "Copied";
+          b.querySelector("use").setAttribute("href", "#i-check");
+          setTimeout(function () { if (s) s.textContent = "Copy"; b.querySelector("use").setAttribute("href", "#i-copy"); }, 1500);
+        }, function () {});
+      });
+    });
+
+    /* Visibility gate: every loop awaits gate(el) between steps, so animations sleep while offscreen. */
+    var vis = new WeakMap();
+    var vio = "IntersectionObserver" in window ? new IntersectionObserver(function (es) {
+      es.forEach(function (e) { var s = vis.get(e.target); if (!s) return; s.on = e.isIntersecting; if (s.on) { s.waiters.forEach(function (f) { f(); }); s.waiters = []; } });
+    }, { threshold: .05 }) : null;
+    function watch(el) { if (!vis.has(el)) { vis.set(el, { on: !vio, waiters: [] }); if (vio) vio.observe(el); } }
+    function gate(el) { var s = vis.get(el); if (!s || s.on) return Promise.resolve(); return new Promise(function (r) { s.waiters.push(r); }); }
+    async function step(el, ms) { await sleep(ms); await gate(el); }
+    function loop(el, fn) { watch(el); (async function () { await gate(el); while (true) { await fn(); } })(); }
+
+    /* ── TUI replica ─────────────────────── */
+    (function () {
+      var fit = $("#tui-fit"), el = $("#tui-el"), spacer = h("div", ""); spacer.style.height = "1px"; fit.appendChild(spacer);
+      function resize() { var s = Math.max(.56, Math.min(1, fit.clientWidth / el.offsetWidth)); el.style.transform = "scale(" + s + ")"; fit.style.height = (el.offsetHeight * s) + "px"; spacer.style.width = (el.offsetWidth * s) + "px"; }
+      resize(); addEventListener("resize", resize);
+      if (window.ResizeObserver) new ResizeObserver(resize).observe(fit);
+
+      var WS = ["All Workspaces", "my-app", "api-server", "docs-site", "mobile", "infra", "design-system", "data-pipeline"];
+      var wsUl = $("#t-ws");
+      var wsEls = WS.map(function (n, i) {
+        var li = h("li", i === 0 ? "sel" : "", i === 0 ? '<span class="m" style="color:#fff">◆</span>' + n : '<span class="m">○</span>' + n + ' <span class="s">idle</span>');
+        wsUl.appendChild(li); return li;
+      });
+      function wsState(i, st) { var li = wsEls[i]; li.classList.toggle("act", st !== "idle"); li.querySelector(".m").textContent = st === "idle" ? "○" : "●"; li.querySelector(".s").textContent = st; }
+
+      var logs = $("#t-logs"), cmds = $("#t-cmds"), t0 = 0;
+      function stamp() { return new Date(Date.UTC(2026, 0, 1, 9, 30, 0) + t0 * 1000).toISOString().substr(11, 8); }
+      function log(msg) { logs.appendChild(h("li", "", '<span class="tm">' + stamp() + '</span> <span class="lv">INFO</span> ' + msg)); while (logs.children.length > 12) logs.removeChild(logs.firstChild); }
+      function cmd(id, ws, c, s, run) { var li = h("li", "", '<span class="id">' + id + '</span><span class="w">' + ws + '</span><span class="c">' + c + '</span><span class="s' + (run ? " run" : "") + '">' + s + "</span>"); cmds.appendChild(li); return li; }
+      function setCmd(li, s, run) { var e = li.querySelector(".s"); e.textContent = s; e.classList.toggle("run", !!run); }
+      var sess = { d: 0, u: 0, n: 0 }, req = 0;
+      function fmt(n) { return n >= 1000 ? (n / 1000).toFixed(1) + "K" : String(n); }
+      function session() { $("#t-session").innerHTML = "↓" + fmt(sess.d) + " &nbsp;↑" + fmt(sess.u) + " &nbsp;Σ" + fmt(sess.d + sess.u) + " &nbsp;ƒ" + sess.n; }
+      function wire(on) {
+        var bar = on ? "─────────────●────────────────" : "------------------------------";
+        $("#t-wire").innerHTML = "PC <span" + (on ? ' style="color:#4ade80"' : "") + ">" + bar + "</span> <b>Web</b>   <b>Requests</b> <i>" + req + "</i>";
+      }
+      function request(ws, tool, d, u) { req++; sess.n++; sess.d += d; sess.u += u; session(); wire(true); log(ws + " ← tools/call " + tool); }
+
+      var boot = [
+        "Worker Companion runtime synchronized", "ClippyMoon seed: 4f1c09d2a7e3", "MoonDesk config: ~/.moondesk/config.toml", "Mode: Both",
+        "Isolated agent-browser runtime ready", "MCP Server started on port 3200", "Local MCP health check passed", "Worker companion bridge started",
+        "ngrok SDK tunnel started", "ngrok URL: https://▒▒▒▒▒▒▒▒", "Workspace MCP endpoints ready: 7"
+      ];
+      function reset() {
+        logs.innerHTML = ""; cmds.innerHTML = ""; req = 0; sess = { d: 0, u: 0, n: 0 }; t0 = 0; session();
+        for (var i = 1; i < WS.length; i++) wsState(i, "idle");
+        $("#t-server").textContent = "STARTING"; $("#t-ngrok").textContent = "STARTING"; $("#t-browser").textContent = "IDLE"; $("#t-server").className = $("#t-ngrok").className = $("#t-browser").className = "dim";
+        $("#t-state").innerHTML = 'awaiting connection<span class="blink">_</span>'; wire(false);
+      }
+      function finalState() {
+        reset(); boot.forEach(log); $("#t-server").textContent = "RUNNING (port 3200)"; $("#t-ngrok").textContent = "RUNNING"; $("#t-server").className = $("#t-ngrok").className = $("#t-browser").className = "ok";
+        $("#t-state").textContent = "connected · 3 conversations"; req = 14; sess = { d: 48200, u: 9100, n: 14 }; session(); wire(true);
+        wsState(1, "active"); wsState(2, "active"); wsState(3, "worker"); $("#t-browser").textContent = "RUNNING (headless)";
+        cmd(1, "my-app", "npm run dev", "● running :5173", true); cmd(2, "api-server", "cargo test --locked", "✓ exit 0 · 41s"); cmd(3, "docs-site", "npm run build", "✓ exit 0 · 12s");
+      }
+      if (reduced) { finalState(); return; }
+
+      loop(el, async function () {
+        reset(); await step(el, 600);
+        for (var i = 0; i < boot.length; i++) {
+          t0 += 0.3; log(boot[i]);
+          if (i === 5) { $("#t-server").textContent = "RUNNING (port 3200)"; $("#t-server").className = "ok"; }
+          if (i === 8) { $("#t-ngrok").textContent = "RUNNING"; $("#t-ngrok").className = "ok"; }
+          await step(el, 170);
+        }
+        await step(el, 1200);
+        $("#t-state").textContent = "connected · 1 conversation"; wire(true); t0 += 3;
+        wsState(1, "active"); request("my-app", "moondesk_instruction", 1200, 300); await step(el, 900);
+        t0 += 2; request("my-app", "search \"useAuth\"", 2400, 200); await step(el, 800);
+        t0 += 1; request("my-app", "start_command npm run dev", 300, 900);
+        var c1 = cmd(1, "my-app", "npm run dev", "starting…", true); await step(el, 900); setCmd(c1, "● running :5173", true);
+        await step(el, 700);
+        $("#t-state").textContent = "connected · 2 conversations"; wsState(2, "active"); t0 += 2;
+        request("api-server", "read src/routes.rs", 3900, 120); await step(el, 800);
+        t0 += 1; request("api-server", "start_command cargo test", 220, 640);
+        var c2 = cmd(2, "api-server", "cargo test --locked", "running…", true); await step(el, 900);
+        t0 += 2; wsState(1, "browser"); $("#t-browser").textContent = "RUNNING (headless)"; $("#t-browser").className = "ok"; request("my-app", "browser_navigate localhost:5173", 500, 2800); await step(el, 1000);
+        t0 += 1; request("my-app", "view_page", 300, 5200); await step(el, 900);
+        $("#t-state").textContent = "connected · 3 conversations"; wsState(3, "worker"); t0 += 2;
+        request("docs-site", "workers spawn", 800, 400); await step(el, 700);
+        var c3 = cmd(3, "docs-site", "npm run build", "running…", true); await step(el, 900);
+        t0 += 5; setCmd(c2, "✓ exit 0 · 41s"); log("api-server job 2 finished: exit 0"); await step(el, 800);
+        t0 += 1; request("api-server", "poll_command 2", 1800, 90); wsState(1, "active"); await step(el, 900);
+        t0 += 4; setCmd(c3, "✓ exit 0 · 12s"); request("docs-site", "workers collect", 1100, 300); await step(el, 900);
+        t0 += 1; request("my-app", "edit src/auth.ts", 900, 700); await step(el, 3600);
+      });
+    })();
+
+    /* ── How it works: one tunnel ────────── */
+    (function () {
+      var root = $("#flow"), holder = $("#flow-svg"), stepsEl = $("#flow-steps");
+      var STEPS = [
+        { t: "Connect", h: "Every chat gets a connector", p: "Each ChatGPT conversation or Worker adds a workspace's MoonDesk URL as a Custom Connector and speaks MCP to it. The secret slug in the URL is the only key.", on: ["src"] },
+        { t: "Tunnel", h: "All of it shares one tunnel", p: "Your ngrok static domain carries every connector's traffic to one local port. One tunnel, however many projects and agents you run.", on: ["tun"] },
+        { t: "Route", h: "The host routes by slug", p: "MoonDesk matches the secret slug to its workspace. An unknown or rotated slug is rejected before any tool runs; display names are never used as keys.", on: ["rtr"] },
+        { t: "Execute", h: "Tools run inside the workspace", p: "Files stay under the workspace root. Shell jobs, history, and browser storage belong to that workspace, and tabs belong to the conversation that opened them.", on: ["ws"] },
+        { t: "Return", h: "Results go back to the caller", p: "The result travels back through the tunnel to the conversation that made the call — only that one. Other chats and workspaces never see it.", on: ["src", "tun", "back"] }
+      ];
+      STEPS.forEach(function (s, i) {
+        var b = h("button", "", '<span class="n">0' + (i + 1) + '</span><span class="t">' + s.t + '</span><span class="bar"></span>');
+        b.type = "button"; b.setAttribute("role", "tab"); b.setAttribute("aria-selected", "false");
+        b.addEventListener("click", function () { select(i, true); });
+        stepsEl.appendChild(b);
+      });
+      var SRC = [
+        { t: "Conversation 1", s: "connector · my-app", v: "my-app", ws: 0 },
+        { t: "Conversation 2", s: "connector · api-server", v: "api-server", ws: 1 },
+        { t: "Worker A", s: "spawned by Conv. 1 · my-app", v: "worker · my-app", ws: 0 },
+        { t: "Conversation 3", s: "connector · docs-site", v: "docs-site", ws: 2 }
+      ];
+      var WSN = [{ t: "my-app", s: "/••a1" }, { t: "api-server", s: "/••c7" }, { t: "docs-site", s: "/••e4" }];
+      var WSC = ["var(--ws1)", "var(--ws2)", "var(--ws3)"];
+      var CALLS = [["read src/app.ts", "files"], ["start_command npm test", "shell"], ["browser_navigate :5173", "browser"], ["search \"TODO\"", "files"], ["edit README.md", "files"], ["poll_command 2", "shell"], ["view_page", "browser"]];
+      var NS = "http://www.w3.org/2000/svg";
+      function s(tag, attrs, parent) { var e = document.createElementNS(NS, tag); for (var k in attrs) e.setAttribute(k, attrs[k]); if (parent) parent.appendChild(e); return e; }
+      function txt(parent, x, y, cls, str, anchor) { var t = s("text", { x: x, y: y, "class": cls }, parent); if (anchor) t.setAttribute("text-anchor", anchor); t.textContent = str; return t; }
+      function curve(a, b, vert) {
+        return vert ? "M" + a + " C" + a[0] + "," + (a[1] + 40) + " " + b[0] + "," + (b[1] - 40) + " " + b
+                    : "M" + a + " C" + (a[0] + 46) + "," + a[1] + " " + (b[0] - 46) + "," + b[1] + " " + b;
+      }
+
+      var svg, routes = [], srcG = [], wsG = [], vert = false;
+      function build() {
+        vert = holder.clientWidth < 620;
+        holder.innerHTML = "";
+        var W = vert ? 400 : 1000, H = vert ? 900 : 460;
+        svg = s("svg", { viewBox: "0 0 " + W + " " + H, "class": "fl dim", role: "img", "aria-label": "Four ChatGPT conversations send MCP calls through one ngrok tunnel into the MoonDesk host, which routes each to its own workspace." }, holder);
+        var gWire = s("g", {}, svg);
+        var gSrc = s("g", { "class": "grp", "data-k": "src" }, svg), gTun = s("g", { "class": "grp", "data-k": "tun" }, svg);
+        var gRtr = s("g", { "class": "grp", "data-k": "rtr" }, svg), gWs = s("g", { "class": "grp", "data-k": "ws" }, svg);
+        var gPk = s("g", {}, svg);
+        srcG = []; wsG = []; routes = [];
+        var cardPts = [], lanePts = [], tIn, tOut, rIn, rOut;
+        if (!vert) {
+          s("rect", { x: 640, y: 16, width: 344, height: 428, rx: 18, "class": "host" }, gRtr);
+          txt(gRtr, 658, 42, "t3", "MoonDesk host · localhost:3200");
+          SRC.forEach(function (c, i) {
+            var y = 66 + i * 108, g = s("g", {}, gSrc);
+            g.style.setProperty("--c", WSC[c.ws]);
+            s("rect", { x: 16, y: y - 32, width: 226, height: 64, rx: 12, "class": "card" }, g);
+            s("circle", { cx: 222, cy: y - 9, r: 4.5, "class": "wsdot" }, g);
+            txt(g, 34, y - 4, "t1", c.t); txt(g, 34, y + 16, "t2", c.s);
+            srcG.push(g); cardPts.push([242, y]);
+          });
+          s("rect", { x: 330, y: 200, width: 270, height: 60, rx: 30, "class": "tube" }, gTun);
+          s("line", { x1: 358, y1: 230, x2: 572, y2: 230, "class": "tube-c" }, gTun);
+          txt(gTun, 465, 186, "t3", "ngrok · one static domain", "middle");
+          txt(gTun, 465, 284, "t2 mono", "https://your-domain.ngrok-free.dev", "middle");
+          tIn = [330, 230]; tOut = [600, 230];
+          s("rect", { x: 660, y: 196, width: 96, height: 68, rx: 12, "class": "boxr" }, gRtr);
+          txt(gRtr, 708, 226, "t1", "router", "middle"); txt(gRtr, 708, 245, "t2 mono", "slug → ws", "middle");
+          rIn = [660, 230]; rOut = [756, 230];
+          WSN.forEach(function (w, i) {
+            var y = 104 + i * 128, g = s("g", {}, gWs);
+            g.style.setProperty("--c", WSC[i]);
+            s("rect", { x: 800, y: y - 46, width: 168, height: 96, rx: 12, "class": "card" }, g);
+            s("circle", { cx: 820, cy: y - 25, r: 4.5, "class": "wsdot" }, g);
+            txt(g, 831, y - 20, "t1", w.t); txt(g, 952, y - 20, "t2 mono", w.s, "end");
+            ["files", "shell", "browser"].forEach(function (k, j) {
+              var cx = 813 + j * 50; s("rect", { x: cx, y: y - 6, width: 47, height: 20, rx: 6, "class": "chip", "data-k": k }, g); txt(g, cx + 23.5, y + 8, "chip-t", k, "middle");
+            });
+            g._call = txt(g, 816, y + 36, "call", "");
+            wsG.push(g); lanePts.push([800, y]);
+          });
+        } else {
+          SRC.forEach(function (c, i) {
+            var x = 10 + (i % 2) * 196, y = 14 + Math.floor(i / 2) * 82, g = s("g", {}, gSrc);
+            g.style.setProperty("--c", WSC[c.ws]);
+            s("rect", { x: x, y: y, width: 184, height: 66, rx: 12, "class": "card" }, g);
+            s("circle", { cx: x + 166, cy: y + 18, r: 4.5, "class": "wsdot" }, g);
+            txt(g, x + 14, y + 28, "t1", c.t); txt(g, x + 14, y + 48, "t2", c.v);
+            srcG.push(g); cardPts.push([x + 92, y + 66]);
+          });
+          s("rect", { x: 170, y: 250, width: 60, height: 230, rx: 30, "class": "tube" }, gTun);
+          s("line", { x1: 200, y1: 278, x2: 200, y2: 452, "class": "tube-c" }, gTun);
+          txt(gTun, 246, 356, "t3", "ngrok"); txt(gTun, 246, 374, "t2", "one tunnel");
+          tIn = [200, 250]; tOut = [200, 480];
+          s("rect", { x: 8, y: 506, width: 384, height: 386, rx: 18, "class": "host" }, gRtr);
+          txt(gRtr, 24, 532, "t3", "MoonDesk host");
+          s("rect", { x: 150, y: 548, width: 100, height: 62, rx: 12, "class": "boxr" }, gRtr);
+          txt(gRtr, 200, 575, "t1", "router", "middle"); txt(gRtr, 200, 594, "t2 mono", "slug → ws", "middle");
+          rIn = [200, 548]; rOut = [200, 610];
+          WSN.forEach(function (w, i) {
+            var x = 18 + i * 124, y = 680, g = s("g", {}, gWs);
+            g.style.setProperty("--c", WSC[i]);
+            s("rect", { x: x, y: y, width: 116, height: 196, rx: 12, "class": "card" }, g);
+            s("circle", { cx: x + 102, cy: y + 21, r: 4.5, "class": "wsdot" }, g);
+            txt(g, x + 12, y + 26, "t1", w.t); txt(g, x + 12, y + 44, "t2 mono", w.s);
+            ["files", "shell", "browser"].forEach(function (k, j) {
+              s("rect", { x: x + 12, y: y + 60 + j * 28, width: 70, height: 22, rx: 6, "class": "chip", "data-k": k }, g); txt(g, x + 47, y + 75 + j * 28, "chip-t", k, "middle");
+            });
+            var call = txt(g, x + 12, y + 180, "call", ""); call.style.fontSize = "9.5px"; g._call = call;
+            wsG.push(g); lanePts.push([x + 58, y]);
+          });
+        }
+        SRC.forEach(function (c, i) {
+          var a = cardPts[i], l = lanePts[c.ws];
+          s("path", { d: curve(a, tIn, vert), "class": "wire c", style: "--c:" + WSC[c.ws] }, gWire);
+          routes.push(curve(a, tIn, vert) + " L" + tOut + " L" + rIn + " M" + rOut + " " + curve(rOut, l, vert).slice(1 + String(rOut).length));
+        });
+        lanePts.forEach(function (l, i) { s("path", { d: curve(rOut, l, vert), "class": "wire c", style: "--c:" + WSC[i] }, gWire); });
+        s("path", { d: "M" + tOut + " L" + rIn, "class": "wire" }, gWire);
+        // Invisible copies of each route, only for measuring where a packet is.
+        routes = routes.map(function (d) { var p = s("path", { d: d, fill: "none", stroke: "none" }, svg); return { el: p, len: p.getTotalLength() }; });
+        svg._pk = gPk;
+        applyStep();
+      }
+
+      var cur = 0, timer = 0, paused = false, DUR = 6500;
+      function applyStep() {
+        if (!svg) return;
+        var on = STEPS[cur].on;
+        svg.querySelectorAll("g.grp").forEach(function (g) { g.classList.toggle("on", on.indexOf(g.dataset.k) >= 0); });
+      }
+      function select(i, user) {
+        cur = i;
+        stepsEl.querySelectorAll("button").forEach(function (b, j) {
+          b.setAttribute("aria-selected", String(j === i)); b.style.setProperty("--dur", DUR + "ms");
+          var bar = b.querySelector(".bar"); bar.style.animation = "none"; void bar.offsetWidth; bar.style.animation = "";
+        });
+        $("#flow-n").textContent = "Step 0" + (i + 1); $("#flow-h").textContent = STEPS[i].h; $("#flow-p").textContent = STEPS[i].p;
+        applyStep();
+        clearTimeout(timer);
+        if (user) { paused = true; root.classList.add("paused"); }
+        if (!paused && !reduced) timer = setTimeout(function () { gate(root).then(function () { select((cur + 1) % STEPS.length); }); }, DUR);
+      }
+      watch(root);
+      build(); select(0);
+      var lastW = holder.clientWidth;
+      addEventListener("resize", function () { var w = holder.clientWidth; if ((w < 620) !== (lastW < 620)) build(); lastW = w; });
+
+      // Packets: a request leaves a chat every 1.1s, round robin; it lights its workspace, then a hollow reply returns.
+      var tick = $("#flow-tick"), live = [], k = 0;
+      function logTick(str) { tick.appendChild(h("div", "", str)); while (tick.children.length > 7) tick.removeChild(tick.firstChild); }
+      function flash(g, ms) { g.classList.add("flash"); setTimeout(function () { g.classList.remove("flash"); }, ms); }
+      function launch() {
+        var i = k % SRC.length, call = CALLS[k % CALLS.length]; k++;
+        var dot = s("circle", { r: vert ? 5 : 5.5, "class": "pk" }, svg._pk); dot.style.setProperty("--c", WSC[SRC[i].ws]);
+        live.push({ i: i, call: call, dot: dot, t: 0, dir: 1, route: routes[i], svg: svg });
+        flash(srcG[i], 500);
+        logTick(SRC[i].t + " → " + call[0]);
+      }
+      var last = 0, acc = 900;
+      function frame(now) {
+        var dt = last ? Math.min(64, now - last) : 16; last = now;
+        if (vis.get(root).on) {
+          acc += dt;
+          if (acc > 1100) { acc = 0; launch(); }
+          live = live.filter(function (p) {
+            if (p.svg !== svg) { p.dot.remove(); return false; }
+            p.t += dt / (p.dir > 0 ? 1700 : 1500);
+            if (p.t >= 1) {
+              if (p.dir > 0) {
+                var g = wsG[SRC[p.i].ws]; flash(g, 650); g._call.textContent = vert && p.call[0].length > 17 ? p.call[0].slice(0, 16) + "…" : p.call[0];
+                var chip = g.querySelector('[data-k="' + p.call[1] + '"]');
+                chip.classList.add("lit"); setTimeout(function () { chip.classList.remove("lit"); }, 700);
+                p.dir = -1; p.t = 0; p.dot.setAttribute("class", "pk back");
+              } else {
+                flash(srcG[p.i], 450); logTick(SRC[p.i].t + " ← result"); p.dot.remove(); return false;
+              }
+            }
+            var e = p.t < .5 ? 2 * p.t * p.t : 1 - Math.pow(-2 * p.t + 2, 2) / 2;
+            var at = p.route.el.getPointAtLength((p.dir > 0 ? e : 1 - e) * p.route.len);
+            p.dot.setAttribute("cx", at.x); p.dot.setAttribute("cy", at.y);
+            return true;
+          });
+        }
+        requestAnimationFrame(frame);
+      }
+      if (!reduced) requestAnimationFrame(frame);
+    })();
+
+    /* ── 01 isolation feed ───────────────── */
+    (function () {
+      var el = $("#v-iso"), feed = $("#iso-feed");
+      var EV = [
+        ["my-app", "read src/app.ts", "✓", 0], ["api-server", "start_command cargo test", "✓ job 1", 0],
+        ["my-app", "read ../api/.env", "✕ outside root", 1], ["docs-site", "list_commands", "✓ own jobs only", 0],
+        ["api-server", "poll_command 1", "✓ running", 0], ["my-app", "read link/.ssh/id_ed25519", "✕ symlink escape", 1],
+        ["docs-site", "write content/intro.md", "✓", 0], ["/••zz/mcp", "tools/list", "✕ unknown slug", 1]
+      ];
+      function add(e) {
+        feed.appendChild(h("div", "", "<span>" + e[0] + "</span><span>" + e[1] + '</span><span class="' + (e[3] ? "x" : "ok") + '">' + e[2] + "</span>"));
+        while (feed.children.length > 5) feed.removeChild(feed.firstChild);
+        el.querySelectorAll(".col").forEach(function (c) { c.classList.toggle("hot", c.dataset.ws === e[0]); c.classList.toggle("bad", c.dataset.ws === e[0] && !!e[3]); });
+      }
+      if (reduced) { EV.slice(0, 5).forEach(add); return; }
+      var i = 0; loop(el, async function () { add(EV[i++ % EV.length]); await step(el, 1500); });
+    })();
+
+    /* ── 02 jobs ─────────────────────────── */
+    (function () {
+      var el = $("#v-jobs"), out = $("#j-out");
+      function o(t, hi) { out.appendChild(h("div", hi ? "hi" : "", t)); while (out.children.length > 6) out.removeChild(out.firstChild); }
+      function st(id, t, run) { var e = $("#" + id); e.textContent = t; e.classList.toggle("run", !!run); e.classList.toggle("done", t.charAt(0) === "✓"); e.classList.toggle("cx", t.charAt(0) === "■"); }
+      if (reduced) { st("j2", "✓ exit 0", false); st("j3", "■ cancelled", false); $("#j2b").style.width = "100%"; o("test result: ok. 214 passed", true); o("› cancel_command 3", true); o("process tree stopped · 4 children"); return; }
+      loop(el, async function () {
+        out.innerHTML = ""; st("j2", "queued"); st("j3", "queued"); $("#j2b").style.width = "0";
+        o("› start_command cargo test --locked", true); await step(el, 700);
+        st("j2", "● running", true);
+        var lines = ["   Compiling my-app v0.1.0", "    Finished test profile in 38.6s", "     Running unittests src/lib.rs", "running 214 tests", "… 2,904 lines held back, read on demand"];
+        for (var i = 0; i < lines.length; i++) { o(lines[i]); $("#j2b").style.width = ((i + 1) / lines.length * 100) + "%"; await step(el, 650); }
+        o("› poll_command 2", true); await step(el, 500); o("test result: ok. 214 passed", true); st("j2", "✓ exit 0"); await step(el, 900);
+        o("› start_command npx playwright test", true); st("j3", "● running", true); await step(el, 1100);
+        o("› cancel_command 3", true); await step(el, 500); st("j3", "■ cancelled"); o("process tree stopped · 4 children"); await step(el, 3000);
+      });
+    })();
+
+    /* ── 03 browser ──────────────────────── */
+    (function () {
+      var el = $("#v-br"), A = $("#ctx-a .tabs"), B = $("#ctx-b .tabs"), den = $("#br-denied");
+      function tab(where, url, own, act) { var t = h("div", "tab" + (act ? " act" : ""), "<i></i><span>" + url + '</span><span class="own">' + own + "</span>"); where.appendChild(t); return t; }
+      if (reduced) { tab(A, "localhost:5173", "conv 1", true); tab(A, "localhost:5173/login", "conv 2"); tab(B, "localhost:8080/docs", "conv 3", true); return; }
+      loop(el, async function () {
+        A.innerHTML = ""; B.innerHTML = ""; den.classList.remove("on");
+        await step(el, 600); var t1 = tab(A, "localhost:5173", "conv 1", true);
+        await step(el, 900); var t2 = tab(A, "localhost:5173/login", "conv 2", false);
+        await step(el, 700); t1.classList.remove("act"); t2.classList.add("act");
+        await step(el, 900); tab(B, "localhost:8080/docs", "conv 3", true);
+        await step(el, 1000); den.classList.add("on");
+        await step(el, 1800); den.classList.remove("on");
+        await step(el, 2200);
+      });
+    })();
+
+    /* ── 04 workers ──────────────────────── */
+    (function () {
+      var el = $("#v-wk"), lanesEl = $("#wk-lanes"), STG = ["queued", "sent", "claimed", "working", "idle"];
+      var lanes = ["worker a", "worker b", "worker c"].map(function (n) {
+        var l = h("div", "lane", '<span class="nm">' + n + '</span><div class="track">' + STG.map(function (x) { return "<span>" + x + "</span>"; }).join("") + "</div>");
+        lanesEl.appendChild(l); return l;
+      });
+      function set(i, k) { lanes[i].querySelectorAll(".track span").forEach(function (x, j) { x.className = j < k ? "done" : j === k ? "cur" : ""; }); }
+      function count() { var n = 0; lanes.forEach(function (l) { if (l.querySelector(".track span:last-child").className === "cur") n++; }); $("#wk-count").textContent = n + " / 3 idle"; }
+      if (reduced) { [4, 3, 4].forEach(function (k, i) { set(i, k); }); count(); return; }
+      loop(el, async function () {
+        lanes.forEach(function (_, i) { set(i, -1); }); count();
+        $("#wk-msg").textContent = "spawn × 3"; await step(el, 700);
+        var plan = [[0, 0], [1, 0], [2, 0], [0, 1], [1, 1], [0, 2], [2, 1], [1, 2], [0, 3], [2, 2], [1, 3], [2, 3], [0, 4], [1, 4], [2, 4]];
+        var msgs = { 3: "send → claim", 8: "start → working · report", 12: "finish → idle", 14: "collect results" };
+        for (var x = 0; x < plan.length; x++) {
+          set(plan[x][0], plan[x][1]); count();
+          if (msgs[x]) $("#wk-msg").textContent = msgs[x];
+          await step(el, plan[x][1] === 3 ? 900 : 480);
+        }
+        await step(el, 900); $("#wk-msg").textContent = "reuse worker b"; set(1, 3); count(); await step(el, 1400);
+        set(1, 4); count(); $("#wk-msg").textContent = "idle — history intact"; await step(el, 2600);
+      });
+    })();
+
+    /* ── 05 handoff ──────────────────────── */
+    (function () {
+      var el = $("#v-ho"), doc = $("#ho-doc"), b = $("#ho-b"), rows = $("#ho-chk").children;
+      function row(i, ok, r) { rows[i].classList.toggle("ok", ok); rows[i].children[0].textContent = ok ? "✓" : "·"; rows[i].children[2].textContent = r || ""; }
+      if (reduced) { doc.style.left = "calc(100% - 30px)"; b.classList.add("got"); row(0, true); row(1, true, "unchanged"); row(2, true, "1 running"); return; }
+      doc.style.transition = "left 1.1s cubic-bezier(.32,.72,0,1)";
+      loop(el, async function () {
+        doc.style.left = "0"; b.classList.remove("got"); row(0, false); row(1, false); row(2, false);
+        await step(el, 900); doc.style.left = "calc(100% - 30px)"; await step(el, 1200); b.classList.add("got");
+        await step(el, 500); row(0, true); await step(el, 600); row(1, true, "unchanged"); await step(el, 600); row(2, true, "1 running");
+        await step(el, 3200);
+      });
+    })();
+
+    /* ── 06 verify ───────────────────────── */
+    (function () {
+      var el = $("#v-vf"), exp = $("#h-exp"), act = $("#h-act"), sts = el.querySelectorAll(".st");
+      var HASH = "9f2c4e71b0a85d3366e1f2a7c09b4d58e3a1f6c2d7b9084e5a3c1d6f2b7e9a04";
+      exp.textContent = HASH;
+      function stp(i, ok) { sts[i].classList.toggle("ok", ok); sts[i].children[0].textContent = ok ? "✓" : "·"; }
+      if (reduced) { act.innerHTML = '<span class="m">' + HASH + "</span>"; stp(0, true); stp(1, true); stp(2, true); return; }
+      loop(el, async function () {
+        act.innerHTML = '<span class="p">' + HASH.replace(/./g, "·") + "</span>"; stp(0, false); stp(1, false); stp(2, false);
+        await step(el, 700); stp(0, true); await step(el, 700); stp(1, true);
+        for (var n = 0; n <= HASH.length; n += 2) { act.innerHTML = '<span class="m">' + HASH.slice(0, n) + '</span><span class="p">' + HASH.slice(n).replace(/./g, "·") + "</span>"; await step(el, 28); }
+        await step(el, 300); stp(2, true); await step(el, 3200);
+      });
+    })();
+  })();
+  </script>
+</body>
+</html>

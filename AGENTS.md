@@ -123,7 +123,7 @@ Also:
 
 A proper changelog is important for MoonDesk. User-visible changes must not be merged with only implementation-oriented commit messages and no usable release explanation.
 
-MoonDesk uses the merged PR's validated `## Changelog` section as the source for GitHub Release notes, and the application then consumes those release notes as the update changelog. PR metadata CI validates the section before merge, the release gate validates it again on the exact merged PR, and release recovery rewrites the GitHub Release body from the same source before npm publication continues. There is no checked-in root `CHANGELOG.md` source of truth today. Do **not** invent or maintain a parallel `CHANGELOG.md` unless the project deliberately changes that release architecture.
+MoonDesk uses the merged PR's validated `## Changelog` section as the source for GitHub Release notes, and the application then consumes those release notes as the update changelog. The project website changelog at [`site/assets/changelog.json`](site/assets/changelog.json) is generated from those same PR sections when a release candidate is cut; CI validates the JSON shape, and GitHub Pages publishes `site/` on main site-path pushes and when the release job dispatches the Pages workflow against the new tag. PR metadata CI validates the section before merge, the release gate validates it again on the exact merged PR, and release recovery rewrites the GitHub Release body from the same source before npm publication continues. There is no checked-in root `CHANGELOG.md` source of truth today. Do **not** invent or maintain a parallel `CHANGELOG.md` unless the project deliberately changes that release architecture. Do **not** hand-edit `site/assets/changelog.json` on a feature/fix PR; the release pipeline writes that entry. If you must repair the site changelog (backfill or a bad classification), keep it aligned with the GitHub Release notes and the merged PR `## Changelog` bullets, using the `added` / `improved` / `fixed` buckets.
 
 For every user-visible feature, fix, behavior change, compatibility change, or meaningful performance/reliability improvement:
 
@@ -133,7 +133,7 @@ For every user-visible feature, fix, behavior change, compatibility change, or m
 4. Do not fill the changelog with internal symbol names, test names, implementation trivia, or a raw commit dump unless those details materially help users.
 5. Keep wording specific enough that a user can understand what changed and why it matters.
 6. If the change is truly internal-only, write `No user-visible changelog.` rather than silently omitting the section.
-7. When preparing or repairing a release, inspect the rendered GitHub Release notes and ensure they accurately represent the merged changes before treating the release/changelog as complete.
+7. When preparing or repairing a release, inspect the rendered GitHub Release notes and the generated `site/assets/changelog.json` entry and ensure they accurately represent the merged changes before treating the release/changelog as complete.
 
 Good changelog bullets look like:
 

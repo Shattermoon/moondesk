@@ -268,6 +268,7 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: write
+      pull-requests: read
     outputs:
       base_sha: ${{ steps.candidate.outputs.base_sha }}
       candidate_branch: ${{ steps.candidate.outputs.candidate_branch }}
@@ -316,7 +317,11 @@ jobs:
           node --check .github/scripts/pr-changelog.mjs
           node --check .github/scripts/pr-changelog.test.mjs
           node --check .github/scripts/release-prs.mjs
+          node --check .github/scripts/site-changelog.mjs
+          node --check .github/scripts/site-changelog.test.mjs
           node --test .github/scripts/release-prs.test.mjs
+          node --test .github/scripts/site-changelog.test.mjs
+          node .github/scripts/site-changelog.mjs validate site/assets/changelog.json
           node --check npm/moondesk.js
           node --check npm/install-binary.js
           node --check npm/update-manager.js
@@ -380,6 +385,7 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
           TAG: ${{ steps.version.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
@@ -388,7 +394,17 @@ jobs:
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add package.json Cargo.toml Cargo.lock extensions/moondesk-worker-companion/manifest.json
+          release_prs="$RUNNER_TEMP/release-prs.json"
+          node .github/scripts/release-prs.mjs collect "$base_sha" "$GITHUB_REPOSITORY" "$release_prs"
+          expected_pr_metadata_sha256="${{ needs.gate.outputs.pr_metadata_sha256 }}"
+          actual_pr_metadata_sha256="$(node .github/scripts/release-prs.mjs fingerprint "$release_prs")"
+          if [ "$actual_pr_metadata_sha256" != "$expected_pr_metadata_sha256" ]; then
+            echo "::error::Merged PR release metadata or release commit set changed since validation."
+            exit 1
+          fi
+          node .github/scripts/site-changelog.mjs upsert \
+            "$release_prs" "$TAG" "$(date -u +%F)" "$GITHUB_REPOSITORY" site/assets/changelog.json
+          git add package.json Cargo.toml Cargo.lock extensions/moondesk-worker-companion/manifest.json site/assets/changelog.json
           git commit --allow-empty -m "chore(release): ${TAG}"
           candidate_sha="$(git rev-parse HEAD)"
           git push origin "HEAD:refs/heads/${candidate_branch}"
@@ -835,6 +851,15 @@ jobs:
           gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir "$verify_dir"
           cd "$verify_dir"
           sha256sum --check SHA256SUMS
+
+      - name: Deploy project website
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ needs.prepare.outputs.tag }}"
+          gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref "$tag"
 
       - name: Publish npm from the immutable tag context
         env:

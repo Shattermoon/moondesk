@@ -97,6 +97,7 @@ test('only generated version-only release commits may be skipped', () => {
   const mail = '41898282+github-actions[bot]@users.noreply.github.com';
   const files = ['Cargo.lock', 'Cargo.toml', 'package.json'];
   assert.equal(check(bot, mail, 'chore(release): v0.15.0', files), true);
+  assert.equal(check(bot, mail, 'chore(release): v0.15.0', [...files, 'site/assets/changelog.json']), true);
   assert.equal(check('other', mail, 'chore(release): v0.15.0', files), false);
   assert.equal(check(bot, mail, 'chore(release): v0.15.0', [...files, 'src/main.rs']), false);
   assert.equal(check(bot, mail, 'fix: behavior', files), false);

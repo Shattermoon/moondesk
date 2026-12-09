@@ -154,13 +154,14 @@ A Worker is a real ChatGPT conversation, not a disposable subprocess. When a tas
 | --- | --- |
 | Active Worker limit | Configurable from **1-8**, default **2** per Core family |
 | Recommended starting point | **2** Workers |
-| Supported maximum | **8 active Workers per Core family** |
+| Supported maximum | **8 simultaneous Workers per Core family** |
+| Retained Worker slots | **8 non-retired Workers per Core family**, including idle Workers |
 | Fresh launch concurrency | Up to **4** new conversations at once, within your configured limit |
 | Placement | Fresh Workers are ordinary ChatGPT conversations, even when Core is inside a ChatGPT Project |
 | Reuse | Reopens the same confirmed Worker conversation and browser affinity |
 | Isolation | Bound to the resolved MoonDesk workspace and exact ChatGPT session metadata |
 
-Set **Worker limit** in the Companion popup or **Settings → Workers**. The host enforces the limit for starting, waking, and running Workers. Idle history does not use capacity. Lowering the limit lets current tasks finish and blocks extra launches until capacity is available. Previously saved preferences are retained.
+Set **Worker limit** in the Companion popup or **Settings → Workers**. The host enforces this concurrency limit for starting, waking, and running Workers. Idle Workers do not count against concurrent work, but they still occupy one of the **eight non-retired Worker slots**. When all eight slots are occupied, reuse an idle Worker or retire one before spawning a fresh Worker. Lowering the concurrency limit lets current tasks finish; launches above the limit are rejected and must be retried when capacity is available. Previously saved preferences are retained.
 
 > Using **5-8 Workers** is supported, but it is a high-load mode and can hit ChatGPT/provider rate limits more easily, especially if the account already has other generations running.
 
@@ -465,7 +466,7 @@ Use `[w] Workspaces` to add, rename, inspect, copy, rotate, or remove projects.
 > [!IMPORTANT]
 > MoonDesk refuses filesystem roots and protected operating-system directories as workspace roots. Older invalid entries remain visible as **BLOCKED**, but their connector and workspace tools are disabled until you move to a valid project workspace.
 
-Launching `moondesk` from your home folder or a protected system directory never silently attaches that base directory to a running host. On a fresh interactive launch, MoonDesk asks you to choose a project folder instead. An explicitly selected home folder remains supported; protected system directories remain blocked.
+Launching `moondesk` from your home folder or a protected system directory never silently attaches that base directory to a running host. If MoonDesk needs to initialize its workspace registry, an interactive launch from one of these directories asks you to choose a project folder. An existing saved registry is retained without opening the folder picker. An explicitly selected home folder remains supported; protected system directories remain blocked.
 
 ### Handoffs
 

@@ -723,6 +723,23 @@ fn truncate_with_ellipsis(text: &str, width: usize, expand_hint: bool) -> (Strin
     (output, true)
 }
 
+fn compact_command_summary(
+    command: &str,
+    detail: &str,
+    width: usize,
+    selected: bool,
+) -> (String, String) {
+    let command_clipped = Span::raw(command).width() > width;
+    let detail_clipped = Span::raw(detail).width() > width;
+    let (command, _) = truncate_with_ellipsis(
+        command,
+        width,
+        selected && (command_clipped || detail_clipped),
+    );
+    let (detail, _) = truncate_with_ellipsis(detail, width, selected && detail_clipped);
+    (command, detail)
+}
+
 fn wrap_preserving_chars(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut output = Vec::new();
@@ -4616,6 +4633,17 @@ fn settings_navigation_row(selected_row: usize, code: KeyCode) -> Option<usize> 
     }
 }
 
+fn settings_repair_code_to_copy<'a>(
+    selected_row: usize,
+    key: &crossterm::event::KeyEvent,
+    repair_code: &'a str,
+) -> Option<&'a str> {
+    (selected_row == SettingsSection::Workers.rows().start + 3
+        && key.kind == KeyEventKind::Press
+        && key_is_plain_char(key, 'c'))
+    .then_some(repair_code)
+}
+
 async fn run_settings(
     terminal: &mut Terminal<AppTerminalBackend>,
     state: SharedState,
@@ -4705,6 +4733,20 @@ async fn run_settings(
                 return Ok(());
             }
             if !key_has_plain_ui_modifiers(&key) {
+                continue;
+            }
+            if let Some(code) =
+                settings_repair_code_to_copy(selected_row, &key, &companion_pairing_code)
+            {
+                confirm_reset_token_billing = false;
+                companion_action_notice = Some(
+                    if clipboard_copy(code) {
+                        "Repair code copied."
+                    } else {
+                        "Could not copy repair code."
+                    }
+                    .into(),
+                );
                 continue;
             }
             match key.code {
@@ -5269,16 +5311,20 @@ fn draw_settings(f: &mut Frame, view: SettingsView<'_>) {
                 ),
                 2 => {
                     details.push(format!(
-                        "New installations allow {} concurrent Workers. Choose 1-{} here or in the Companion extension.",
+                        "Default: {} concurrent Workers. Set 1-{} here or in Companion.",
                         workers::RECOMMENDED_WORKERS_PER_FAMILY,
                         workers::MAX_WORKERS_PER_FAMILY,
                     ));
                     details.push(
-                        "Lowering the limit preserves running tasks and delays new launches until capacity is available."
+                        "Lowering the limit preserves running tasks. Extra launches are blocked; retry when capacity is free."
                             .into(),
                     );
                 }
                 3 => {
+                    if let Some(notice) = view.companion_action_notice {
+                        details.push(notice.to_string());
+                    }
+                    details.push(format!("Manual repair code: {}", view.companion_pairing_code));
                     details.push(
                         "Worker Companion is optional. MoonDesk works normally without it.".into(),
                     );
@@ -5294,10 +5340,6 @@ fn draw_settings(f: &mut Frame, view: SettingsView<'_>) {
                         (None, None) => details.push("Companion folder is not prepared yet.".into()),
                     }
                     details.push("Files are synchronized automatically on startup.".into());
-                    details.push(format!("Manual repair code: {}", view.companion_pairing_code));
-                    if let Some(notice) = view.companion_action_notice {
-                        details.push(notice.to_string());
-                    }
                 }
                 4 => {
                     details.push(
@@ -5426,6 +5468,9 @@ fn draw_settings(f: &mut Frame, view: SettingsView<'_>) {
                 palette.warning_fg
             }),
         )));
+    }
+    if section == SettingsSection::Workers && local_selection == 3 {
+        footer_lines.push(Line::from(" [c] Copy repair code"));
     }
     let footer_height = footer_lines.len() as u16 + 2;
     let chunks = Layout::default()
@@ -6970,7 +7015,7 @@ fn draw_browser_presentation_confirm(
         Line::from(Span::styled(
             match presentation {
                 BrowserPresentation::Visible => {
-                    "A fresh empty visible browser session will start immediately after the restart."
+                    "Browser activity will use a fresh visible isolated session."
                 }
                 BrowserPresentation::Headless => {
                     "The next browser action will start a fresh headless isolated session."
@@ -8642,7 +8687,7 @@ fn draw_ui(f: &mut Frame, context: UiRenderContext<'_>) {
                 "{selection_marker} {} {:5} {workspace_tag}",
                 entry.time, entry.level
             );
-            let prefix_width = prefix.chars().count();
+            let prefix_width = Span::raw(prefix.as_str()).width();
             let content_width = log_inner_width.saturating_sub(prefix_width).max(1);
             let message_style = if selected {
                 Style::default()
@@ -8802,7 +8847,7 @@ fn draw_ui(f: &mut Frame, context: UiRenderContext<'_>) {
                     "{selection_marker} {} {marker} {workspace_tag}",
                     activity.time
                 );
-                let prefix_width = prefix.chars().count();
+                let prefix_width = Span::raw(prefix.as_str()).width();
                 let content_width = command_inner_width.saturating_sub(prefix_width).max(1);
                 let command_style = if selected {
                     Style::default()
@@ -8860,13 +8905,12 @@ fn draw_ui(f: &mut Frame, context: UiRenderContext<'_>) {
                         ]));
                     }
                 } else {
-                    let command_clipped = activity.command.chars().count() > content_width;
-                    let detail_clipped = detail.chars().count() > content_width;
-                    let expand_hint = selected && (command_clipped || detail_clipped);
-                    let (compact_command, _) =
-                        truncate_with_ellipsis(&activity.command, content_width, expand_hint);
-                    let (compact_detail, _) =
-                        truncate_with_ellipsis(&detail, content_width, selected && detail_clipped);
+                    let (compact_command, compact_detail) = compact_command_summary(
+                        &activity.command,
+                        &detail,
+                        content_width,
+                        selected,
+                    );
                     lines.push(Line::from(vec![
                         Span::styled(
                             format!("{selection_marker} {} ", activity.time),
@@ -10382,6 +10426,28 @@ mod tests {
     }
 
     #[test]
+    fn compact_command_summary_uses_cell_width_for_expansion_hints() {
+        let command = "界".repeat(20);
+        let detail = format!("succeeded {command}");
+        assert!(command.chars().count() <= 32);
+        assert!(detail.chars().count() <= 32);
+        assert!(ratatui::text::Span::raw(&command).width() > 32);
+        assert!(ratatui::text::Span::raw(&detail).width() > 32);
+
+        let (compact, _) = super::compact_command_summary(&command, "succeeded", 32, true);
+        assert!(compact.ends_with("… [Enter]"), "{compact}");
+        let (_, compact) = super::compact_command_summary("echo", &detail, 32, true);
+        assert!(compact.ends_with("… [Enter]"), "{compact}");
+        assert!(ratatui::text::Span::raw(compact.as_str()).width() <= 32);
+
+        let (unselected, _) = super::compact_command_summary(&command, "succeeded", 32, false);
+        assert!(!unselected.contains("[Enter]"));
+        let combining = "e\u{301}".repeat(20);
+        let (fitting, _) = super::compact_command_summary(&combining, "succeeded", 32, true);
+        assert_eq!(fitting, combining);
+    }
+
+    #[test]
     fn compact_text_uses_explicit_ellipsis_and_expand_hint() {
         let (plain, plain_clipped) = truncate_with_ellipsis("abcdefghijklmnop", 8, false);
         assert!(plain_clipped);
@@ -11028,6 +11094,8 @@ mod tests {
         assert!(rendered.contains("Restart Agent Browser?"));
         assert!(rendered.contains("visible"));
         assert!(rendered.contains("tabs, cookies, storage"));
+        assert!(rendered.contains("Browser activity will use a fresh visible isolated session."));
+        assert!(!rendered.contains("start immediately"));
         assert!(rendered.contains("[Enter]"));
         assert!(rendered.contains("[Esc]"));
     }
@@ -11267,6 +11335,15 @@ mod tests {
         height: u16,
         selected_row: usize,
     ) -> ratatui::buffer::Buffer {
+        settings_fixture_with_repair_code(width, height, selected_row, "test-pairing-code")
+    }
+
+    fn settings_fixture_with_repair_code(
+        width: u16,
+        height: u16,
+        selected_row: usize,
+        repair_code: &str,
+    ) -> ratatui::buffer::Buffer {
         let usage = super::UsageTotals::default();
         let profile = super::ChatExecutionProfile {
             model_key: "gpt-5-6-thinking".into(),
@@ -11285,7 +11362,7 @@ mod tests {
                         current_browser_presentation: super::BrowserPresentation::Visible,
                         worker_execution_profile: &profile,
                         worker_target_count: 2,
-                        companion_pairing_code: "test-pairing-code",
+                        companion_pairing_code: repair_code,
                         companion_directory: Some(r"C:\Users\tester\.moondesk\worker-companion"),
                         companion_materialize_error: None,
                         companion_action_notice: Some("Worker Companion folder opened."),
@@ -11368,6 +11445,77 @@ mod tests {
                 assert_eq!(label, "[s] Settings", "button and hitbox stay aligned");
             }
         }
+    }
+
+    #[test]
+    fn settings_repair_code_copy_is_complete_and_scoped_to_setup() {
+        let row = super::SettingsSection::Workers.rows().start + 3;
+        let repair_code = format!("synthetic-repair-code-{}", "0123456789".repeat(8));
+        for key in [
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('C'), KeyModifiers::SHIFT),
+        ] {
+            assert_eq!(
+                super::settings_repair_code_to_copy(row, &key, &repair_code),
+                Some(repair_code.as_str()),
+                "the copy action receives the complete code, not its clipped preview"
+            );
+        }
+        let key = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE);
+        for section in super::SettingsSection::ALL {
+            for selected in section.rows() {
+                assert_eq!(
+                    super::settings_repair_code_to_copy(selected, &key, &repair_code).is_some(),
+                    selected == row
+                );
+            }
+        }
+        for modifiers in [
+            KeyModifiers::CONTROL,
+            KeyModifiers::ALT,
+            KeyModifiers::SUPER,
+            KeyModifiers::HYPER,
+            KeyModifiers::META,
+        ] {
+            assert!(
+                super::settings_repair_code_to_copy(
+                    row,
+                    &KeyEvent::new(KeyCode::Char('c'), modifiers),
+                    &repair_code,
+                )
+                .is_none()
+            );
+        }
+        let mut release = key;
+        release.kind = crossterm::event::KeyEventKind::Release;
+        assert!(super::settings_repair_code_to_copy(row, &release, &repair_code).is_none());
+    }
+
+    #[test]
+    fn settings_compact_setup_exposes_full_repair_code_copy_action() {
+        let row = super::SettingsSection::Workers.rows().start + 3;
+        let repair_code = format!("synthetic-repair-code-{}", "0123456789".repeat(8));
+        for (width, height) in [(60, 20), (40, 15)] {
+            let buffer = settings_fixture_with_repair_code(width, height, row, &repair_code);
+            let rendered = settings_fixture_text(&buffer);
+            for control in ["[c] Copy repair code", "[Enter]", "[Esc]"] {
+                assert!(
+                    rendered.contains(control),
+                    "{control} at {width}x{height}:\n{rendered}"
+                );
+            }
+            assert!(rendered.contains("Manual repair code:"));
+            assert_eq!(
+                super::settings_repair_code_to_copy(
+                    row,
+                    &KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+                    &repair_code,
+                ),
+                Some(repair_code.as_str())
+            );
+        }
+        let other_row = settings_fixture_text(&settings_fixture_buffer(60, 20, row - 1));
+        assert!(!other_row.contains("[c] Copy repair code"));
     }
 
     #[test]

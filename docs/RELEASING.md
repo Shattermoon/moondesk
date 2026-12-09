@@ -17,7 +17,7 @@ A `push` event by itself is **not** enough to release. The first job is a read-o
 
 If a commit was pushed directly to `main`, is a release-bot version commit, or has already been superseded by a newer `main`, the gate reports `should_release=false` and every mutation/build/publish job is skipped. Opening, updating, approving, or otherwise reviewing a PR never invokes the Release workflow itself; normal code validation is handled by `.github/workflows/ci.yml`, while `.github/workflows/pr-metadata.yml` validates the PR changelog whenever a ready-for-review PR is opened, synchronized, reopened, marked ready, or its description is edited.
 
-`release.yml` also exposes one deliberately constrained `workflow_dispatch` operation named `publish-tag`. It cannot create a version, candidate, tag, or GitHub Release. It only publishes an already-existing verified `vX.Y.Z` tag to npm, and exists so the parent merge-triggered release can publish from the tag's real GitHub ref/SHA for correct npm provenance and so the same immutable tag can be retried after a registry outage.
+`release.yml` also exposes one deliberately constrained `workflow_dispatch` operation named `publish-tag`. It cannot create a version, candidate, tag, or GitHub Release. It only publishes an already-existing verified `vX.Y.Z` tag to npm, and exists so the parent merge-triggered release can publish from the tag's real GitHub ref/SHA for correct npm provenance and so the same immutable tag can be retried after a registry outage. Before npm publication, it independently requires a successful Pages deployment identified by that exact tag and commit.
 
 GitHub does not recursively trigger normal `push` workflows for commits pushed with the repository `GITHUB_TOKEN`, and the merged-PR gate is an additional backstop if that platform behavior ever changes or a release commit is pushed by some other credential.
 
@@ -27,13 +27,13 @@ After the merged-PR gate succeeds, the pipeline runs in this order:
 
 1. **npm OIDC preflight** — before creating a candidate branch, tag, GitHub Release, or npm version, a minimal job with only `id-token: write` asks GitHub for an OIDC identity and exchanges it with npm's Trusted Publishing endpoint for `moondesk`. The short-lived npm token is validated and immediately discarded. If npm does not trust this workflow identity, release mutation never begins.
 2. **Merged-source validation**  - formatting, Clippy, Rust tests, PR-changelog parser/tests, npm runtime tests, Worker Companion syntax/tests, metadata, and package contents are checked on the exact merged SHA.
-3. **Previous-gap repair**  - before planning the newly merged PR, the workflow repairs eligible GitHub-only releases missing from npm by publishing the existing immutable tag.
+3. **Previous-gap repair**  - before planning the newly merged PR, the workflow deploys and verifies the website for an eligible GitHub-only release missing from npm, then repairs the package by publishing the existing immutable tag.
 4. **Release planning**  - a merged PR's optional release label selects patch/minor/major, otherwise conventional commits select the bump.
 5. **Versioned candidate**  - `package.json`, `Cargo.toml`, the root MoonDesk entry in `Cargo.lock`, and Worker Companion `manifest.json` are versioned together, `site/assets/changelog.json` is updated from the validated PR changelog sections, and that set is committed to a temporary release-candidate branch.
 6. **Five-platform matrix + companion package**  - five native platforms are built and tested while Worker Companion checks and ZIP packaging run separately. Linux GLIBC compatibility, Windows config migration/reset regressions, binary smoke tests, and artifact checks remain enforced.
 7. **Refs + GitHub Release**  - `main` must still equal the original merged SHA. The workflow then advances `main` to the tested version commit, tags the release, publishes all five binaries and the Worker Companion ZIP with SHA-256 verification, and renders release notes from all validated merged PR `## Changelog` sections since the previous release tag. Published notes are checked against the rendered version before npm publication. The release then dispatches Pages from `main`, pins the tested release tag and commit, and waits for the website deployment to succeed before publishing npm.
 
-8. **Tag-context npm publish** — after the GitHub Release is verified, the parent run internally dispatches the same `release.yml` at the immutable tag and waits. That child run has no release-creation permissions; it verifies the tag/release/assets again, performs a tag-context OIDC exchange, publishes with explicit provenance, and confirms the immutable version appears in the registry.
+8. **Tag-context npm publish** — after the GitHub Release is verified, the parent run internally dispatches the same `release.yml` at the immutable tag and waits. That child run has no release-creation permissions; it verifies the tag/release/assets again, requires successful Pages deployment evidence for the exact tag and commit, performs a tag-context OIDC exchange, publishes with explicit provenance, and confirms the immutable version appears in the registry.
 9. **Provenance + fresh-install E2E** — the tag-context run decodes npm's published SLSA attestation and requires its source ref/commit to equal the exact `refs/tags/vX.Y.Z` and tag commit. It then installs the package with lifecycle scripts disabled, bootstraps the GitHub Release binary, compares its SHA-256 with `SHA256SUMS`, and successfully exports ClippyMoon.
 10. **Cleanup** — the temporary candidate branch is removed only after the complete GitHub, website, and npm release path succeeds; failed release attempts retain the candidate so GitHub's rerun flow can reuse the exact tested commit.
 
@@ -67,7 +67,7 @@ The v0.15.1 history recovery is a one-time exception for the exact pre-existing 
 
 The pipeline is intentionally state-aware because Git refs, GitHub Releases, and npm cannot be updated atomically as one transaction.
 
-If a modern MoonDesk tag already exists at the manifest version, is an ancestor of `main`, contains the lifecycle-script-free npm bootstrap, and that exact version is missing from npm, the next verified merged-PR release repairs that npm gap **before** planning the newly merged PR. The parent run dispatches `release.yml` with `--ref vX.Y.Z`, waits for that child run, and only continues when npm publication, provenance verification, and the fresh-install E2E all pass. Publishing from the actual tag context is important: npm provenance records GitHub's triggering ref/SHA, so merely checking out an older tag inside a newer `main` run would create misleading provenance.
+If a modern MoonDesk tag already exists at the manifest version, is an ancestor of `main`, contains the lifecycle-script-free npm bootstrap, and that exact version is missing from npm, the next verified merged-PR release repairs that npm gap **before** planning the newly merged PR. The current-main repair coordinator first dispatches and verifies Pages for that exact tag and commit, including when the older tag's immutable workflow predates the website gate. It then dispatches `release.yml` with `--ref vX.Y.Z`, waits for that child run, and only continues when npm publication, provenance verification, and the fresh-install E2E all pass. Publishing from the actual tag context is important: npm provenance records GitHub's triggering ref/SHA, so merely checking out an older tag inside a newer `main` run would create misleading provenance.
 
 Older partial tags that predate `npm/install-binary.js` are deliberately not backfilled to npm because those packages relied on lifecycle `postinstall`. A later release gets a new version instead of rewriting the old public tag or publishing an obsolete installation model.
 
@@ -76,6 +76,8 @@ If `main` advances while a normal release matrix is building, the older release 
 If a matrix build fails, no new tag, GitHub Release, or npm version is created.
 
 If GitHub Release creation succeeds but npm later encounters a transient problem, rerunning the failed npm job is the fastest recovery. npm can acknowledge a successful publish before the registry version and provenance endpoints become queryable, so the tag-context publisher allows up to five minutes for registry-version visibility and then up to five minutes for provenance/signature visibility (roughly ten minutes of propagation waiting in the worst case) before failing. If recovery is not done before another PR merges, the next release automatically repairs the missing modern npm version first and then continues with the newly merged release. npm versions are always checked before publishing, so repair is idempotent rather than attempting to republish an immutable version.
+
+For a direct `publish-tag` retry using this workflow, first dispatch `pages.yml` from `main` with the tag as `release_tag`, its exact commit as `release_sha`, and a unique `dispatch_nonce`; wait for success before retrying publication. The publisher uses read-only Actions access to require a successful Pages dispatch whose run identity contains both the tag and commit. A generic main-site deployment, an incomplete/failed run, or a different commit is not accepted. If no matching run is available in recent history, deploy the verified tagged site again. Older published tags retain their original immutable workflow definitions; the current-main automatic repair path performs its website gate before dispatching those older workflows.
 
 ## npm Trusted Publishing
 
@@ -144,9 +146,9 @@ Microsoft Artifact Signing and SignPath's open-source signing program both suppo
 
 - the merge gate is read-only;
 - the npm preflight has only `contents: read` plus `id-token: write` and executes the small OIDC preflight helper from the already-merged SHA;
-- the previous-gap repair coordinator has `actions: write` only so it can dispatch/wait for a tag-context repair run; it has no npm OIDC identity;
+- the previous-gap repair coordinator has `contents: read` plus `actions: write` so it can deploy the verified website and dispatch/wait for a tag-context repair run; it has no npm OIDC identity;
 - build jobs have no publishing identity and no repository write permission;
 - the Git/tag/Release job has `contents: write` plus `actions: write` so it can create the immutable release and dispatch/wait for the constrained tag-context publisher, but it has no npm OIDC permission;
-- the tag-context npm publisher has `id-token: write` and `contents: read`, with no repository or release write permission.
+- the tag-context npm publisher has `id-token: write`, `contents: read`, and `actions: read` to verify the exact website deployment, with no repository, workflow, or release write permission.
 
 This separation reduces the blast radius of any single job and prevents build/test code from sharing a runner with the npm publishing identity.

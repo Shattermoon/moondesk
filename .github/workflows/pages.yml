@@ -1,5 +1,5 @@
 name: Pages
-run-name: ${{ inputs.release_tag && format('Deploy {0} ({1})', inputs.release_tag, inputs.dispatch_nonce) || 'Publish project website' }}
+run-name: ${{ inputs.release_tag && format('Deploy {0} @ {1} ({2})', inputs.release_tag, inputs.release_sha, inputs.dispatch_nonce) || 'Publish project website' }}
 
 # Run from main to preserve the github-pages environment's branch restriction.
 # Releases pin and verify their tag commit before publishing its static site.

@@ -7,6 +7,9 @@ const MODEL_CATALOG_STORAGE_KEY = 'moondeskWorkerModelCatalogV1';
 let currentContext = null;
 let modelCatalog = [];
 let currentProfile = null;
+let savedWorkerLimit = null;
+let workerLimitPhase = 'loading';
+let workerLimitLoadVersion = 0;
 
 const DEFAULT_WORKER_MODEL_ALIAS = 'gpt-5.6-sol';
 const DEFAULT_WORKER_EFFORT = 'high';
@@ -251,12 +254,52 @@ function renderBrowserClients(clients) {
   $('browserStatus').textContent = `${all.length} paired browser${all.length === 1 ? '' : 's'}${stale.length ? ` · ${stale.length} stale` : ''}`;
 }
 
+function updateWorkerLimitControls() {
+  const selected = Number($('workerLimit').value);
+  const ready = workerLimitPhase === 'ready' && savedWorkerLimit !== null;
+  $('workerLimit').disabled = !ready;
+  $('saveWorkerLimit').disabled = !ready
+    || !Number.isInteger(selected) || selected < 1 || selected > 8
+    || selected === savedWorkerLimit;
+}
+
 function renderWorkerLimit(settings) {
   const limit = settings?.workerLimit;
   if (!Number.isInteger(limit) || limit < 1 || limit > 8) {
     throw new Error('MoonDesk returned an invalid worker limit');
   }
+  savedWorkerLimit = limit;
   $('workerLimit').value = String(limit);
+  $('workerLimitPlaceholder').hidden = true;
+}
+
+async function loadWorkerLimit() {
+  // Another popup action can refresh the other cards while a save is in flight.
+  // Keep that save authoritative instead of racing it with an older GET result.
+  if (workerLimitPhase === 'saving') return;
+  const version = ++workerLimitLoadVersion;
+  savedWorkerLimit = null;
+  workerLimitPhase = 'loading';
+  $('workerLimit').value = '';
+  $('workerLimitPlaceholder').hidden = false;
+  $('workerLimitPlaceholder').textContent = 'Loading…';
+  $('workerLimitStatus').textContent = 'Loading worker limit…';
+  updateWorkerLimitControls();
+  try {
+    const settings = await bg({ type: 'MOONDESK_WORKER_LIMIT' });
+    if (version !== workerLimitLoadVersion) return;
+    renderWorkerLimit(settings);
+    workerLimitPhase = 'ready';
+    $('workerLimitStatus').textContent = '';
+  } catch (error) {
+    if (version !== workerLimitLoadVersion) return;
+    workerLimitPhase = 'error';
+    $('workerLimitPlaceholder').textContent = 'Unavailable';
+    $('workerLimitStatus').textContent =
+      `Could not load worker limit: ${String(error?.message || error)}. Reopen the popup to retry.`;
+  } finally {
+    if (version === workerLimitLoadVersion) updateWorkerLimitControls();
+  }
 }
 
 // ── Render: clear workers button state ───────────────────────────
@@ -307,7 +350,8 @@ async function render() {
   if (!connected && status.error) showError(status.error);
   if (!connected) return;
 
-  renderWorkerLimit(await bg({ type: 'MOONDESK_WORKER_LIMIT' }));
+  // Limit reads have their own loading/error state and must not block the other cards.
+  void loadWorkerLimit();
 
   // Profile
   currentProfile = await bg({ type: 'MOONDESK_PROFILE' });
@@ -453,22 +497,32 @@ $('saveProfile').addEventListener('click', async () => {
 });
 
 // ── Event: worker limit ──────────────────────────────────────────
-$('saveWorkerLimit').addEventListener('click', async () => {
-  showError('');
-  const button = $('saveWorkerLimit');
-  button.disabled = true;
+$('workerLimit').addEventListener('change', () => {
+  if (workerLimitPhase !== 'ready') return;
   $('workerLimitStatus').textContent = '';
+  updateWorkerLimitControls();
+});
+
+$('saveWorkerLimit').addEventListener('click', async () => {
+  if (workerLimitPhase !== 'ready' || $('saveWorkerLimit').disabled) return;
+  showError('');
+  const selected = Number($('workerLimit').value);
+  workerLimitPhase = 'saving';
+  updateWorkerLimitControls();
+  $('workerLimitStatus').textContent = 'Saving worker limit…';
   try {
     const settings = await bg({
       type: 'MOONDESK_SET_WORKER_LIMIT',
-      workerLimit: Number($('workerLimit').value)
+      workerLimit: selected
     });
     renderWorkerLimit(settings);
     $('workerLimitStatus').textContent = 'Limit saved.';
   } catch (error) {
-    showError(error);
+    $('workerLimitStatus').textContent =
+      `Could not save worker limit: ${String(error?.message || error)}`;
   } finally {
-    button.disabled = false;
+    workerLimitPhase = 'ready';
+    updateWorkerLimitControls();
   }
 });
 

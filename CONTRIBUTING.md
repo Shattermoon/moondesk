@@ -127,6 +127,7 @@ If you touch `npm/`, `package.json`, release scripts, update behavior, binary bo
 ```bash
 node --check .github/scripts/npm-oidc-preflight.mjs
 node --check .github/scripts/pr-changelog.mjs
+node --check .github/scripts/release-site.mjs
 node --check .github/scripts/pr-changelog.test.mjs
 node --check .github/scripts/site-changelog.mjs
 node --check .github/scripts/site-changelog.test.mjs
@@ -136,7 +137,7 @@ node --check npm/install-binary.js
 node --check npm/update-manager.js
 node --check .github/scripts/verify-npm-package.mjs
 node --check .github/scripts/verify-managed-browser-manifest.mjs
-node --test .github/scripts/pr-changelog.test.mjs .github/scripts/release-prs.test.mjs .github/scripts/site-changelog.test.mjs
+node --test .github/scripts/pr-changelog.test.mjs .github/scripts/release-prs.test.mjs .github/scripts/site-changelog.test.mjs .github/scripts/release-site.test.mjs
 node .github/scripts/site-changelog.mjs validate site/assets/changelog.json
 node --test npm/install-binary.test.js npm/update-manager.test.js npm/moondesk.test.js
 node .github/scripts/verify-managed-browser-manifest.mjs

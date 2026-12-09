@@ -405,7 +405,7 @@ impl WorkerBroker {
             .count();
         if active_workers >= MAX_WORKERS_PER_FAMILY {
             return Err(WorkerBrokerError::Limit(format!(
-                "worker family is limited to {MAX_WORKERS_PER_FAMILY} active workers"
+                "worker family is limited to {MAX_WORKERS_PER_FAMILY} non-retired workers; reuse an idle worker or retire one before spawning"
             )));
         }
 

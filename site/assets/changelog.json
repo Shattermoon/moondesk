@@ -1,5 +1,57 @@
 [
   {
+    "tag": "v0.16.3",
+    "date": "2026-12-09",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.16.3",
+    "headline": "Restore startup, settings, and worker reliability.",
+    "summary": "Fixed MoonDesk silently registering or attaching your home directory when launched without an explicit project selection. Added a persistent Settings button and shortcut to the running dashboard in every mode.",
+    "added": [
+      {
+        "t": "Added a persistent Settings button and shortcut to the running dashboard in every mode.",
+        "pr": 80
+      }
+    ],
+    "improved": [
+      {
+        "t": "Improved Settings with focused categories, contextual help, compact layouts, and guidance for applying connection and tool-access changes.",
+        "pr": 80
+      },
+      {
+        "t": "Workers now default to two active tasks per Core, with a configurable limit of one to eight in the Companion and Settings. Saved preferences are preserved, and lowering the limit lets existing work finish while blocking extra starts.",
+        "pr": 80
+      },
+      {
+        "t": "Improved macOS startup so an unresponsive Terminal profile migration or Automation prompt cannot block it indefinitely.",
+        "pr": 80
+      },
+      {
+        "t": "Updated networking, archive, and runtime dependencies to address published security advisories.",
+        "pr": 80
+      }
+    ],
+    "fixed": [
+      {
+        "t": "Fixed MoonDesk silently registering or attaching your home directory when launched without an explicit project selection.",
+        "pr": 80
+      },
+      {
+        "t": "Fixed the Companion opening ChatGPT or changing a model during idle browser startup or reconnects. Model discovery now runs only when you explicitly refresh models while connected.",
+        "pr": 80
+      },
+      {
+        "t": "Fixed text clipping and wrapping for emoji, CJK characters, and decomposed accents across terminals.",
+        "pr": 80
+      },
+      {
+        "t": "Fixed release website deployment to publish the verified release site through the protected main-branch context and confirm deployment before npm publication.",
+        "pr": 80
+      }
+    ],
+    "prs": [
+      80
+    ]
+  },
+  {
     "tag": "v0.16.2",
     "date": "2026-12-08",
     "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.16.2",

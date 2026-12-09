@@ -615,7 +615,7 @@
             <span class="num">03 — Workers · experimental</span>
             <h3>One Core conversation, parallel Workers.</h3>
             <p>A Core chat delegates independent tasks to durable Worker chats through the optional <a class="ln" href="#browser">Companion extension</a>. Workers report back, finish, and wait idle to be reused.</p>
-            <ul><li>Up to 8 Workers per Core; 1–4 recommended.</li><li>The model and reasoning effort are verified before every assignment.</li><li>An uncertain Send is reconciled — never sent twice blindly.</li></ul>
+            <ul><li>Starts with 2 active Workers per Core; set a limit of 1–8 in the Companion.</li><li>The model and reasoning effort are verified before every assignment.</li><li>An uncertain Send is reconciled — never sent twice blindly.</li></ul>
           </div>
           <div class="viz rv" style="--d:.08s" id="v-wk">
             <span class="vt">workers · lifecycle</span>
@@ -789,7 +789,7 @@
             <li><b>Open the folder.</b> In MoonDesk, go to Settings → Workers → Open Worker Companion folder.</li>
             <li><b>Load the extension.</b> Open <code>chrome://extensions</code> (or <code>edge://extensions</code>, <code>brave://extensions</code>), turn on Developer mode, choose Load unpacked, and select that folder.</li>
             <li><b>Open ChatGPT in that browser.</b> The Companion finds MoonDesk and pairs on its own.</li>
-            <li><b>Save a Worker profile.</b> In the Companion popup, choose a model and reasoning effort, then save.</li>
+            <li><b>Set up Workers.</b> In the Companion popup, click Refresh models, choose a model and reasoning effort, and save. The active Worker limit starts at 2 and can be raised to 8.</li>
           </ol>
           <p class="qx-f">Tested on Chrome. Edge and Brave are supported. Firefox and Safari are not.</p>
         </div>

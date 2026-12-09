@@ -295,10 +295,21 @@ impl WorkerBroker {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
+    #[cfg(test)]
     pub async fn spawn_worker(
         &self,
         request: SpawnWorkerRequest,
     ) -> Result<SpawnReceipt, WorkerBrokerError> {
+        self.spawn_worker_with_limit(request, MAX_WORKERS_PER_FAMILY)
+            .await
+    }
+
+    pub async fn spawn_worker_with_limit(
+        &self,
+        request: SpawnWorkerRequest,
+        active_worker_limit: usize,
+    ) -> Result<SpawnReceipt, WorkerBrokerError> {
+        validate_active_worker_limit(active_worker_limit)?;
         validate_spawn_request(&request)?;
         let fingerprint = request_fingerprint(&request)?;
         let mut guard = self.data.lock().await;
@@ -381,6 +392,7 @@ impl WorkerBroker {
             WorkerBrokerError::Storage("worker family disappeared during mutation".into())
         })?;
 
+        ensure_active_worker_capacity(family, active_worker_limit)?;
         if family.workers.len() >= MAX_WORKER_RECORDS_PER_FAMILY {
             return Err(WorkerBrokerError::Limit(format!(
                 "worker family retains at most {MAX_WORKER_RECORDS_PER_FAMILY} worker records"
@@ -1142,10 +1154,21 @@ impl WorkerBroker {
         Ok(())
     }
 
+    #[cfg(test)]
     pub async fn reuse_worker(
         &self,
         request: ReuseWorkerRequest,
     ) -> Result<ReuseReceipt, WorkerBrokerError> {
+        self.reuse_worker_with_limit(request, MAX_WORKERS_PER_FAMILY)
+            .await
+    }
+
+    pub async fn reuse_worker_with_limit(
+        &self,
+        request: ReuseWorkerRequest,
+        active_worker_limit: usize,
+    ) -> Result<ReuseReceipt, WorkerBrokerError> {
+        validate_active_worker_limit(active_worker_limit)?;
         request
             .anchor_identity
             .validate()
@@ -1201,6 +1224,7 @@ impl WorkerBroker {
                 "worker can only be reused while idle".into(),
             ));
         }
+        ensure_active_worker_capacity(family, active_worker_limit)?;
         let conversation_url = worker.conversation_url.clone().ok_or_else(|| {
             WorkerBrokerError::Conflict(
                 "claimed worker has no durable canonical ChatGPT conversation URL".into(),
@@ -3167,6 +3191,37 @@ fn conversation_id_from_url(value: &str) -> Option<String> {
     canonical_conversation_id_from_url(value)
 }
 
+fn validate_active_worker_limit(limit: usize) -> Result<(), WorkerBrokerError> {
+    if !(1..=MAX_WORKERS_PER_FAMILY).contains(&limit) {
+        return Err(WorkerBrokerError::Invalid(format!(
+            "worker concurrency limit must be between 1 and {MAX_WORKERS_PER_FAMILY}"
+        )));
+    }
+    Ok(())
+}
+
+fn ensure_active_worker_capacity(
+    family: &WorkerFamily,
+    limit: usize,
+) -> Result<(), WorkerBrokerError> {
+    let active = family
+        .workers
+        .values()
+        .filter(|worker| {
+            matches!(
+                worker.state,
+                WorkerState::Provisioning | WorkerState::Waking | WorkerState::Running
+            )
+        })
+        .count();
+    if active >= limit {
+        return Err(WorkerBrokerError::Limit(format!(
+            "worker concurrency limit is {limit}; wait for a worker to finish or change the limit in the Companion extension (maximum {MAX_WORKERS_PER_FAMILY})"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_spawn_request(request: &SpawnWorkerRequest) -> Result<(), WorkerBrokerError> {
     request
         .anchor_identity
@@ -3908,6 +3963,195 @@ mod tests {
         let task = worker.tasks.get(&spawned.task_id).expect("persisted task");
         assert_eq!(task.state, TaskState::Completed);
         assert_eq!(task.result.as_ref(), Some(&finished_result()));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn configured_limit_is_atomic_and_preserves_replays_after_lowering() {
+        assert_eq!(crate::workers::RECOMMENDED_WORKERS_PER_FAMILY, 2);
+        let root = temp_root("moondesk-configured-worker-limit");
+        let broker = WorkerBroker::open(root.join("workers.json")).expect("open broker");
+        let workspace = WorkspaceId::new();
+        let core = anchor("limited-core");
+        let first_request =
+            spawn_request(OperationId::new(), workspace.clone(), core.clone(), "first");
+        let first = broker
+            .spawn_worker_with_limit(first_request.clone(), 2)
+            .await
+            .expect("first slot");
+        let (second, racing) = tokio::join!(
+            broker.spawn_worker_with_limit(
+                spawn_request(
+                    OperationId::new(),
+                    workspace.clone(),
+                    core.clone(),
+                    "second"
+                ),
+                2
+            ),
+            broker.spawn_worker_with_limit(
+                spawn_request(
+                    OperationId::new(),
+                    workspace.clone(),
+                    core.clone(),
+                    "racing"
+                ),
+                2
+            )
+        );
+        assert_eq!(usize::from(second.is_ok()) + usize::from(racing.is_ok()), 1);
+        let error = second
+            .err()
+            .or_else(|| racing.err())
+            .expect("one launch must be limited");
+        assert!(matches!(error, WorkerBrokerError::Limit(_)));
+        assert_eq!(
+            broker
+                .spawn_worker_with_limit(first_request, 1)
+                .await
+                .expect("same operation replays under lower limit"),
+            first
+        );
+        for index in 2..8 {
+            broker
+                .spawn_worker_with_limit(
+                    spawn_request(
+                        OperationId::new(),
+                        workspace.clone(),
+                        core.clone(),
+                        &format!("expanded {index}"),
+                    ),
+                    8,
+                )
+                .await
+                .expect("explicitly raised limit allows eight");
+        }
+        assert!(matches!(
+            broker
+                .spawn_worker_with_limit(
+                    spawn_request(OperationId::new(), workspace.clone(), core.clone(), "ninth"),
+                    8
+                )
+                .await,
+            Err(WorkerBrokerError::Limit(_))
+        ));
+        for limit in [0, 9] {
+            assert!(matches!(
+                broker
+                    .spawn_worker_with_limit(
+                        spawn_request(
+                            OperationId::new(),
+                            workspace.clone(),
+                            core.clone(),
+                            "invalid"
+                        ),
+                        limit
+                    )
+                    .await,
+                Err(WorkerBrokerError::Invalid(_))
+            ));
+        }
+        let family = broker
+            .family_for_anchor(&workspace, &core)
+            .await
+            .expect("read family")
+            .expect("family exists");
+        assert_eq!(family.workers.len(), 8);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn idle_history_does_not_consume_limit_but_running_and_waking_tasks_do() {
+        let root = temp_root("moondesk-worker-reuse-limit");
+        let broker = WorkerBroker::open(root.join("workers.json")).expect("open broker");
+        let workspace = WorkspaceId::new();
+        let core = anchor("reuse-limit-core");
+        let worker_identity = anchor("reuse-limit-worker");
+        let first = broker
+            .spawn_worker_with_limit(
+                spawn_request(OperationId::new(), workspace.clone(), core.clone(), "first"),
+                1,
+            )
+            .await
+            .expect("spawn first");
+        make_claimable(&broker, &workspace, &core, &first).await;
+        broker
+            .claim_worker(
+                &workspace,
+                &first.worker_id,
+                &first.task_id,
+                &first.claim_token,
+                worker_identity.clone(),
+            )
+            .await
+            .expect("start first");
+        assert!(matches!(
+            broker
+                .spawn_worker_with_limit(
+                    spawn_request(
+                        OperationId::new(),
+                        workspace.clone(),
+                        core.clone(),
+                        "while running"
+                    ),
+                    1
+                )
+                .await,
+            Err(WorkerBrokerError::Limit(_))
+        ));
+        broker
+            .finish_task(FinishTaskRequest {
+                workspace_id: workspace.clone(),
+                worker_identity,
+                worker_id: first.worker_id.clone(),
+                task_id: first.task_id,
+                result: finished_result(),
+            })
+            .await
+            .expect("finish first");
+        broker
+            .spawn_worker_with_limit(
+                spawn_request(
+                    OperationId::new(),
+                    workspace.clone(),
+                    core.clone(),
+                    "second",
+                ),
+                1,
+            )
+            .await
+            .expect("idle history leaves one active slot free");
+        let request = ReuseWorkerRequest {
+            operation_id: OperationId::new(),
+            workspace_id: workspace.clone(),
+            anchor_identity: core.clone(),
+            worker_id: first.worker_id,
+            assignment: "wake first".into(),
+        };
+        assert!(matches!(
+            broker.reuse_worker_with_limit(request.clone(), 1).await,
+            Err(WorkerBrokerError::Limit(_))
+        ));
+        let waking = broker
+            .reuse_worker_with_limit(request.clone(), 2)
+            .await
+            .expect("raised limit permits wake");
+        assert_eq!(
+            broker
+                .reuse_worker_with_limit(request, 1)
+                .await
+                .expect("reuse replay is not another wake"),
+            waking
+        );
+        assert!(matches!(
+            broker
+                .spawn_worker_with_limit(
+                    spawn_request(OperationId::new(), workspace, core, "while waking"),
+                    2
+                )
+                .await,
+            Err(WorkerBrokerError::Limit(_))
+        ));
         let _ = std::fs::remove_dir_all(root);
     }
 

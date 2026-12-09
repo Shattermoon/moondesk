@@ -577,6 +577,7 @@ struct BottomPanelHitMaps {
 
 #[derive(Default)]
 struct DashboardHitAreas {
+    settings: Option<Rect>,
     secrets: Vec<DashboardSecretHit>,
     workspaces: Option<Rect>,
     workspace_rows: Vec<PanelItemHit>,
@@ -680,22 +681,44 @@ fn tail_start_index(item_heights: &[usize], visible_lines: usize) -> usize {
     start
 }
 
+fn terminal_text_segments(text: &str) -> impl Iterator<Item = (&str, &str)> {
+    // Span's grapheme iterator filters controls. Keep those source bytes separately so
+    // expanding a command still preserves tabs and other control characters exactly.
+    text.split_inclusive(char::is_control)
+        .map(|part| match part.char_indices().next_back() {
+            Some((index, ch)) if ch.is_control() => part.split_at(index),
+            _ => (part, ""),
+        })
+}
+
 fn truncate_with_ellipsis(text: &str, width: usize, expand_hint: bool) -> (String, bool) {
-    let char_count = text.chars().count();
-    if char_count <= width {
+    if Span::raw(text).width() <= width {
         return (text.to_string(), false);
     }
     if width == 0 {
         return (String::new(), true);
     }
     let preferred_suffix = if expand_hint { "… [Enter]" } else { "…" };
-    let suffix = if preferred_suffix.chars().count() <= width {
+    let suffix = if Span::raw(preferred_suffix).width() <= width {
         preferred_suffix
     } else {
         "…"
     };
-    let keep = width.saturating_sub(suffix.chars().count());
-    let mut output: String = text.chars().take(keep).collect();
+    let keep = width.saturating_sub(Span::raw(suffix).width());
+    let mut used = 0usize;
+    let mut output = String::new();
+    'segments: for (printable, control) in terminal_text_segments(text) {
+        let span = Span::raw(printable);
+        for grapheme in span.styled_graphemes(Style::default()) {
+            let cells = Span::raw(grapheme.symbol).width();
+            if used.saturating_add(cells) > keep {
+                break 'segments;
+            }
+            output.push_str(grapheme.symbol);
+            used += cells;
+        }
+        output.push_str(control);
+    }
     output.push_str(suffix);
     (output, true)
 }
@@ -710,14 +733,21 @@ fn wrap_preserving_chars(text: &str, width: usize) -> Vec<String> {
             continue;
         }
         let mut chunk = String::new();
-        let mut count = 0usize;
-        for ch in logical_line.chars() {
-            if count == width {
-                output.push(std::mem::take(&mut chunk));
-                count = 0;
+        let mut used = 0usize;
+        for (printable, control) in terminal_text_segments(logical_line) {
+            let span = Span::raw(printable);
+            for grapheme in span.styled_graphemes(Style::default()) {
+                let cells = Span::raw(grapheme.symbol).width();
+                if !chunk.is_empty() && used.saturating_add(cells) > width {
+                    output.push(std::mem::take(&mut chunk));
+                    used = 0;
+                }
+                // An indivisible two-cell glyph in a one-column viewport stays intact on
+                // its own row. The renderer clips it; splitting it would corrupt text.
+                chunk.push_str(grapheme.symbol);
+                used += cells;
             }
-            chunk.push(ch);
-            count += 1;
+            chunk.push_str(control);
         }
         if !chunk.is_empty() {
             output.push(chunk);
@@ -1599,8 +1629,13 @@ fn key_is_interrupt(key: &crossterm::event::KeyEvent) -> bool {
 }
 
 fn key_has_plain_ui_modifiers(key: &crossterm::event::KeyEvent) -> bool {
-    !key.modifiers
-        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+    !key.modifiers.intersects(
+        KeyModifiers::CONTROL
+            | KeyModifiers::ALT
+            | KeyModifiers::SUPER
+            | KeyModifiers::HYPER
+            | KeyModifiers::META,
+    )
 }
 
 fn key_is_plain_char(key: &crossterm::event::KeyEvent, expected: char) -> bool {
@@ -1742,8 +1777,40 @@ fn bootstrap_workspace_root(
     root: &std::path::Path,
     explicitly_configured: bool,
 ) -> Result<BootstrapWorkspaceRoot, String> {
+    let mut home_roots = Vec::new();
+    if let Ok(home) = user_home_dir() {
+        home_roots.push(home);
+    }
+    // Windows config intentionally prefers USERPROFILE over a conflicting HOME.
+    // Treat both locations as base folders instead of silently attaching either.
+    if let Ok(config_path) = app_config_path()
+        && let Some(home) = config_path.parent().and_then(std::path::Path::parent)
+    {
+        home_roots.push(home.to_path_buf());
+    }
+    bootstrap_workspace_root_with_homes(root, explicitly_configured, &home_roots)
+}
+
+fn bootstrap_workspace_root_with_homes(
+    root: &std::path::Path,
+    explicitly_configured: bool,
+    home_roots: &[PathBuf],
+) -> Result<BootstrapWorkspaceRoot, String> {
     match workspaces::canonicalize_workspace_registration_root(root) {
-        Ok(root) => Ok(BootstrapWorkspaceRoot::Use(root)),
+        Ok(root) => {
+            let is_implicit_home = !explicitly_configured
+                && home_roots.iter().any(|home| {
+                    workspaces::canonicalize_existing_workspace_root(home)
+                        .is_ok_and(|home| home == root)
+                });
+            if is_implicit_home {
+                Ok(BootstrapWorkspaceRoot::ChooseFolder {
+                    reason: "the launch folder is your home directory; select a project folder explicitly".into(),
+                })
+            } else {
+                Ok(BootstrapWorkspaceRoot::Use(root))
+            }
+        }
         Err(error)
             if !explicitly_configured
                 && workspaces::workspace_availability(root) == WorkspaceAvailability::Protected =>
@@ -2474,15 +2541,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // before any terminal-profile bootstrap. This keeps `cd project && moondesk`
     // fast on macOS as well as Windows/Linux when a host is already running.
     if port_hosts_moondesk(port).await {
-        if let Err(error) = workspaces::canonicalize_workspace_registration_root(
+        let attach_root = match bootstrap_workspace_root(
             std::path::Path::new(&workspace_root),
+            workspace_root_explicitly_configured,
         ) {
-            println!(
-                "MoonDesk is already running on port {port}; the current directory was not attached: {error}"
-            );
-            return Ok(());
-        }
-        match attach_workspace_to_running_host(port, std::path::Path::new(&workspace_root)).await {
+            Ok(BootstrapWorkspaceRoot::Use(root)) => root,
+            Ok(BootstrapWorkspaceRoot::ChooseFolder { reason: error }) | Err(error) => {
+                println!(
+                    "MoonDesk is already running on port {port}; the current directory was not attached: {error}. Open [w] Workspaces in the running host to select a project."
+                );
+                return Ok(());
+            }
+        };
+        match attach_workspace_to_running_host(port, &attach_root).await {
             Ok(result) => {
                 if result.already_registered {
                     println!(
@@ -2545,7 +2616,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    if let Err(error) = macos_terminal::restore_legacy_profile_if_needed() {
+    if let Err(error) = macos_terminal::restore_legacy_profile_if_needed().await {
         eprintln!(
             "MoonDesk warning: could not restore the legacy Terminal.app profile: {error}. Continuing with the current terminal profile."
         );
@@ -2655,7 +2726,7 @@ async fn run_app(
                     continue;
                 }
                 KeyCode::Char('s') => {
-                    run_settings(terminal, state.clone()).await?;
+                    run_settings(terminal, state.clone(), None).await?;
                     continue;
                 }
                 _ => continue,
@@ -4472,9 +4543,83 @@ fn draw_workspaces(f: &mut Frame, view: WorkspacesView<'_>, hit_areas: &mut Work
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsSection {
+    Appearance,
+    Tools,
+    Workers,
+    General,
+    Connection,
+}
+
+impl SettingsSection {
+    const ALL: [Self; 5] = [
+        Self::Appearance,
+        Self::Tools,
+        Self::Workers,
+        Self::General,
+        Self::Connection,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Appearance => "Appearance",
+            Self::Tools => "Tools & browser",
+            Self::Workers => "Workers",
+            Self::General => "Usage & commits",
+            Self::Connection => "Connection",
+        }
+    }
+
+    fn rows(self) -> std::ops::Range<usize> {
+        let themes = theme::all().len();
+        let worker_start = themes + ToolMode::all().len() + BrowserPresentation::all().len();
+        match self {
+            Self::Appearance => 0..themes,
+            Self::Tools => themes..worker_start,
+            Self::Workers => worker_start..worker_start + 6,
+            Self::General => worker_start + 6..worker_start + 7,
+            Self::Connection => worker_start + 7..worker_start + 9,
+        }
+    }
+
+    fn for_row(row: usize) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|section| section.rows().contains(&row))
+            .unwrap_or(Self::Appearance)
+    }
+}
+
+fn settings_navigation_row(selected_row: usize, code: KeyCode) -> Option<usize> {
+    let section = SettingsSection::for_row(selected_row);
+    let range = section.rows();
+    match code {
+        KeyCode::Up => Some(selected_row.saturating_sub(1).max(range.start)),
+        KeyCode::Down => Some(selected_row.saturating_add(1).min(range.end - 1)),
+        KeyCode::Home => Some(range.start),
+        KeyCode::End => Some(range.end - 1),
+        KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => {
+            let index = SettingsSection::ALL
+                .iter()
+                .position(|candidate| *candidate == section)
+                .unwrap_or(0);
+            let backwards = matches!(code, KeyCode::Left | KeyCode::BackTab);
+            let next = if backwards {
+                (index + SettingsSection::ALL.len() - 1) % SettingsSection::ALL.len()
+            } else {
+                (index + 1) % SettingsSection::ALL.len()
+            };
+            Some(SettingsSection::ALL[next].rows().start)
+        }
+        _ => None,
+    }
+}
+
 async fn run_settings(
     terminal: &mut Terminal<AppTerminalBackend>,
     state: SharedState,
+    browser_runtime: Option<Arc<BrowserRuntime>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let themes = theme::all();
     let tool_modes = ToolMode::all();
@@ -4484,11 +4629,11 @@ async fn run_settings(
     let mut companion_action_notice: Option<String> = None;
     let mut worker_connector_notice: Option<String> = None;
     let mut worker_cleanup_notice: Option<String> = None;
+    let mut browser_presentation_notice: Option<String> = None;
     let mut selected_row = {
         let app = state.lock().await;
         themes.iter().position(|t| t.id == app.theme).unwrap_or(0)
     };
-    let total_rows = themes.len() + tool_modes.len() + browser_presentations.len() + 9;
 
     loop {
         let (
@@ -4536,6 +4681,7 @@ async fn run_settings(
                     companion_directory: companion_directory.as_deref(),
                     companion_materialize_error: companion_materialize_error.as_deref(),
                     companion_action_notice: companion_action_notice.as_deref(),
+                    browser_presentation_notice: browser_presentation_notice.as_deref(),
                     worker_connector_notice: worker_connector_notice.as_deref(),
                     worker_cleanup_notice: worker_cleanup_notice.as_deref(),
                     set_moondesk_as_co_author,
@@ -4558,18 +4704,14 @@ async fn run_settings(
             if key_is_plain_back(&key) {
                 return Ok(());
             }
-            if matches!(key.code, KeyCode::Char(_)) && !key_has_plain_ui_modifiers(&key) {
+            if !key_has_plain_ui_modifiers(&key) {
                 continue;
             }
             match key.code {
-                KeyCode::Up => {
+                code if settings_navigation_row(selected_row, code).is_some() => {
                     confirm_reset_token_billing = false;
-                    selected_row = selected_row.saturating_sub(1);
-                }
-                KeyCode::Down => {
-                    confirm_reset_token_billing = false;
-                    if selected_row + 1 < total_rows {
-                        selected_row += 1;
+                    if let Some(next_row) = settings_navigation_row(selected_row, code) {
+                        selected_row = next_row;
                     }
                 }
                 KeyCode::Enter => {
@@ -4594,19 +4736,65 @@ async fn run_settings(
                             let picked = tool_modes[selected_row - tool_mode_start];
                             if app.tool_mode != picked {
                                 app.tool_mode = picked;
-                                app.log("INFO", format!("Tool mode: {}", picked.label()));
+                                app.log(
+                                    "INFO",
+                                    format!(
+                                        "Tool mode: {}. Reconnect or refresh the MoonDesk connector to load the updated tools.",
+                                        picked.label()
+                                    ),
+                                );
                                 app.mark_config_dirty();
                             }
                         } else if selected_row < browser_presentation_end {
                             let picked =
                                 browser_presentations[selected_row - browser_presentation_start];
                             if app.browser_presentation != picked {
-                                app.browser_presentation = picked;
-                                app.log(
-                                    "INFO",
-                                    format!("Agent browser display: {}", picked.label()),
-                                );
-                                app.mark_config_dirty();
+                                drop(app);
+                                if let Some(runtime) = browser_runtime.as_ref() {
+                                    let mut change = runtime.set_presentation(picked, false).await;
+                                    if change == BrowserPresentationChange::RequiresRestart {
+                                        if !run_browser_presentation_confirm(
+                                            terminal, &state, picked,
+                                        )
+                                        .await?
+                                        {
+                                            browser_presentation_notice =
+                                                Some("Browser display unchanged.".into());
+                                            continue;
+                                        }
+                                        change = runtime.set_presentation(picked, true).await;
+                                    }
+                                    browser_presentation_notice = Some(
+                                        match change {
+                                            BrowserPresentationChange::Busy => {
+                                                "Browser is busy. Try applying the display again."
+                                            }
+                                            BrowserPresentationChange::UpdatedAndSessionClosed => {
+                                                "Browser display saved. The temporary browser session was closed."
+                                            }
+                                            BrowserPresentationChange::Updated => {
+                                                "Browser display saved."
+                                            }
+                                            BrowserPresentationChange::Unchanged => {
+                                                "Browser display already matches this preference."
+                                            }
+                                            BrowserPresentationChange::RequiresRestart => {
+                                                "Browser display unchanged; restart confirmation is required."
+                                            }
+                                        }
+                                        .into(),
+                                    );
+                                } else {
+                                    let mut app = state.lock().await;
+                                    app.browser_presentation = picked;
+                                    app.log(
+                                        "INFO",
+                                        format!("Agent browser display: {}", picked.label()),
+                                    );
+                                    app.mark_config_dirty();
+                                    browser_presentation_notice =
+                                        Some("Browser display saved.".into());
+                                }
                             }
                         } else if selected_row == settings_action_start {
                             let current_model = app.worker_execution_profile.model_label.clone();
@@ -4643,6 +4831,11 @@ async fn run_settings(
                             );
                             app.mark_config_dirty();
                         } else if selected_row == settings_action_start + 2 {
+                            // Admission and settings updates must use lifecycle -> app lock order.
+                            // Drop the UI snapshot before waiting, then cycle the current value.
+                            drop(app);
+                            let _lifecycle_guard = workers::WORKER_LIFECYCLE_LOCK.lock().await;
+                            let mut app = state.lock().await;
                             app.worker_target_count =
                                 if app.worker_target_count >= workers::MAX_WORKERS_PER_FAMILY {
                                     1
@@ -4650,7 +4843,7 @@ async fn run_settings(
                                     app.worker_target_count + 1
                                 };
                             let count = app.worker_target_count;
-                            app.log("INFO", format!("Worker target count: {count}"));
+                            app.log("INFO", format!("Concurrent Worker limit: {count}"));
                             app.mark_config_dirty();
                         } else if selected_row == settings_action_start + 3 {
                             let installation_token =
@@ -4804,7 +4997,9 @@ async fn run_settings(
                         }
                     }
                 }
-                KeyCode::Char('r') => {
+                KeyCode::Char('r')
+                    if SettingsSection::for_row(selected_row) == SettingsSection::General =>
+                {
                     if !confirm_reset_token_billing {
                         confirm_reset_token_billing = true;
                         continue;
@@ -4963,6 +5158,7 @@ struct SettingsView<'a> {
     companion_directory: Option<&'a str>,
     companion_materialize_error: Option<&'a str>,
     companion_action_notice: Option<&'a str>,
+    browser_presentation_notice: Option<&'a str>,
     worker_connector_notice: Option<&'a str>,
     worker_cleanup_notice: Option<&'a str>,
     set_moondesk_as_co_author: bool,
@@ -4975,660 +5171,394 @@ struct SettingsView<'a> {
 }
 
 fn draw_settings(f: &mut Frame, view: SettingsView<'_>) {
-    let SettingsView {
-        current_theme,
-        current_tool_mode,
-        current_browser_presentation,
-        worker_execution_profile,
-        worker_target_count,
-        companion_pairing_code,
-        companion_directory,
-        companion_materialize_error,
-        companion_action_notice,
-        worker_connector_notice,
-        worker_cleanup_notice,
-        set_moondesk_as_co_author,
-        ngrok_authtoken_configured,
-        ngrok_domain,
-        config_path,
-        usage_totals,
-        selected_row,
-        confirm_reset_token_billing,
-    } = view;
     let themes = theme::all();
     let tool_modes = ToolMode::all();
     let browser_presentations = BrowserPresentation::all();
-    let palette = current_theme.palette;
-    let cost_estimate = estimate_gpt_5_6_sol_tool_cost(usage_totals);
+    let section = SettingsSection::for_row(view.selected_row);
+    let range = section.rows();
+    let local_selection = view.selected_row.saturating_sub(range.start);
+    let palette = view.current_theme.palette;
+    let mut choices: Vec<(String, bool)> = Vec::new();
+    let mut details: Vec<String> = Vec::new();
+
+    match section {
+        SettingsSection::Appearance => {
+            for choice in themes {
+                choices.push((choice.label.to_string(), choice.id == view.current_theme.id));
+            }
+            if let Some(selected) = themes.get(local_selection) {
+                details.push(selected.description.to_string());
+            }
+            details.push("Press Enter to preview and save this theme.".into());
+        }
+        SettingsSection::Tools => {
+            for mode in tool_modes {
+                choices.push((
+                    format!("Tool access: {}", mode.label()),
+                    *mode == view.current_tool_mode,
+                ));
+            }
+            for presentation in browser_presentations {
+                choices.push((
+                    format!("Agent browser display: {}", presentation.label()),
+                    *presentation == view.current_browser_presentation,
+                ));
+            }
+            if let Some(mode) = tool_modes.get(local_selection) {
+                details.push(mode.description().to_string());
+                details.push(
+                    "Reconnect or refresh the MoonDesk connector after changing tool access to load the updated tools."
+                        .into(),
+                );
+            } else if let Some(presentation) =
+                browser_presentations.get(local_selection.saturating_sub(tool_modes.len()))
+            {
+                details.push(presentation.description().to_string());
+                details.push(
+                    "Changing a running browser's display asks before closing its temporary tabs and workspace sessions."
+                        .into(),
+                );
+            }
+            if let Some(notice) = view.browser_presentation_notice {
+                details.push(notice.to_string());
+            }
+        }
+        SettingsSection::Workers => {
+            choices = vec![
+                (
+                    format!(
+                        "Default model: {}",
+                        view.worker_execution_profile.model_label
+                    ),
+                    false,
+                ),
+                (
+                    format!(
+                        "Reasoning effort: {}",
+                        view.worker_execution_profile.reasoning_effort.label()
+                    ),
+                    false,
+                ),
+                (
+                    format!(
+                        "Worker limit: {} (max {})",
+                        view.worker_target_count,
+                        workers::MAX_WORKERS_PER_FAMILY
+                    ),
+                    false,
+                ),
+                (
+                    if view.companion_directory.is_some() {
+                        "Open Worker Companion folder"
+                    } else {
+                        "Prepare Worker Companion folder"
+                    }
+                    .into(),
+                    false,
+                ),
+                ("Copy generalized Worker connector URL".into(), false),
+                ("Release inactive Worker capacity".into(), false),
+            ];
+            match local_selection {
+                0 => details.push(
+                    "Enter the exact name of an available ChatGPT model. Companion applies it when launching a Worker task."
+                        .into(),
+                ),
+                1 => details.push(
+                    "Press Enter to cycle the reasoning effort for new Worker tasks.".into(),
+                ),
+                2 => {
+                    details.push(format!(
+                        "New installations allow {} concurrent Workers. Choose 1-{} here or in the Companion extension.",
+                        workers::RECOMMENDED_WORKERS_PER_FAMILY,
+                        workers::MAX_WORKERS_PER_FAMILY,
+                    ));
+                    details.push(
+                        "Lowering the limit preserves running tasks and delays new launches until capacity is available."
+                            .into(),
+                    );
+                }
+                3 => {
+                    details.push(
+                        "Worker Companion is optional. MoonDesk works normally without it.".into(),
+                    );
+                    details.push(
+                        "Open chrome://extensions (or edge://extensions / brave://extensions), then Developer mode -> Load unpacked."
+                            .into(),
+                    );
+                    match (view.companion_directory, view.companion_materialize_error) {
+                        (Some(directory), _) => details.push(format!("Folder: {directory}")),
+                        (None, Some(error)) => {
+                            details.push(format!("Companion folder unavailable: {error}"));
+                        }
+                        (None, None) => details.push("Companion folder is not prepared yet.".into()),
+                    }
+                    details.push("Files are synchronized automatically on startup.".into());
+                    details.push(format!("Manual repair code: {}", view.companion_pairing_code));
+                    if let Some(notice) = view.companion_action_notice {
+                        details.push(notice.to_string());
+                    }
+                }
+                4 => {
+                    details.push(
+                        "Configure this once in the fixed Worker ChatGPT account with Authentication: None. Each Worker resolves its workspace from its claim; the secret URL is copied, never displayed."
+                            .into(),
+                    );
+                    if let Some(notice) = view.worker_connector_notice {
+                        details.push(notice.to_string());
+                    }
+                }
+                5 => {
+                    details.push(
+                        "Host-local cleanup for inaccessible old Cores. Only inactive families with no active or ambiguous work and no uncollected results are eligible. ChatGPT conversations are preserved."
+                            .into(),
+                    );
+                    if let Some(notice) = view.worker_cleanup_notice {
+                        details.push(notice.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+        SettingsSection::General => {
+            choices.push((
+                format!(
+                    "Set MoonDesk as co-author [{}]",
+                    if view.set_moondesk_as_co_author {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    }
+                ),
+                false,
+            ));
+            details.push(
+                "When enabled, MoonDesk appends its co-author trailer to git commits automatically."
+                    .into(),
+            );
+            let usage = view.usage_totals;
+            let estimate = estimate_gpt_5_6_sol_tool_cost(usage);
+            details.push(String::new());
+            details.push(format!(
+                "Tool token estimate: {} calls",
+                usage.tool_call_count
+            ));
+            details.push(format!(
+                "Args: {}  Results: {}  Total: {}",
+                usage.tool_input_tokens, usage.tool_output_tokens, usage.total_tokens
+            ));
+            details.push(format!(
+                "Sol High equivalent: ~${} (cache-state range ~${} - ~${})",
+                format_usd_compact(estimate.standard_usd),
+                format_usd_compact(estimate.cached_read_usd),
+                format_usd_compact(estimate.cache_write_usd)
+            ));
+            details.push(
+                "Rates checked 2026-09-03: $4 input / $0.40 cached input / $20 output per 1M tokens."
+                    .into(),
+            );
+            details.push(
+                "MCP-attributable estimate, not exact ChatGPT spend: ordinary chat, hidden reasoning, cache state, and long-context charges are not visible."
+                    .into(),
+            );
+        }
+        SettingsSection::Connection => {
+            choices = vec![
+                (
+                    format!(
+                        "Set ngrok authtoken [{}]",
+                        if view.ngrok_authtoken_configured {
+                            "configured"
+                        } else {
+                            "not set"
+                        }
+                    ),
+                    false,
+                ),
+                (
+                    format!(
+                        "Set ngrok static domain [{}]",
+                        view.ngrok_domain.unwrap_or("not set")
+                    ),
+                    false,
+                ),
+            ];
+            if local_selection == 0 {
+                details.push(
+                    "The token is stored in the MoonDesk config and is never displayed here. A new token takes effect when the tunnel next starts."
+                        .into(),
+                );
+            } else {
+                details.push(
+                    "Enter a domain with or without https://; leave it empty to clear. A running tunnel restarts after the change."
+                        .into(),
+                );
+            }
+            details.push(format!("Config: {}", view.config_path));
+            details.push(
+                "Manage workspace-specific MCP URLs from [w] Workspaces on the dashboard.".into(),
+            );
+        }
+    }
+
     render_theme_background(f, palette);
     let area = f.area();
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Min(8),
-            Constraint::Length(3),
-        ])
-        .split(area);
-
-    let header = Paragraph::new("  Settings")
-        .style(
-            Style::default()
-                .fg(palette.header_fg)
-                .add_modifier(Modifier::BOLD),
-        )
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(palette.border_type)
-                .border_style(Style::default().fg(palette.border_fg)),
-        );
-    f.render_widget(header, chunks[0]);
-
-    let mut selected_line_idx = 0;
-    let mut lines = vec![
-        Line::from(""),
-        Line::from(Span::styled(
-            "  Choose a theme",
-            Style::default()
-                .fg(palette.title_fg)
-                .add_modifier(Modifier::BOLD),
-        )),
-    ];
-    for (idx, theme) in themes.iter().enumerate() {
-        let selected = idx == selected_row;
-        let marker = if selected { ">" } else { " " };
-        let name_style = if selected {
-            Style::default()
-                .fg(palette.key_fg)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(palette.primary_fg)
-        };
-        lines.push(Line::from(""));
-        if selected {
-            selected_line_idx = lines.len();
-        }
-        let mut spans = vec![Span::styled(
-            format!(" {} [{}] {}", marker, idx + 1, theme.label),
-            name_style,
-        )];
-        if theme.id == current_theme.id {
-            spans.push(Span::styled(
-                "  [current]",
-                Style::default()
-                    .fg(palette.secondary_fg)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        }
-        lines.push(Line::from(spans));
-        lines.push(Line::from(vec![Span::styled(
-            format!("     {}", theme.description),
-            Style::default().fg(palette.muted_fg),
-        )]));
-    }
-    lines.push(Line::from(""));
-    lines.push(Line::from(vec![Span::styled(
-        "  Choose a tool mode",
-        Style::default()
-            .fg(palette.title_fg)
-            .add_modifier(Modifier::BOLD),
-    )]));
-    for (idx, tool_mode) in tool_modes.iter().enumerate() {
-        let row_idx = themes.len() + idx;
-        let selected = row_idx == selected_row;
-        let marker = if selected { ">" } else { " " };
-        let name_style = if selected {
-            Style::default()
-                .fg(palette.key_fg)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(palette.primary_fg)
-        };
-        lines.push(Line::from(""));
-        if selected {
-            selected_line_idx = lines.len();
-        }
-        let mut spans = vec![Span::styled(
-            format!(" {} [{}] {}", marker, row_idx + 1, tool_mode.label()),
-            name_style,
-        )];
-        if *tool_mode == current_tool_mode {
-            spans.push(Span::styled(
-                "  [current]",
-                Style::default()
-                    .fg(palette.secondary_fg)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        }
-        lines.push(Line::from(spans));
-        lines.push(Line::from(vec![Span::styled(
-            format!("     {}", tool_mode.description()),
-            Style::default().fg(palette.muted_fg),
-        )]));
-    }
-
-    lines.push(Line::from(""));
-    lines.push(Line::from(vec![Span::styled(
-        "  Agent browser display",
-        Style::default()
-            .fg(palette.title_fg)
-            .add_modifier(Modifier::BOLD),
-    )]));
-    for (idx, presentation) in browser_presentations.iter().enumerate() {
-        let row_idx = themes.len() + tool_modes.len() + idx;
-        let selected = row_idx == selected_row;
-        let marker = if selected { ">" } else { " " };
-        let name_style = if selected {
-            Style::default()
-                .fg(palette.key_fg)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(palette.primary_fg)
-        };
-        lines.push(Line::from(""));
-        if selected {
-            selected_line_idx = lines.len();
-        }
-        let mut spans = vec![Span::styled(
-            format!(" {} [{}] {}", marker, row_idx + 1, presentation.label()),
-            name_style,
-        )];
-        if *presentation == current_browser_presentation {
-            spans.push(Span::styled(
-                "  [current]",
-                Style::default()
-                    .fg(palette.secondary_fg)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        }
-        lines.push(Line::from(spans));
-        lines.push(Line::from(vec![Span::styled(
-            format!("     {}", presentation.description()),
-            Style::default().fg(palette.muted_fg),
-        )]));
-    }
-
-    let worker_model_row = themes.len() + tool_modes.len() + browser_presentations.len();
-    let worker_effort_row = worker_model_row + 1;
-    let worker_count_row = worker_effort_row + 1;
-    let worker_model_selected = worker_model_row == selected_row;
-    let worker_effort_selected = worker_effort_row == selected_row;
-    let worker_count_selected = worker_count_row == selected_row;
-    let worker_setup_row = worker_count_row + 1;
-    let worker_connector_row = worker_setup_row + 1;
-    let worker_cleanup_row = worker_connector_row + 1;
-    let worker_setup_selected = worker_setup_row == selected_row;
-    let worker_connector_selected = worker_connector_row == selected_row;
-    let worker_cleanup_selected = worker_cleanup_row == selected_row;
-    let worker_model_style = if worker_model_selected {
-        Style::default()
-            .fg(palette.key_fg)
-            .add_modifier(Modifier::BOLD)
+    let mut footer_lines = if area.width >= 70 {
+        vec![Line::from(
+            " [Tab] Section  [Up/Down] Select  [Enter] Apply  [Esc] Back",
+        )]
     } else {
-        Style::default().fg(palette.primary_fg)
+        vec![
+            Line::from(" [Tab] Section  [Up/Down] Select"),
+            Line::from(" [Enter] Apply  [Esc] Back"),
+        ]
     };
-    let worker_effort_style = if worker_effort_selected {
-        Style::default()
-            .fg(palette.key_fg)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(palette.primary_fg)
-    };
-    let worker_count_style = if worker_count_selected {
-        Style::default()
-            .fg(palette.key_fg)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(palette.primary_fg)
-    };
-    let worker_setup_style = if worker_setup_selected {
-        Style::default()
-            .fg(palette.key_fg)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(palette.primary_fg)
-    };
-    let worker_connector_style = if worker_connector_selected {
-        Style::default()
-            .fg(palette.key_fg)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(palette.primary_fg)
-    };
-    let worker_cleanup_style = if worker_cleanup_selected {
-        Style::default()
-            .fg(palette.key_fg)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(palette.primary_fg)
-    };
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "  Workers (experimental)",
-        Style::default()
-            .fg(palette.title_fg)
-            .add_modifier(Modifier::BOLD),
-    )));
-    if worker_model_selected {
-        selected_line_idx = lines.len();
-    }
-    lines.push(Line::from(Span::styled(
-        format!(
-            " {} [{}] Default model: {}",
-            if worker_model_selected { ">" } else { " " },
-            worker_model_row + 1,
-            worker_execution_profile.model_label
-        ),
-        worker_model_style,
-    )));
-    if worker_effort_selected {
-        selected_line_idx = lines.len();
-    }
-    lines.push(Line::from(Span::styled(
-        format!(
-            " {} [{}] Reasoning effort: {}",
-            if worker_effort_selected { ">" } else { " " },
-            worker_effort_row + 1,
-            worker_execution_profile.reasoning_effort.label()
-        ),
-        worker_effort_style,
-    )));
-    if worker_count_selected {
-        selected_line_idx = lines.len();
-    }
-    lines.push(Line::from(Span::styled(
-        format!(
-            " {} [{}] Worker count: {} (recommended 1-{}, max {})",
-            if worker_count_selected { ">" } else { " " },
-            worker_count_row + 1,
-            worker_target_count,
-            workers::RECOMMENDED_WORKERS_PER_FAMILY,
-            workers::MAX_WORKERS_PER_FAMILY
-        ),
-        worker_count_style,
-    )));
-    lines.push(Line::from(Span::styled(
-        "     5-8 workers can hit ChatGPT/provider rate limits, especially with other active chats.",
-        Style::default().fg(palette.muted_fg),
-    )));
-    lines.push(Line::from(Span::styled(
-        "     Worker Companion is optional. MoonDesk works normally without it; only Workers need it.",
-        Style::default().fg(palette.muted_fg),
-    )));
-    lines.push(Line::from(Span::styled(
-        "     Setup: chrome://extensions (or edge://extensions / brave://extensions) -> Developer mode -> Load unpacked.",
-        Style::default().fg(palette.muted_fg),
-    )));
-    lines.push(Line::from(Span::styled(
-        "     MoonDesk keeps the unpacked companion files synchronized automatically on startup.",
-        Style::default().fg(palette.muted_fg),
-    )));
-    if worker_setup_selected {
-        selected_line_idx = lines.len();
-    }
-    lines.push(Line::from(Span::styled(
-        format!(
-            " {} [{}] {}",
-            if worker_setup_selected { ">" } else { " " },
-            worker_setup_row + 1,
-            if companion_directory.is_some() {
-                "Open Worker Companion folder"
+    if section == SettingsSection::General {
+        footer_lines.push(Line::from(Span::styled(
+            if view.confirm_reset_token_billing {
+                " [r] Press again to confirm token reset"
             } else {
-                "Prepare Worker Companion folder"
-            }
-        ),
-        worker_setup_style,
-    )));
-    match (companion_directory, companion_materialize_error) {
-        (Some(directory), _) => {
-            lines.push(Line::from(Span::styled(
-                format!("     Developer mode -> Load unpacked -> {directory}"),
-                Style::default().fg(palette.muted_fg),
-            )));
-        }
-        (None, Some(error)) => lines.push(Line::from(Span::styled(
-            format!("     Companion folder unavailable: {error}"),
-            Style::default().fg(palette.danger_fg),
-        ))),
-        (None, None) => lines.push(Line::from(Span::styled(
-            "     Companion folder is not prepared yet.",
-            Style::default().fg(palette.muted_fg),
-        ))),
-    }
-    if let Some(notice) = companion_action_notice {
-        lines.push(Line::from(Span::styled(
-            format!("     {notice}"),
-            Style::default().fg(if notice.starts_with("Could not") {
-                palette.danger_fg
-            } else {
-                palette.success_fg
-            }),
-        )));
-    }
-    lines.push(Line::from(Span::styled(
-        format!("     Manual repair code: {companion_pairing_code}"),
-        Style::default().fg(palette.muted_fg),
-    )));
-    if worker_connector_selected {
-        selected_line_idx = lines.len();
-    }
-    lines.push(Line::from(Span::styled(
-        format!(
-            " {} [{}] Copy generalized Worker connector URL",
-            if worker_connector_selected { ">" } else { " " },
-            worker_connector_row + 1
-        ),
-        worker_connector_style,
-    )));
-    lines.push(Line::from(Span::styled(
-        "     Configure this once in the fixed Worker ChatGPT account. It is account-level and resolves each Worker's workspace from its claim; the secret URL is copied, never displayed.",
-        Style::default().fg(palette.muted_fg),
-    )));
-    if let Some(notice) = worker_connector_notice {
-        lines.push(Line::from(Span::styled(
-            format!("     {notice}"),
-            Style::default().fg(if notice.starts_with("Could not") {
-                palette.danger_fg
-            } else {
-                palette.success_fg
-            }),
-        )));
-    }
-    if worker_cleanup_selected {
-        selected_line_idx = lines.len();
-    }
-    lines.push(Line::from(Span::styled(
-        format!(
-            " {} [{}] Release inactive Worker capacity",
-            if worker_cleanup_selected { ">" } else { " " },
-            worker_cleanup_row + 1
-        ),
-        worker_cleanup_style,
-    )));
-    lines.push(Line::from(Span::styled(
-        "     Host-local cleanup for inaccessible old Cores. Only inactive families with no active/ambiguous work or uncollected results are eligible; ChatGPT chats are preserved.",
-        Style::default().fg(palette.muted_fg),
-    )));
-    if let Some(notice) = worker_cleanup_notice {
-        lines.push(Line::from(Span::styled(
-            format!("     {notice}"),
-            Style::default().fg(
-                if notice.contains("failed") || notice.starts_with("Could not") {
-                    palette.danger_fg
-                } else {
-                    palette.success_fg
-                },
-            ),
-        )));
-    }
-
-    let co_author_row = worker_cleanup_row + 1;
-    let co_author_selected = co_author_row == selected_row;
-    let co_author_marker = if co_author_selected { ">" } else { " " };
-    let co_author_name_style = if co_author_selected {
-        Style::default()
-            .fg(palette.key_fg)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(palette.primary_fg)
-    };
-    lines.push(Line::from(""));
-    lines.push(Line::from(vec![Span::styled(
-        "  Commit attribution",
-        Style::default()
-            .fg(palette.title_fg)
-            .add_modifier(Modifier::BOLD),
-    )]));
-    if co_author_selected {
-        selected_line_idx = lines.len();
-    }
-    lines.push(Line::from(vec![Span::styled(
-        format!(
-            " {} [{}] Set MoonDesk as co-author",
-            co_author_marker,
-            co_author_row + 1
-        ),
-        co_author_name_style,
-    )]));
-    lines.push(Line::from(vec![
-        Span::styled("     ", Style::default()),
-        Span::styled(
-            if set_moondesk_as_co_author {
-                "[enabled]"
-            } else {
-                "[disabled]"
+                " [r] Reset tool token totals"
             },
-            Style::default().fg(if set_moondesk_as_co_author {
-                palette.success_fg
-            } else {
-                palette.muted_fg
-            }),
-        ),
-    ]));
-
-    lines.push(Line::from(vec![Span::styled(
-        "     When enabled, MoonDesk automatically appends \"Co-Authored-By: MoonDesk\" to git commits and blocks manually written MoonDesk co-author trailers.",
-        Style::default().fg(palette.muted_fg),
-    )]));
-
-    let auth_token_row = co_author_row + 1;
-    let auth_token_selected = auth_token_row == selected_row;
-    let auth_token_marker = if auth_token_selected { ">" } else { " " };
-    let auth_token_name_style = if auth_token_selected {
-        Style::default()
-            .fg(palette.key_fg)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(palette.primary_fg)
-    };
-    let domain_row = co_author_row + 2;
-    let domain_selected = domain_row == selected_row;
-    let domain_marker = if domain_selected { ">" } else { " " };
-    let domain_name_style = if domain_selected {
-        Style::default()
-            .fg(palette.key_fg)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(palette.primary_fg)
-    };
-
-    lines.push(Line::from(""));
-    lines.push(Line::from(vec![Span::styled(
-        "  Connection",
-        Style::default()
-            .fg(palette.title_fg)
-            .add_modifier(Modifier::BOLD),
-    )]));
-    lines.push(Line::from(Span::styled(
-        "     Workspace-specific MCP URLs are managed from [w] Workspaces.",
-        Style::default().fg(palette.muted_fg),
-    )));
-    lines.push(Line::from(Span::styled(
-        format!("     Config: {config_path}"),
-        Style::default().fg(palette.muted_fg),
-    )));
-    if auth_token_selected {
-        selected_line_idx = lines.len();
-    }
-    lines.push(Line::from(vec![Span::styled(
-        format!(
-            " {} [{}] Set ngrok authtoken",
-            auth_token_marker,
-            auth_token_row + 1
-        ),
-        auth_token_name_style,
-    )]));
-    lines.push(Line::from(vec![
-        Span::styled("     ", Style::default()),
-        Span::styled(
-            if ngrok_authtoken_configured {
-                "[configured]"
-            } else {
-                "[not set]"
-            },
-            Style::default().fg(if ngrok_authtoken_configured {
-                palette.success_fg
-            } else {
-                palette.muted_fg
-            }),
-        ),
-    ]));
-    lines.push(Line::from(Span::styled(
-        "     The token is stored in the MoonDesk config shown above and is never displayed here.",
-        Style::default().fg(palette.muted_fg),
-    )));
-    lines.push(Line::from(""));
-    if domain_selected {
-        selected_line_idx = lines.len();
-    }
-    lines.push(Line::from(vec![Span::styled(
-        format!(
-            " {} [{}] Set ngrok static domain",
-            domain_marker,
-            domain_row + 1
-        ),
-        domain_name_style,
-    )]));
-    lines.push(Line::from(vec![
-        Span::styled("     ", Style::default()),
-        Span::styled(
-            if let Some(domain) = ngrok_domain {
-                format!("[{}]", domain)
-            } else {
-                "[not set]".to_string()
-            },
-            Style::default().fg(palette.muted_fg),
-        ),
-    ]));
-    lines.push(Line::from(vec![Span::styled(
-        "     Pro tip: Your permanent ngrok-free.dev domain is auto-saved above.",
-        Style::default().fg(palette.muted_fg),
-    )]));
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "  Tool token estimate",
-        Style::default()
-            .fg(palette.title_fg)
-            .add_modifier(Modifier::BOLD),
-    )));
-    lines.push(Line::from(vec![
-        Span::styled("  Tool args ", Style::default().fg(palette.muted_fg)),
-        Span::styled(
-            usage_totals.tool_input_tokens.to_string(),
-            Style::default().fg(palette.primary_fg),
-        ),
-        Span::styled("   Tool results ", Style::default().fg(palette.muted_fg)),
-        Span::styled(
-            usage_totals.tool_output_tokens.to_string(),
-            Style::default().fg(palette.primary_fg),
-        ),
-    ]));
-    lines.push(Line::from(vec![
-        Span::styled("  Total ", Style::default().fg(palette.muted_fg)),
-        Span::styled(
-            usage_totals.total_tokens.to_string(),
-            Style::default()
-                .fg(palette.secondary_fg)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("   Tool calls ", Style::default().fg(palette.muted_fg)),
-        Span::styled(
-            usage_totals.tool_call_count.to_string(),
-            Style::default().fg(palette.primary_fg),
-        ),
-    ]));
-    lines.push(Line::from(vec![
-        Span::styled(
-            "  Sol High equivalent ",
-            Style::default().fg(palette.muted_fg),
-        ),
-        Span::styled(
-            format!("~${}", format_usd_compact(cost_estimate.standard_usd)),
-            Style::default()
-                .fg(palette.success_fg)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            "  ($4 input / $0.40 cached input / $20 output per 1M)",
-            Style::default().fg(palette.muted_fg),
-        ),
-    ]));
-    lines.push(Line::from(Span::styled(
-        "  Current Sol promotional rates checked 2026-09-03; OpenAI advertises them through at least 2026-11-21.",
-        Style::default().fg(palette.muted_fg),
-    )));
-    lines.push(Line::from(Span::styled(
-        format!(
-            "  Cache-state range at standard context: ~${} - ~${} (cache read to cache write).",
-            format_usd_compact(cost_estimate.cached_read_usd),
-            format_usd_compact(cost_estimate.cache_write_usd)
-        ),
-        Style::default().fg(palette.muted_fg),
-    )));
-    lines.push(Line::from(Span::styled(
-        "  Tool args are model output; tool results return as model input. Cache state, >272K context, ordinary chat, and hidden reasoning are not visible over MCP, so this is an MCP-attributable estimate, not exact ChatGPT spend.",
-        Style::default().fg(palette.muted_fg),
-    )));
-    lines.push(Line::from(vec![
-        Span::styled("  [r]", Style::default().fg(palette.warning_fg)),
-        Span::styled(
-            if confirm_reset_token_billing {
-                " Press again to confirm tool token reset"
-            } else {
-                " Reset tool token totals"
-            },
-            Style::default().fg(if confirm_reset_token_billing {
-                palette.danger_fg
-            } else {
-                palette.muted_fg
-            }),
-        ),
-    ]));
-
-    let visible_height = chunks[1].height.saturating_sub(2);
-    let max_scroll = (lines.len() as u16).saturating_sub(visible_height);
-    let target_scroll = (selected_line_idx as u16).saturating_sub(visible_height / 2);
-    let scroll_y = target_scroll.min(max_scroll);
-
-    let body = Paragraph::new(lines).scroll((scroll_y, 0)).block(
-        Block::default()
-            .title(" Theme, Tools, Browser & Usage ")
-            .borders(Borders::ALL)
-            .border_type(palette.border_type)
-            .border_style(Style::default().fg(palette.border_fg)),
-    );
-    f.render_widget(body, chunks[1]);
-
-    let keys = Paragraph::new(Line::from(vec![
-        Span::styled("  [Up/Down]", Style::default().fg(palette.key_fg)),
-        Span::raw(" Select  "),
-        Span::styled("[Enter]", Style::default().fg(palette.success_fg)),
-        Span::raw(" Apply  "),
-        Span::styled(
-            "[r]",
-            Style::default().fg(if confirm_reset_token_billing {
+            Style::default().fg(if view.confirm_reset_token_billing {
                 palette.danger_fg
             } else {
                 palette.warning_fg
             }),
-        ),
-        Span::raw(if confirm_reset_token_billing {
-            " Confirm reset  "
-        } else {
-            " Reset tool token totals  "
-        }),
-        Span::styled("[q/Esc]", Style::default().fg(palette.danger_fg)),
-        Span::raw(" Back"),
-    ]))
-    .block(
+        )));
+    }
+    let footer_height = footer_lines.len() as u16 + 2;
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(1),
+            Constraint::Length(footer_height),
+        ])
+        .split(area);
+    let section_index = SettingsSection::ALL
+        .iter()
+        .position(|candidate| *candidate == section)
+        .unwrap_or(0);
+    let tabs = if area.width >= 60 {
+        let labels = ["Appearance", "Tools", "Workers", "Usage", "Connection"];
+        let mut spans = Vec::new();
+        for (index, label) in labels.iter().enumerate() {
+            let selected = index == section_index;
+            spans.push(Span::styled(
+                format!(
+                    " {}{}{} ",
+                    if selected { "[" } else { " " },
+                    label,
+                    if selected { "]" } else { " " }
+                ),
+                Style::default()
+                    .fg(if selected {
+                        palette.key_fg
+                    } else {
+                        palette.muted_fg
+                    })
+                    .add_modifier(if selected {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+            ));
+        }
+        Line::from(spans)
+    } else {
+        Line::from(Span::styled(
+            format!(
+                " < {}/{}  {} >",
+                section_index + 1,
+                SettingsSection::ALL.len(),
+                section.label()
+            ),
+            Style::default()
+                .fg(palette.key_fg)
+                .add_modifier(Modifier::BOLD),
+        ))
+    };
+    let block = || {
         Block::default()
-            .title(" Keys ")
             .borders(Borders::ALL)
             .border_type(palette.border_type)
-            .border_style(Style::default().fg(palette.border_fg)),
+            .border_style(Style::default().fg(palette.border_fg))
+    };
+    f.render_widget(
+        Paragraph::new(tabs).block(block().title(" Settings ")),
+        chunks[0],
     );
-    f.render_widget(keys, chunks[2]);
+
+    let body_title = if section == SettingsSection::Workers {
+        "Workers (experimental)"
+    } else {
+        section.label()
+    };
+    let body = block().title(format!(" {body_title} "));
+    let inner = body.inner(chunks[1]);
+    f.render_widget(body, chunks[1]);
+    // Reserve a readable help pane while keeping the selected choice visible
+    // even when a terminal is shorter than the complete category.
+    let list_height = (choices.len() as u16)
+        .min(inner.height.saturating_sub(4).max(1))
+        .min(inner.height);
+    let first_row = local_selection.saturating_sub(list_height.saturating_sub(1) as usize);
+    let choice_lines: Vec<Line<'static>> = choices
+        .into_iter()
+        .enumerate()
+        .map(|(index, (label, current))| {
+            let selected = index == local_selection;
+            Line::from(Span::styled(
+                format!(
+                    " {} {}{}",
+                    if selected { ">" } else { " " },
+                    label,
+                    if current { "  [current]" } else { "" }
+                ),
+                Style::default()
+                    .fg(if selected {
+                        palette.key_fg
+                    } else {
+                        palette.primary_fg
+                    })
+                    .add_modifier(if selected {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+            ))
+        })
+        .collect();
+    f.render_widget(
+        Paragraph::new(choice_lines).scroll((first_row as u16, 0)),
+        Rect::new(inner.x, inner.y, inner.width, list_height),
+    );
+    let help_area = Rect::new(
+        inner.x,
+        inner.y.saturating_add(list_height),
+        inner.width,
+        inner.height.saturating_sub(list_height),
+    );
+    f.render_widget(
+        Paragraph::new(details.into_iter().map(Line::from).collect::<Vec<_>>())
+            .style(Style::default().fg(palette.muted_fg))
+            .wrap(Wrap { trim: false })
+            .block(
+                Block::default()
+                    .title(" Details ")
+                    .borders(Borders::TOP)
+                    .border_type(palette.border_type)
+                    .border_style(Style::default().fg(palette.border_fg)),
+            ),
+        help_area,
+    );
+    f.render_widget(
+        Paragraph::new(footer_lines)
+            .style(Style::default().fg(palette.key_fg))
+            .block(block().title(" Keys ")),
+        chunks[2],
+    );
 }
 
 // ── Start services ──────────────────────────────────────────
@@ -6210,6 +6140,9 @@ async fn run_tui(
                         continue;
                     }
                     match key.code {
+                        KeyCode::Char('s' | 'S') => {
+                            run_settings(terminal, state.clone(), browser_runtime.clone()).await?;
+                        }
                         KeyCode::Char('w') => {
                             run_workspaces(terminal, state.clone(), browser_runtime.clone())
                                 .await?;
@@ -6636,6 +6569,14 @@ async fn run_tui(
                 }
                 Event::Mouse(mouse) => match mouse.kind {
                     MouseEventKind::Down(MouseButton::Left) => {
+                        if dashboard_hit_areas
+                            .settings
+                            .is_some_and(|area| rect_contains(area, mouse.column, mouse.row))
+                        {
+                            selection.clear();
+                            run_settings(terminal, state.clone(), browser_runtime.clone()).await?;
+                            continue;
+                        }
                         if dashboard_hit_areas
                             .workspaces
                             .is_some_and(|area| rect_contains(area, mouse.column, mouse.row))
@@ -7886,19 +7827,40 @@ fn draw_ui(f: &mut Frame, context: UiRenderContext<'_>) {
         .split(area);
 
     // ── Header ──
-    let header = Paragraph::new("  MoonDesk - Turns ChatGPT Web into a coding agent")
-        .style(
-            Style::default()
-                .fg(palette.header_fg)
-                .add_modifier(Modifier::BOLD),
-        )
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(palette.border_type)
-                .border_style(Style::default().fg(palette.border_fg)),
-        );
+    let header = Paragraph::new(if area.width >= 90 {
+        "  MoonDesk - Turns ChatGPT Web into a coding agent"
+    } else {
+        "  MoonDesk"
+    })
+    .style(
+        Style::default()
+            .fg(palette.header_fg)
+            .add_modifier(Modifier::BOLD),
+    )
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(palette.border_type)
+            .border_style(Style::default().fg(palette.border_fg)),
+    );
     f.render_widget(header, chunks[0]);
+    if chunks[0].width >= 28 && chunks[0].height >= 3 {
+        let settings_area = Rect::new(
+            chunks[0].right().saturating_sub(14),
+            chunks[0].y.saturating_add(1),
+            12,
+            1,
+        );
+        f.render_widget(
+            Paragraph::new("[s] Settings").style(
+                Style::default()
+                    .fg(palette.key_fg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            settings_area,
+        );
+        dashboard_hit_areas.settings = Some(settings_area);
+    }
 
     // ── Status ──
     let mode_label = app.mode.label();
@@ -9789,6 +9751,60 @@ mod tests {
     }
 
     #[test]
+    fn implicit_home_launch_requires_a_project_but_explicit_selection_is_preserved() {
+        let root =
+            std::env::temp_dir().join(format!("moondesk-home-bootstrap-{}", uuid::Uuid::new_v4()));
+        let home = root.join("home");
+        let legacy_home = root.join("legacy-home");
+        let project = home.join("project");
+        std::fs::create_dir_all(&project).expect("create project");
+        std::fs::create_dir_all(&legacy_home).expect("create legacy home");
+        let homes = vec![home.clone(), legacy_home.clone()];
+
+        for base in [&home, &legacy_home] {
+            assert!(matches!(
+                super::bootstrap_workspace_root_with_homes(&base.join("."), false, &homes)
+                    .expect("classify implicit base folder"),
+                BootstrapWorkspaceRoot::ChooseFolder { .. }
+            ));
+            assert_eq!(
+                super::bootstrap_workspace_root_with_homes(base, true, &homes)
+                    .expect("honor an explicitly configured folder"),
+                BootstrapWorkspaceRoot::Use(
+                    super::workspaces::canonicalize_existing_workspace_root(base)
+                        .expect("canonicalize explicit folder")
+                )
+            );
+        }
+        assert_eq!(
+            super::bootstrap_workspace_root_with_homes(&project, false, &homes)
+                .expect("allow a project within home"),
+            BootstrapWorkspaceRoot::Use(
+                super::workspaces::canonicalize_existing_workspace_root(&project)
+                    .expect("canonicalize project")
+            )
+        );
+        std::fs::remove_dir_all(root).expect("remove synthetic home");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn implicit_home_alias_is_not_registered_as_a_project() {
+        let root =
+            std::env::temp_dir().join(format!("moondesk-home-alias-{}", uuid::Uuid::new_v4()));
+        let home = root.join("home");
+        let alias = root.join("alias");
+        std::fs::create_dir_all(&home).expect("create synthetic home");
+        std::os::unix::fs::symlink(&home, &alias).expect("create home alias");
+        assert!(matches!(
+            super::bootstrap_workspace_root_with_homes(&alias, false, &[home])
+                .expect("classify home alias"),
+            BootstrapWorkspaceRoot::ChooseFolder { .. }
+        ));
+        std::fs::remove_dir_all(root).expect("remove synthetic home alias");
+    }
+
+    #[test]
     fn port_parser_rejects_invalid_explicit_values() {
         assert_eq!(parse_port_value(None).expect("default port"), 3200);
         assert_eq!(parse_port_value(Some("8787")).expect("valid port"), 8787);
@@ -10374,6 +10390,49 @@ mod tests {
         let (hinted, hinted_clipped) = truncate_with_ellipsis("abcdefghijklmnop", 12, true);
         assert!(hinted_clipped);
         assert_eq!(hinted, "abc… [Enter]");
+    }
+
+    #[test]
+    fn compact_unicode_text_uses_terminal_cells_without_splitting_graphemes() {
+        for (text, width, expected) in [
+            ("界界", 3, "界…"),
+            ("e\u{301}XYZ", 3, "e\u{301}X…"),
+            ("👩‍💻 task", 3, "👩‍💻…"),
+        ] {
+            let (clipped, did_clip) = truncate_with_ellipsis(text, width, false);
+            assert!(did_clip);
+            assert_eq!(clipped, expected);
+            assert_eq!(ratatui::text::Span::raw(&clipped).width(), width);
+        }
+        assert_eq!(
+            truncate_with_ellipsis("e\u{301}", 1, false),
+            ("e\u{301}".to_string(), false)
+        );
+        assert_eq!(
+            truncate_with_ellipsis("界", 0, false),
+            (String::new(), true)
+        );
+    }
+
+    #[test]
+    fn expanded_unicode_wrapping_preserves_graphemes_and_terminal_columns() {
+        let text = "e\u{301}界👩‍💻";
+        let wrapped = wrap_preserving_chars(text, 2);
+        assert_eq!(wrapped, ["e\u{301}", "界", "👩‍💻"]);
+        assert_eq!(wrapped.concat(), text);
+        assert!(
+            wrapped
+                .iter()
+                .all(|line| ratatui::text::Span::raw(line).width() <= 2)
+        );
+
+        // No valid one-column representation exists for a two-cell grapheme. Keep the
+        // original glyph whole rather than splitting a ZWJ sequence or losing source text.
+        assert_eq!(wrap_preserving_chars("👩‍💻x", 1), ["👩‍💻", "x"]);
+        assert_eq!(
+            wrap_preserving_chars("a\tb\r\n\r\nc", 1),
+            ["a\t", "b", "", "c"]
+        );
     }
 
     #[test]
@@ -11203,6 +11262,274 @@ mod tests {
         assert!(rendered.contains("[Esc] Close"));
     }
 
+    fn settings_fixture_buffer(
+        width: u16,
+        height: u16,
+        selected_row: usize,
+    ) -> ratatui::buffer::Buffer {
+        let usage = super::UsageTotals::default();
+        let profile = super::ChatExecutionProfile {
+            model_key: "gpt-5-6-thinking".into(),
+            model_label: "GPT-5.6 Sol".into(),
+            reasoning_effort: super::managed_chat::types::ReasoningEffort::High,
+        };
+        let mut terminal =
+            Terminal::new(TestBackend::new(width, height)).expect("create settings fixture");
+        terminal
+            .draw(|frame| {
+                super::draw_settings(
+                    frame,
+                    super::SettingsView {
+                        current_theme: super::theme::resolve(super::theme::DEFAULT_THEME_ID),
+                        current_tool_mode: super::ToolMode::all()[0],
+                        current_browser_presentation: super::BrowserPresentation::Visible,
+                        worker_execution_profile: &profile,
+                        worker_target_count: 2,
+                        companion_pairing_code: "test-pairing-code",
+                        companion_directory: Some(r"C:\Users\tester\.moondesk\worker-companion"),
+                        companion_materialize_error: None,
+                        companion_action_notice: Some("Worker Companion folder opened."),
+                        browser_presentation_notice: None,
+                        worker_connector_notice: Some("Generalized Worker connector URL copied."),
+                        worker_cleanup_notice: Some(
+                            "Released 2 inactive Core families. ChatGPT conversations were not deleted.",
+                        ),
+                        set_moondesk_as_co_author: false,
+                        ngrok_authtoken_configured: true,
+                        ngrok_domain: Some("example.ngrok-free.app"),
+                        config_path: r"C:\Users\tester\.moondesk\config.toml",
+                        usage_totals: &usage,
+                        selected_row,
+                        confirm_reset_token_billing: false,
+                    },
+                );
+            })
+            .expect("render settings fixture");
+        terminal.backend().buffer().clone()
+    }
+
+    fn settings_fixture_text(buffer: &ratatui::buffer::Buffer) -> String {
+        let mut text = String::new();
+        for row in buffer.area.y..buffer.area.bottom() {
+            for column in buffer.area.x..buffer.area.right() {
+                text.push_str(buffer[(column, row)].symbol());
+            }
+            text.push('\n');
+        }
+        text
+    }
+
+    #[test]
+    fn tool_access_settings_explain_connector_refresh() {
+        let buffer = settings_fixture_buffer(120, 32, super::theme::all().len());
+        let rendered = settings_fixture_text(&buffer);
+        assert!(rendered.contains("Reconnect or refresh"));
+        assert!(rendered.contains("MoonDesk connector"));
+    }
+
+    #[test]
+    fn dashboard_settings_button_is_available_after_startup_in_every_mode() {
+        let mut snapshot = test_dashboard_snapshot("moondesk-dashboard-settings-test");
+        snapshot.server_running = true;
+        for mode in [
+            super::Mode::Computer,
+            super::Mode::Browser,
+            super::Mode::Both,
+        ] {
+            snapshot.mode = mode;
+            for (width, height) in [(80, 24), (60, 20), (40, 15)] {
+                let rendered = render_dashboard(
+                    &snapshot,
+                    width,
+                    height,
+                    DashboardFocus::Logs,
+                    &WorkspaceFilter::All,
+                    None,
+                    None,
+                );
+                let hit = rendered
+                    .dashboard_hits
+                    .settings
+                    .expect("settings stays clickable after startup");
+                assert!(
+                    hit.right() < width,
+                    "settings remains inside the header border"
+                );
+                assert_eq!(hit.y, 1);
+                let label: String = rendered
+                    .text
+                    .lines()
+                    .nth(hit.y as usize)
+                    .expect("settings header line")
+                    .chars()
+                    .skip(hit.x as usize)
+                    .take(hit.width as usize)
+                    .collect();
+                assert_eq!(label, "[s] Settings", "button and hitbox stay aligned");
+            }
+        }
+    }
+
+    #[test]
+    fn settings_sections_keep_every_action_reachable() {
+        let mut visited = Vec::new();
+        let mut selected = 0;
+        for section in super::SettingsSection::ALL {
+            let rows = section.rows();
+            assert_eq!(super::SettingsSection::for_row(selected), section);
+            assert_eq!(
+                super::settings_navigation_row(rows.start, KeyCode::Up),
+                Some(rows.start)
+            );
+            assert_eq!(
+                super::settings_navigation_row(rows.end - 1, KeyCode::Down),
+                Some(rows.end - 1)
+            );
+            for row in rows.clone() {
+                assert_eq!(super::SettingsSection::for_row(row), section);
+                visited.push(row);
+            }
+            selected = super::settings_navigation_row(selected, KeyCode::Tab)
+                .expect("navigate to next settings section");
+        }
+        assert_eq!(selected, 0, "Tab wraps back to Appearance");
+        let total = super::theme::all().len()
+            + super::ToolMode::all().len()
+            + super::BrowserPresentation::all().len()
+            + 9;
+        assert_eq!(visited, (0..total).collect::<Vec<_>>());
+        assert_eq!(
+            super::settings_navigation_row(0, KeyCode::BackTab),
+            Some(super::SettingsSection::Connection.rows().start)
+        );
+        assert_eq!(
+            super::settings_navigation_row(0, KeyCode::Left),
+            super::settings_navigation_row(0, KeyCode::BackTab)
+        );
+        assert_eq!(
+            super::settings_navigation_row(0, KeyCode::Right),
+            super::settings_navigation_row(0, KeyCode::Tab)
+        );
+    }
+
+    #[test]
+    fn settings_selected_rows_and_controls_fit_small_terminals() {
+        for (width, height) in [(80, 24), (60, 20), (40, 15)] {
+            for section in super::SettingsSection::ALL {
+                for selected in section.rows() {
+                    let buffer = settings_fixture_buffer(width, height, selected);
+                    let text = settings_fixture_text(&buffer);
+                    assert!(
+                        (3..height - 3).any(|row| buffer[(2, row)].symbol() == ">"),
+                        "selected row {selected} is visible at {width}x{height}:\n{text}"
+                    );
+                    for key in ["[Tab]", "[Up/Down]", "[Enter]", "[Esc]"] {
+                        assert!(
+                            text.contains(key),
+                            "{key} stays visible at {width}x{height}:\n{text}"
+                        );
+                    }
+                    assert_eq!(
+                        text.contains("[r]"),
+                        section == super::SettingsSection::General,
+                        "token reset stays in Usage"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn settings_pairing_details_only_appear_when_companion_setup_is_selected() {
+        let worker_start = super::SettingsSection::Workers.rows().start;
+        for section in super::SettingsSection::ALL {
+            for selected in section.rows() {
+                let text = settings_fixture_text(&settings_fixture_buffer(100, 32, selected));
+                assert_eq!(
+                    text.contains("test-pairing-code"),
+                    selected == worker_start + 3,
+                    "pairing details should stay scoped to companion setup"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "exports synthetic rendered settings cells for manual visual inspection"]
+    fn settings_visual_preview_exports_rendered_cells() {
+        let worker_start = super::SettingsSection::Workers.rows().start;
+        let scenes = [
+            ("Appearance", 80, 24, 0),
+            (
+                "Tools and browser",
+                80,
+                24,
+                super::SettingsSection::Tools.rows().end - 1,
+            ),
+            ("Worker Companion", 80, 24, worker_start + 3),
+            (
+                "Connection",
+                80,
+                24,
+                super::SettingsSection::Connection.rows().start,
+            ),
+            ("Workers compact", 60, 20, worker_start + 2),
+            ("Appearance compact", 40, 15, super::theme::all().len() - 1),
+        ];
+        let previews = scenes
+            .into_iter()
+            .map(|(label, width, height, selected)| {
+                let buffer = settings_fixture_buffer(width, height, selected);
+                let mut rows = Vec::new();
+                for row in 0..height {
+                    let mut cells = Vec::new();
+                    for column in 0..width {
+                        let cell = &buffer[(column, row)];
+                        cells.push(serde_json::json!({
+                            "symbol": cell.symbol(),
+                            "fg": format!("{:?}", cell.fg),
+                            "bg": format!("{:?}", cell.bg),
+                            "bold": cell.modifier.contains(ratatui::style::Modifier::BOLD),
+                        }));
+                    }
+                    rows.push(cells);
+                }
+                serde_json::json!({ "label": label, "width": width, "height": height, "rows": rows })
+            })
+            .collect::<Vec<_>>();
+        let output = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("settings-preview.json");
+        std::fs::create_dir_all(output.parent().expect("preview parent"))
+            .expect("create preview directory");
+        std::fs::write(
+            &output,
+            serde_json::to_vec(&previews).expect("serialize settings previews"),
+        )
+        .expect("write settings previews");
+        println!("Rendered settings preview cells: {}", output.display());
+    }
+
+    #[test]
+    fn settings_shortcuts_ignore_system_modifiers_but_allow_backtab() {
+        for modifiers in [
+            KeyModifiers::CONTROL,
+            KeyModifiers::ALT,
+            KeyModifiers::SUPER,
+            KeyModifiers::HYPER,
+            KeyModifiers::META,
+        ] {
+            assert!(!super::key_has_plain_ui_modifiers(&KeyEvent::new(
+                KeyCode::Char('s'),
+                modifiers,
+            )));
+        }
+        assert!(super::key_has_plain_ui_modifiers(&KeyEvent::new(
+            KeyCode::BackTab,
+            KeyModifiers::SHIFT,
+        )));
+    }
+
     #[test]
     fn settings_renders_every_registered_theme() {
         let usage = super::UsageTotals::default();
@@ -11227,6 +11554,7 @@ mod tests {
                             ),
                             companion_action_notice: None,
                             companion_materialize_error: None,
+                            browser_presentation_notice: None,
                             worker_connector_notice: None,
                             worker_cleanup_notice: None,
                             set_moondesk_as_co_author: false,
@@ -11266,6 +11594,7 @@ mod tests {
                         companion_directory: Some(r"C:\Users\tester\.moondesk\worker-companion"),
                         companion_action_notice: None,
                         companion_materialize_error: None,
+                        browser_presentation_notice: None,
                         worker_connector_notice: None,
                         worker_cleanup_notice: None,
                         set_moondesk_as_co_author: false,
@@ -11297,76 +11626,47 @@ mod tests {
 
     #[test]
     fn settings_renders_worker_profile_and_companion_status() {
-        let usage = super::UsageTotals::default();
-        let theme = super::theme::resolve(super::theme::DEFAULT_THEME_ID);
-        let tool_mode = super::ToolMode::all()[0];
-        let worker_row = super::theme::all().len()
-            + super::ToolMode::all().len()
-            + super::BrowserPresentation::all().len();
-        let profile = super::ChatExecutionProfile {
-            model_key: "gpt-5-6-thinking".into(),
-            model_label: "GPT-5.6 Sol".into(),
-            reasoning_effort: super::managed_chat::types::ReasoningEffort::High,
-        };
-        let backend = TestBackend::new(110, 42);
-        let mut terminal = Terminal::new(backend).expect("create worker settings terminal");
-
-        terminal
-            .draw(|frame| {
-                super::draw_settings(
-                    frame,
-                    super::SettingsView {
-                        current_theme: theme,
-                        current_tool_mode: tool_mode,
-                        current_browser_presentation: super::BrowserPresentation::Headless,
-                        worker_execution_profile: &profile,
-                        worker_target_count: crate::workers::RECOMMENDED_WORKERS_PER_FAMILY,
-                        companion_pairing_code: "test-pairing-code",
-                        companion_directory: Some(r"C:\Users\tester\.moondesk\worker-companion"),
-                        companion_materialize_error: None,
-                        companion_action_notice: Some("Worker Companion folder opened. Use this folder with Developer mode -> Load unpacked."),
-                        worker_connector_notice: None,
-                        worker_cleanup_notice: Some("Released 2 inactive Core families and 3 Worker records from 'Test Workspace'. ChatGPT conversations were not deleted."),
-                        set_moondesk_as_co_author: false,
-                        ngrok_authtoken_configured: false,
-                        ngrok_domain: None,
-                        config_path: r"C:\Users\tester\.moondesk\config.toml",
-                        usage_totals: &usage,
-                        selected_row: worker_row,
-                        confirm_reset_token_billing: false,
-                    },
-                )
-            })
-            .expect("render worker settings");
-
-        let buffer = terminal.backend().buffer();
-        let mut rendered = String::new();
-        for row in 0..buffer.area.height {
-            for column in 0..buffer.area.width {
-                rendered.push_str(buffer[(column, row)].symbol());
+        let worker_start = super::SettingsSection::Workers.rows().start;
+        for offset in 0..6 {
+            let text =
+                settings_fixture_text(&settings_fixture_buffer(110, 42, worker_start + offset));
+            assert!(text.contains("Default model: GPT-5.6 Sol"));
+            assert!(text.contains("Reasoning effort: High"));
+            assert!(text.contains("Worker limit: 2 (max 8)"));
+            assert!(text.contains("Open Worker Companion folder"));
+            assert!(text.contains("Copy generalized Worker connector URL"));
+            assert!(text.contains("Release inactive Worker capacity"));
+            match offset {
+                0 => assert!(text.contains("exact name of an available ChatGPT model")),
+                1 => assert!(text.contains("cycle the reasoning effort")),
+                2 => {
+                    assert!(text.contains("2 concurrent Workers"));
+                    assert!(text.contains("preserves running tasks"));
+                }
+                3 => {
+                    assert!(text.contains("Worker Companion is optional"));
+                    assert!(text.contains("MoonDesk works normally without it"));
+                    assert!(text.contains("chrome://extensions"));
+                    assert!(text.contains("Developer mode -> Load unpacked"));
+                    assert!(text.contains("synchronized automatically on startup"));
+                    assert!(text.contains("Worker Companion folder opened"));
+                    assert!(text.contains("Manual repair code: test-pairing-code"));
+                    assert!(!text.contains("unavailable"));
+                }
+                4 => {
+                    assert!(
+                        text.contains("Configure this once in the fixed Worker ChatGPT account")
+                    );
+                    assert!(text.contains("secret URL is copied, never displayed"));
+                    assert!(text.contains("Generalized Worker connector URL copied"));
+                }
+                5 => {
+                    assert!(text.contains("Host-local cleanup for inaccessible old Cores"));
+                    assert!(text.contains("Released 2 inactive Core families"));
+                }
+                _ => unreachable!(),
             }
-            rendered.push('\n');
         }
-
-        assert!(rendered.contains("Workers (experimental)"));
-        assert!(rendered.contains("Default model: GPT-5.6 Sol"));
-        assert!(rendered.contains("Reasoning effort: High"));
-        assert!(rendered.contains("Worker count: 4 (recommended 1-4, max 8)"));
-        assert!(rendered.contains("5-8 workers can hit ChatGPT/provider rate limits"));
-        assert!(rendered.contains("Worker Companion is optional"));
-        assert!(rendered.contains("MoonDesk works normally without it"));
-        assert!(rendered.contains("chrome://extensions"));
-        assert!(rendered.contains("synchronized automatically on startup"));
-        assert!(rendered.contains("Open Worker Companion folder"));
-        assert!(rendered.contains("Developer mode -> Load unpacked"));
-        assert!(rendered.contains("Worker Companion folder opened"));
-        assert!(!rendered.contains("unavailable"));
-        assert!(rendered.contains("Manual repair code: test-pairing-code"));
-        assert!(rendered.contains("Copy generalized Worker connector URL"));
-        assert!(rendered.contains("Configure this once in the fixed Worker ChatGPT account"));
-        assert!(rendered.contains("Release inactive Worker capacity"));
-        assert!(rendered.contains("Host-local cleanup for inaccessible old Cores"));
-        assert!(rendered.contains("Released 2 inactive Core families"));
     }
 
     #[test]
@@ -11395,6 +11695,7 @@ mod tests {
                         companion_directory: Some(r"C:\Users\tester\.moondesk\worker-companion"),
                         companion_action_notice: None,
                         companion_materialize_error: None,
+                        browser_presentation_notice: None,
                         worker_connector_notice: None,
                         worker_cleanup_notice: None,
                         set_moondesk_as_co_author: false,
@@ -11477,6 +11778,7 @@ mod tests {
                         companion_directory: Some(r"C:\Users\tester\.moondesk\worker-companion"),
                         companion_action_notice: None,
                         companion_materialize_error: None,
+                        browser_presentation_notice: None,
                         worker_connector_notice: None,
                         worker_cleanup_notice: None,
                         set_moondesk_as_co_author: false,

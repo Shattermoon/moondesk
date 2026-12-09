@@ -852,14 +852,45 @@ jobs:
           cd "$verify_dir"
           sha256sum --check SHA256SUMS
 
-      - name: Deploy project website
+      - name: Deploy and verify project website
+        timeout-minutes: 15
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_SHA: ${{ needs.prepare.outputs.candidate_sha }}
+          PAGES_NONCE: pages-${{ github.run_id }}-${{ github.run_attempt }}
         shell: bash
         run: |
           set -euo pipefail
-          tag="${{ needs.prepare.outputs.tag }}"
-          gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref "$tag"
+          title="Deploy $RELEASE_TAG ($PAGES_NONCE)"
+          gh workflow run pages.yml \
+            --repo "$GITHUB_REPOSITORY" \
+            --ref main \
+            -f release_tag="$RELEASE_TAG" \
+            -f release_sha="$RELEASE_SHA" \
+            -f dispatch_nonce="$PAGES_NONCE"
+
+          pages_run_id=""
+          for attempt in $(seq 1 30); do
+            runs_json="$(gh run list \
+              --repo "$GITHUB_REPOSITORY" \
+              --workflow pages.yml \
+              --branch main \
+              --event workflow_dispatch \
+              --limit 50 \
+              --json databaseId,displayTitle)"
+            pages_run_id="$(jq -r --arg title "$title" '.[] | select(.displayTitle == $title) | .databaseId' <<<"$runs_json" | head -n 1)"
+            if [ -n "$pages_run_id" ] && [ "$pages_run_id" != "null" ]; then
+              break
+            fi
+            sleep 2
+          done
+
+          if [ -z "$pages_run_id" ] || [ "$pages_run_id" = "null" ]; then
+            echo "::error::Timed out locating the website deployment run for $RELEASE_TAG."
+            exit 1
+          fi
+          gh run watch "$pages_run_id" --repo "$GITHUB_REPOSITORY" --exit-status --interval 15
 
       - name: Publish npm from the immutable tag context
         env:

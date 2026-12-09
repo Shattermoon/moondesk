@@ -1,12 +1,23 @@
 name: Pages
+run-name: ${{ inputs.release_tag && format('Deploy {0} ({1})', inputs.release_tag, inputs.dispatch_nonce) || 'Publish project website' }}
 
-# Publishes the static project website in site/ to GitHub Pages.
-# Repository settings must use "GitHub Actions" as the Pages source.
-# GITHUB_TOKEN pushes and GitHub Releases do not start this workflow.
-# The Release pipeline dispatches it against the new tag after the GitHub
-# Release is verified. Direct site PRs still deploy from a push to main.
+# Run from main to preserve the github-pages environment's branch restriction.
+# Releases pin and verify their tag commit before publishing its static site.
 on:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Published vX.Y.Z tag to deploy (empty uses main)
+        required: false
+        type: string
+      release_sha:
+        description: Exact commit of the published release tag
+        required: false
+        type: string
+      dispatch_nonce:
+        description: Correlation identifier for the release workflow
+        required: false
+        type: string
   push:
     branches: [main]
     paths:
@@ -24,6 +35,7 @@ jobs:
   deploy:
     name: Deploy
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: read
       pages: write
@@ -33,9 +45,36 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
 
     steps:
+      - name: Require the protected deployment context
+        shell: bash
+        run: test "$GITHUB_REF" = refs/heads/main
+
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          fetch-depth: 0
           persist-credentials: false
+
+      - name: Select verified website source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          RELEASE_SHA: ${{ inputs.release_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "$RELEASE_TAG" ]; then
+            test -z "$RELEASE_SHA"
+            exit 0
+          fi
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" = "$RELEASE_SHA"
+          git merge-base --is-ancestor "$RELEASE_SHA" origin/main
+          release_json="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft,isPrerelease,publishedAt)"
+          jq -e --arg tag "$RELEASE_TAG" '.tagName == $tag and (.isDraft | not) and (.isPrerelease | not) and .publishedAt != null' <<<"$release_json" >/dev/null
+          git checkout --detach "$RELEASE_SHA"
+          test "v$(node -p "require('./package.json').version")" = "$RELEASE_TAG"
+          node .github/scripts/site-changelog.mjs validate site/assets/changelog.json
 
       - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
 

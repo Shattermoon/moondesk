@@ -152,13 +152,15 @@ A Worker is a real ChatGPT conversation, not a disposable subprocess. When a tas
 
 | Setting / behavior | Current behavior |
 | --- | --- |
-| Worker target | Configurable from **1-8**, default **4** |
-| Recommended range | **1-4** Workers |
-| Hard limit | **8 active Workers per Core family** |
-| Fresh launch concurrency | Up to **4** new Worker conversations at once |
+| Active Worker limit | Configurable from **1-8**, default **2** per Core family |
+| Recommended starting point | **2** Workers |
+| Supported maximum | **8 active Workers per Core family** |
+| Fresh launch concurrency | Up to **4** new conversations at once, within your configured limit |
 | Placement | Fresh Workers are ordinary ChatGPT conversations, even when Core is inside a ChatGPT Project |
 | Reuse | Reopens the same confirmed Worker conversation and browser affinity |
 | Isolation | Bound to the resolved MoonDesk workspace and exact ChatGPT session metadata |
+
+Set **Worker limit** in the Companion popup or **Settings → Workers**. The host enforces the limit for starting, waking, and running Workers. Idle history does not use capacity. Lowering the limit lets current tasks finish and blocks extra launches until capacity is available. Previously saved preferences are retained.
 
 > Using **5-8 Workers** is supported, but it is a high-load mode and can hit ChatGPT/provider rate limits more easily, especially if the account already has other generations running.
 
@@ -174,7 +176,9 @@ You only need the Companion for Workers or `user_browser_*` control.
 4. Enable **Developer mode**, choose **Load unpacked**, and select the folder MoonDesk opened.
 5. Open ChatGPT in that browser. The Companion discovers MoonDesk's loopback-only bridge and pairs automatically.
 6. Open the ChatGPT conversation you want to use as Core.
-7. In the Companion popup, choose a confirmed ChatGPT model and reasoning effort, then save the Worker profile.
+7. In the Companion popup, click **Refresh models**, choose a confirmed ChatGPT model and reasoning effort, then save the Worker profile. Set **Worker limit** to the number of concurrent Workers you want (1–8, default 2).
+
+Model discovery is explicit: starting the browser, opening ChatGPT, or reconnecting the Companion does not open helper chats or change models. **Refresh models** requires a MoonDesk connection and uses a temporary tab of its own.
 
 **Supported targets:**
 
@@ -437,6 +441,12 @@ For deeper runtime invariants, see [`docs/BROWSER_RUNTIME_ARCHITECTURE_HARDENING
 
 ## Workspaces and handoffs
 
+### Settings
+
+Press `[s]` or click **Settings** in the running dashboard to return to settings in any mode. Settings are grouped into Appearance, Tools & browser, Workers, Usage & commits, and Connection. Use Tab / Shift+Tab or Left / Right to switch groups, Up / Down to select a setting, Enter to apply it, and Esc to return.
+
+Changing browser visibility while the managed browser is running asks for confirmation before closing its temporary sessions. Changing that preference while the browser is stopped keeps it stopped. After changing tool access, reconnect or refresh the MoonDesk connector so connected clients load the updated tool list.
+
 ### Workspaces
 
 One MoonDesk host can serve multiple projects while keeping their local authority separate.
@@ -455,7 +465,7 @@ Use `[w] Workspaces` to add, rename, inspect, copy, rotate, or remove projects.
 > [!IMPORTANT]
 > MoonDesk refuses filesystem roots and protected operating-system directories as workspace roots. Older invalid entries remain visible as **BLOCKED**, but their connector and workspace tools are disabled until you move to a valid project workspace.
 
-Launching `moondesk` from a protected directory never silently attaches that directory to a running host. On a fresh interactive launch, MoonDesk asks you to choose a valid project folder instead.
+Launching `moondesk` from your home folder or a protected system directory never silently attaches that base directory to a running host. On a fresh interactive launch, MoonDesk asks you to choose a project folder instead. An explicitly selected home folder remains supported; protected system directories remain blocked.
 
 ### Handoffs
 
@@ -528,7 +538,8 @@ Workspace `AGENTS.md` instructions take priority.
 - MoonDesk keeps your existing terminal profile instead of installing or forcing its own.
 - Older Apple Terminal versions without reliable truecolor support use a stable 256-color compatibility palette for theme and ClippyMoon rendering.
 - Terminal.app 2.15+ and other truecolor-capable terminals keep full RGB output.
-- When upgrading from older MoonDesk versions, a tab still using the legacy `MoonDesk` Terminal.app profile is restored to your Terminal default settings.
+- When upgrading from older MoonDesk versions, a tab still using the legacy `MoonDesk` Terminal.app profile is restored to your Terminal default settings. This best-effort migration has a bounded timeout so an unresponsive Terminal or Automation prompt cannot indefinitely block startup.
+- Text clipping and expanded command wrapping preserve Unicode grapheme clusters and terminal-cell widths, including CJK text, emoji, and decomposed accents.
 - Set `MOONDESK_SKIP_MACOS_TERMINAL_PROFILE=1` only if you want to skip that legacy-profile migration.
 
 </details>

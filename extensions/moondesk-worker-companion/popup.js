@@ -251,6 +251,14 @@ function renderBrowserClients(clients) {
   $('browserStatus').textContent = `${all.length} paired browser${all.length === 1 ? '' : 's'}${stale.length ? ` · ${stale.length} stale` : ''}`;
 }
 
+function renderWorkerLimit(settings) {
+  const limit = settings?.workerLimit;
+  if (!Number.isInteger(limit) || limit < 1 || limit > 8) {
+    throw new Error('MoonDesk returned an invalid worker limit');
+  }
+  $('workerLimit').value = String(limit);
+}
+
 // ── Render: clear workers button state ───────────────────────────
 function renderClearWorkers(status) {
   const hasWorkerState = status?.hasWorkerState === true;
@@ -285,6 +293,7 @@ async function render() {
   // Cards visibility
   $('coreCard').hidden = !connected;
   $('profileCard').hidden = !connected;
+  $('limitCard').hidden = !connected;
   $('advancedSection').hidden = !(connected || status.repairRequired);
 
   // Bridge status
@@ -297,6 +306,8 @@ async function render() {
 
   if (!connected && status.error) showError(status.error);
   if (!connected) return;
+
+  renderWorkerLimit(await bg({ type: 'MOONDESK_WORKER_LIMIT' }));
 
   // Profile
   currentProfile = await bg({ type: 'MOONDESK_PROFILE' });
@@ -320,7 +331,7 @@ async function render() {
   if (modelCatalog.length) {
     renderCatalog();
   } else {
-    $('catalogStatus').textContent = 'Models are discovered automatically when ChatGPT is available.';
+    $('catalogStatus').textContent = 'Refresh models to inspect available choices in a temporary ChatGPT tab.';
   }
 
   // Chat context detection
@@ -438,6 +449,26 @@ $('saveProfile').addEventListener('click', async () => {
     $('catalogStatus').textContent = 'Profile saved.';
   } catch (error) {
     showError(error);
+  }
+});
+
+// ── Event: worker limit ──────────────────────────────────────────
+$('saveWorkerLimit').addEventListener('click', async () => {
+  showError('');
+  const button = $('saveWorkerLimit');
+  button.disabled = true;
+  $('workerLimitStatus').textContent = '';
+  try {
+    const settings = await bg({
+      type: 'MOONDESK_SET_WORKER_LIMIT',
+      workerLimit: Number($('workerLimit').value)
+    });
+    renderWorkerLimit(settings);
+    $('workerLimitStatus').textContent = 'Limit saved.';
+  } catch (error) {
+    showError(error);
+  } finally {
+    button.disabled = false;
   }
 });
 

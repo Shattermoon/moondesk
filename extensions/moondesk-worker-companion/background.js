@@ -8,7 +8,7 @@ const BRIDGE_PORTS = [47650, 47651, 47652, 47653, 47654];
 const REQUIRED_PROTOCOL_VERSION = 2;
 // Bump with any shipped companion runtime change that requires Chromium to load new bytes. Keep
 // this aligned with COMPANION_RUNTIME_REVISION in src/server.rs.
-const COMPANION_RUNTIME_REVISION = 26;
+const COMPANION_RUNTIME_REVISION = 27;
 const SOURCE_DEV_MANIFEST_VERSION = '0.1.0';
 const RUNTIME_RELOAD_STORAGE_KEY = 'moondeskWorkerCompanionReloadRevisionV1';
 const INSTALLATION_BOOTSTRAP_FILE = 'moondesk-bootstrap.json';
@@ -24,6 +24,7 @@ const CLEAR_WORKERS_PATH = '/__moondesk/companion/v1/workers/clear';
 const WORKER_RESET_ACK_PATH = '/__moondesk/companion/v1/workers/reset-ack';
 const WORKER_RECOVERY_PATH = '/__moondesk/companion/v1/workers/recovery';
 const USER_BROWSER_PATH = '/__moondesk/companion/v1/browser-control';
+const WORKER_LIMIT_PATH = '/__moondesk/companion/v1/worker-limit';
 const HELLO_TIMEOUT_MS = 1200;
 const API_TIMEOUT_MS = 3000;
 const CLEAR_WORKERS_TIMEOUT_MS = 8000;
@@ -2019,6 +2020,22 @@ async function setProfile({ profile: nextProfile }) {
   return response.profile || null;
 }
 
+async function workerLimit() {
+  const state = await ensureConnected();
+  return api(state, WORKER_LIMIT_PATH);
+}
+
+async function setWorkerLimit({ workerLimit: limit }) {
+  if (!Number.isInteger(limit) || limit < 1 || limit > 8) {
+    throw new Error('Worker limit must be a whole number from 1 to 8');
+  }
+  const state = await ensureConnected();
+  return api(state, WORKER_LIMIT_PATH, {
+    method: 'POST',
+    body: { workerLimit: limit }
+  });
+}
+
 function workerAuthorityTabs(state, tabs) {
   const tabIds = new Set();
   const launchTokens = new Set();
@@ -2178,36 +2195,9 @@ async function writeModelCatalogCache(record) {
   await chrome.storage.local.set({ [MODEL_CATALOG_STORAGE_KEY]: record });
 }
 
-async function signedInChatGptPageAvailable() {
-  let tabs = [];
-  try {
-    tabs = await chrome.tabs.query({ url: 'https://chatgpt.com/*' });
-  } catch {
-    return false;
-  }
-  for (const tab of tabs) {
-    if (!Number.isInteger(tab?.id) || tab.incognito || tab.discarded || tab.status !== 'complete') continue;
-    try {
-      const [frame] = await chrome.scripting.executeScript({
-        target: { tabId: tab.id },
-        func: async () => {
-          try {
-            const response = await fetch('/api/auth/session', { credentials: 'include', cache: 'no-store' });
-            if (!response.ok) return false;
-            const session = await response.json();
-            return Boolean(session && typeof session === 'object' && (session.accessToken || session.user));
-          } catch {
-            return false;
-          }
-        }
-      });
-      if (frame?.result === true) return true;
-    } catch {}
-  }
-  return false;
-}
-
-async function discoverModelCatalog({ force = false, requireExistingPage = false } = {}) {
+// Model inspection opens a temporary tab and changes its picker. Only the explicit popup action
+// may request it; service-worker/browser lifecycle events must remain passive.
+async function discoverModelCatalog({ force = false } = {}) {
   if (modelCatalogFlight) return modelCatalogFlight;
   modelCatalogFlight = (async () => {
     const nonce = crypto.randomUUID();
@@ -2218,7 +2208,6 @@ async function discoverModelCatalog({ force = false, requireExistingPage = false
     const lastAttemptAt = Number(cached.lastAttemptAt) || 0;
     if (!force && cachedCatalog.length && now - updatedAt < MODEL_CATALOG_MAX_AGE_MS) return cachedCatalog;
     if (!force && lastAttemptAt && now - lastAttemptAt < MODEL_CATALOG_RETRY_MS) return cachedCatalog;
-    if (requireExistingPage && !(await signedInChatGptPageAvailable())) return cachedCatalog;
     await writeModelCatalogCache({ ...cached, lastAttemptAt: now });
     const expiresAt = now + 60000;
     let tab = null;
@@ -2365,7 +2354,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       case 'MOONDESK_REVOKE_CLIENT': return revokeClient(message);
       case 'MOONDESK_PROFILE': return profile();
       case 'MOONDESK_SET_PROFILE': return setProfile(message);
-      case 'MOONDESK_DISCOVER_MODELS': return discoverModelCatalog({ force: true });
+      case 'MOONDESK_WORKER_LIMIT': return workerLimit();
+      case 'MOONDESK_SET_WORKER_LIMIT': return setWorkerLimit(message);
+      case 'MOONDESK_DISCOVER_MODELS': return (async () => {
+        await ensureConnected();
+        return discoverModelCatalog({ force: true });
+      })();
       case 'MOONDESK_CLEAR_WORKERS': return clearWorkers(message);
       case 'MOONDESK_RECORD_OWNED_DRAFT': return recordOwnedDraft(message, sender);
       case 'MOONDESK_FORGET_OWNED_DRAFT': return recordOwnedDraft(message, sender, true);
@@ -2392,19 +2386,16 @@ chrome.runtime.onInstalled.addListener(() => {
   void chrome.alarms.create(POLL_ALARM, { periodInMinutes: 0.5 });
   schedulePump(200);
   scheduleUserBrowserPump(200);
-  void discoverModelCatalog({ requireExistingPage: true }).catch(() => {});
 });
 chrome.runtime.onStartup.addListener(() => {
   void chrome.alarms.create(POLL_ALARM, { periodInMinutes: 0.5 });
   schedulePump(200);
   scheduleUserBrowserPump(200);
-  void discoverModelCatalog({ requireExistingPage: true }).catch(() => {});
 });
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === POLL_ALARM) {
     void pump();
     void userBrowserPump();
-    void discoverModelCatalog({ requireExistingPage: true }).catch(() => {});
   }
 });
 chrome.tabs.onActivated.addListener(() => {
@@ -2412,7 +2403,6 @@ chrome.tabs.onActivated.addListener(() => {
 });
 chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
   if ((changeInfo.url || changeInfo.status === 'complete') && tab.url?.startsWith('https://chatgpt.com/')) {
-    void discoverModelCatalog({ requireExistingPage: true }).catch(() => {});
     schedulePump(25);
   }
 });
@@ -2428,4 +2418,3 @@ chrome.windows.onFocusChanged.addListener(() => {
 void chrome.alarms.create(POLL_ALARM, { periodInMinutes: 0.5 });
 schedulePump(500);
 scheduleUserBrowserPump(500);
-void discoverModelCatalog({ requireExistingPage: true }).catch(() => {});

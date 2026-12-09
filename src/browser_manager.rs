@@ -828,17 +828,17 @@ fn extract_archive(archive_path: &Path, destination: &Path) -> Result<(), String
         let mut entry = archive
             .by_index(index)
             .map_err(|error| format!("Could not read managed-browser ZIP entry: {error}"))?;
-        let relative = entry.enclosed_name().ok_or_else(|| {
-            format!(
-                "Managed-browser ZIP entry has an unsafe path: {}",
-                entry.name()
-            )
-        })?;
+        let entry_name = entry
+            .name()
+            .map_err(|error| format!("Could not decode managed-browser ZIP entry name: {error}"))?
+            .into_owned();
+        let relative = entry
+            .enclosed_name()
+            .ok_or_else(|| format!("Managed-browser ZIP entry has an unsafe path: {entry_name}"))?;
         let output_path = destination.join(relative);
         if !output_path.starts_with(destination) {
             return Err(format!(
-                "Managed-browser ZIP entry escaped staging directory: {}",
-                entry.name()
+                "Managed-browser ZIP entry escaped staging directory: {entry_name}"
             ));
         }
         if entry.is_dir() {

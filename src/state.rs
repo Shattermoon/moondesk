@@ -3310,6 +3310,20 @@ toolCallCount = 1
     }
 
     #[test]
+    fn missing_worker_limit_defaults_to_two() {
+        assert_eq!(AppConfig::default().worker_target_count, 2);
+        let mut value = toml::Value::try_from(AppConfig::default())
+            .expect("serialize config with current defaults");
+        value
+            .as_table_mut()
+            .expect("config is a table")
+            .remove("workerTargetCount");
+        let legacy = toml::to_string(&value).expect("serialize config without worker limit");
+        let restored: AppConfig = toml::from_str(&legacy).expect("restore missing worker limit");
+        assert_eq!(restored.worker_target_count, 2);
+    }
+
+    #[test]
     fn persist_state_writes_single_config_file() {
         let unique = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -3329,6 +3343,8 @@ toolCallCount = 1
         app.mode = Mode::Computer;
         app.tool_mode = ToolMode::ReadOnly;
         app.browser_presentation = BrowserPresentation::Visible;
+        assert_eq!(app.worker_target_count, 2);
+        app.worker_target_count = 8;
         app.usage_by_model
             .entry(CURRENT_USAGE_BUCKET.to_string())
             .or_default()
@@ -3345,6 +3361,7 @@ toolCallCount = 1
         assert!(matches!(saved.mode, Mode::Computer));
         assert!(matches!(saved.tool_mode, ToolMode::ReadOnly));
         assert_eq!(saved.browser_presentation, BrowserPresentation::Visible);
+        assert_eq!(saved.worker_target_count, 8);
         let saved_usage = saved
             .usage_by_model
             .get(CURRENT_USAGE_BUCKET)
@@ -3361,6 +3378,7 @@ toolCallCount = 1
         )
         .expect("reload app state");
         assert_eq!(reloaded.browser_presentation, BrowserPresentation::Visible);
+        assert_eq!(reloaded.worker_target_count, 8);
         assert_eq!(reloaded.all_time_usage_totals().total_tokens, 20);
         assert_eq!(reloaded.session_usage_totals, UsageTotals::default());
 

@@ -104,6 +104,8 @@ pub struct McpRequestContext<'a> {
     pub browser_runtime: &'a Option<Arc<BrowserRuntime>>,
     pub worker_execution_profile: ChatExecutionProfile,
     pub worker_target_count: usize,
+    /// Live host state for admission; isolated protocol tests may use the snapshot alone.
+    pub worker_limit_state: Option<crate::state::SharedState>,
     pub worker_broker: Arc<WorkerBroker>,
     pub managed_chat_broker: Arc<ManagedChatBroker>,
     pub companion_auth: Option<Arc<CompanionAuth>>,
@@ -622,7 +624,7 @@ fn complete_handoff_tool_descriptor() -> Value {
 }
 
 fn workers_tool_descriptor() -> Value {
-    json!({
+    let mut descriptor = json!({
         "name": "workers",
         "title": "Coordinate workers",
         "description": "Coordinate MoonDesk workers. Core: status/spawn/reuse/recover/send/collect/retire; Worker: claim/start/inbox/ack/report/finish. ROLE-SCOPED RULE: browser ChatGPT Core may orchestrate Workers here; browserless Codex/IDE Core must use the machine-local `moondesk mcp` server instead of this account-bound connector. Workers launched by local IDE use the generalized MoonDesk Worker connector, which resolves their workspace from claim and exact Worker chat identity. Fresh spawn `context` may carry shared goals, constraints, settled decisions, validation, and sibling ownership while `task` stays worker-specific. Reuse keeps the same durable worker chat; send only new direction. `collect` returns completed results and durable `failed` launch/task records with stage/error. Provisioning/Waking is not proof of work. health=suspect means the exact Worker is stale even if the browser says generating; recover before replacing it. collect may wait up to 60 seconds. Retry uncertain requests with the same `operation_id`.",
@@ -686,7 +688,13 @@ fn workers_tool_descriptor() -> Value {
             }
         },
         "annotations": { "readOnlyHint": false, "openWorldHint": false, "destructiveHint": false }
-    })
+    });
+    // Keep the large static descriptor below json!'s macro recursion limit.
+    descriptor["outputSchema"]["properties"]["activeWorkerLimit"] = json!({
+        "type": "integer",
+        "description": "Configured maximum concurrent provisioning, waking, or running workers per Core"
+    });
+    descriptor
 }
 
 fn worker_gateway_workers_tool_descriptor() -> Value {
@@ -1481,6 +1489,7 @@ async fn handle_tools_call(
             browser_runtime,
             worker_execution_profile: ChatExecutionProfile::default(),
             worker_target_count: crate::workers::RECOMMENDED_WORKERS_PER_FAMILY,
+            worker_limit_state: None,
             worker_broker: test_worker_broker(),
             managed_chat_broker: test_managed_chat_broker(),
             companion_auth: None,
@@ -2353,7 +2362,7 @@ async fn recover_worker_for_core(
     if visible_client
         .as_ref()
         .is_some_and(|(_, generating)| *generating)
-        && !last_activity_age_ms.is_some_and(|age| age >= IDE_WORKER_SUSPECT_AFTER_MS)
+        && last_activity_age_ms.is_none_or(|age| age < IDE_WORKER_SUSPECT_AFTER_MS)
     {
         return Err(
             "worker still reports an actively generating browser turn and MoonDesk does not have a stale exact-worker activity signal yet; wait for the worker to become quiet or reach the suspect threshold before forcing recovery"
@@ -2637,6 +2646,7 @@ async fn handle_tools_call_for_workspace(
         browser_runtime,
         worker_execution_profile,
         worker_target_count,
+        worker_limit_state,
         worker_broker,
         managed_chat_broker,
         companion_auth,
@@ -3349,6 +3359,7 @@ async fn handle_tools_call_for_workspace(
                 browserless_client_id: browserless_client_id.as_deref(),
                 local_ide_core,
                 worker_target_count,
+                worker_limit_state: worker_limit_state.as_ref(),
             },
         )
         .await;
@@ -7345,6 +7356,7 @@ mod tests {
                 browser_runtime: &browser_runtime,
                 worker_execution_profile: ChatExecutionProfile::default(),
                 worker_target_count: crate::workers::RECOMMENDED_WORKERS_PER_FAMILY,
+                worker_limit_state: None,
                 worker_broker,
                 managed_chat_broker,
                 companion_auth,
@@ -8424,8 +8436,9 @@ mod tests {
             .as_ref()
             .and_then(|result| result.get("structuredContent"))
             .expect("workers status structured output");
-        assert_eq!(structured.get("targetWorkerCount"), Some(&json!(4)));
-        assert_eq!(structured.get("recommendedWorkerCount"), Some(&json!(4)));
+        assert_eq!(structured.get("targetWorkerCount"), Some(&json!(2)));
+        assert_eq!(structured.get("activeWorkerLimit"), Some(&json!(2)));
+        assert_eq!(structured.get("recommendedWorkerCount"), Some(&json!(2)));
         assert_eq!(structured.get("maxWorkerCount"), Some(&json!(8)));
     }
 
@@ -10035,6 +10048,7 @@ mod tests {
                 browser_runtime: &browser_runtime,
                 worker_execution_profile: ChatExecutionProfile::default(),
                 worker_target_count: crate::workers::RECOMMENDED_WORKERS_PER_FAMILY,
+                worker_limit_state: None,
                 worker_broker: broker.clone(),
                 managed_chat_broker: managed_chat_broker.clone(),
                 companion_auth: Some(companion_auth),
@@ -10188,6 +10202,7 @@ mod tests {
                 browser_runtime: &browser_runtime,
                 worker_execution_profile: ChatExecutionProfile::default(),
                 worker_target_count: crate::workers::RECOMMENDED_WORKERS_PER_FAMILY,
+                worker_limit_state: None,
                 worker_broker: broker,
                 managed_chat_broker: managed_chat_broker.clone(),
                 companion_auth: Some(companion_auth),
@@ -10306,6 +10321,7 @@ mod tests {
                 browser_runtime: &browser_runtime,
                 worker_execution_profile: ChatExecutionProfile::default(),
                 worker_target_count: crate::workers::RECOMMENDED_WORKERS_PER_FAMILY,
+                worker_limit_state: None,
                 worker_broker: broker,
                 managed_chat_broker: managed_chat_broker.clone(),
                 companion_auth: Some(companion_auth),
@@ -10461,6 +10477,7 @@ mod tests {
                 browser_runtime: &browser_runtime,
                 worker_execution_profile: ChatExecutionProfile::default(),
                 worker_target_count: crate::workers::RECOMMENDED_WORKERS_PER_FAMILY,
+                worker_limit_state: None,
                 worker_broker: broker.clone(),
                 managed_chat_broker: managed_chat_broker.clone(),
                 companion_auth: Some(companion_auth),
@@ -10599,6 +10616,7 @@ mod tests {
                 browser_runtime: &browser_runtime,
                 worker_execution_profile: ChatExecutionProfile::default(),
                 worker_target_count: crate::workers::RECOMMENDED_WORKERS_PER_FAMILY,
+                worker_limit_state: None,
                 worker_broker: broker,
                 managed_chat_broker: managed_chat_broker.clone(),
                 companion_auth: Some(companion_auth),
@@ -10933,6 +10951,7 @@ mod tests {
                 browser_runtime: &browser_runtime,
                 worker_execution_profile: ChatExecutionProfile::default(),
                 worker_target_count: crate::workers::RECOMMENDED_WORKERS_PER_FAMILY,
+                worker_limit_state: None,
                 worker_broker: broker.clone(),
                 managed_chat_broker: managed_chat_broker.clone(),
                 companion_auth: Some(companion_auth.clone()),
@@ -10974,6 +10993,7 @@ mod tests {
                 browser_runtime: &browser_runtime,
                 worker_execution_profile: ChatExecutionProfile::default(),
                 worker_target_count: crate::workers::RECOMMENDED_WORKERS_PER_FAMILY,
+                worker_limit_state: None,
                 worker_broker: broker.clone(),
                 managed_chat_broker: managed_chat_broker.clone(),
                 companion_auth: Some(companion_auth.clone()),
@@ -11032,6 +11052,7 @@ mod tests {
                 browser_runtime: &browser_runtime,
                 worker_execution_profile: ChatExecutionProfile::default(),
                 worker_target_count: crate::workers::RECOMMENDED_WORKERS_PER_FAMILY,
+                worker_limit_state: None,
                 worker_broker: broker.clone(),
                 managed_chat_broker: managed_chat_broker.clone(),
                 companion_auth: Some(companion_auth.clone()),
@@ -11105,6 +11126,7 @@ mod tests {
                 browser_runtime: &browser_runtime,
                 worker_execution_profile: ChatExecutionProfile::default(),
                 worker_target_count: crate::workers::RECOMMENDED_WORKERS_PER_FAMILY,
+                worker_limit_state: None,
                 worker_broker: broker.clone(),
                 managed_chat_broker: managed_chat_broker.clone(),
                 companion_auth: Some(companion_auth.clone()),
@@ -11137,6 +11159,7 @@ mod tests {
                 browser_runtime: &browser_runtime,
                 worker_execution_profile: ChatExecutionProfile::default(),
                 worker_target_count: crate::workers::RECOMMENDED_WORKERS_PER_FAMILY,
+                worker_limit_state: None,
                 worker_broker: broker.clone(),
                 managed_chat_broker: managed_chat_broker.clone(),
                 companion_auth: Some(companion_auth.clone()),
@@ -11175,6 +11198,7 @@ mod tests {
                 browser_runtime: &browser_runtime,
                 worker_execution_profile: ChatExecutionProfile::default(),
                 worker_target_count: crate::workers::RECOMMENDED_WORKERS_PER_FAMILY,
+                worker_limit_state: None,
                 worker_broker: broker.clone(),
                 managed_chat_broker: managed_chat_broker.clone(),
                 companion_auth: Some(companion_auth.clone()),
@@ -12774,6 +12798,7 @@ mod tests {
                 browser_runtime: &None,
                 worker_execution_profile: ChatExecutionProfile::default(),
                 worker_target_count: crate::workers::RECOMMENDED_WORKERS_PER_FAMILY,
+                worker_limit_state: None,
                 worker_broker: test_worker_broker(),
                 managed_chat_broker: test_managed_chat_broker(),
                 companion_auth: None,
@@ -12829,6 +12854,7 @@ mod tests {
                 browser_runtime: &None,
                 worker_execution_profile: ChatExecutionProfile::default(),
                 worker_target_count: crate::workers::RECOMMENDED_WORKERS_PER_FAMILY,
+                worker_limit_state: None,
                 worker_broker: test_worker_broker(),
                 managed_chat_broker: test_managed_chat_broker(),
                 companion_auth: None,
@@ -12867,6 +12893,7 @@ mod tests {
                 browser_runtime: &None,
                 worker_execution_profile: ChatExecutionProfile::default(),
                 worker_target_count: crate::workers::RECOMMENDED_WORKERS_PER_FAMILY,
+                worker_limit_state: None,
                 worker_broker: test_worker_broker(),
                 managed_chat_broker: test_managed_chat_broker(),
                 companion_auth: None,
@@ -12902,6 +12929,7 @@ mod tests {
                 browser_runtime: &None,
                 worker_execution_profile: ChatExecutionProfile::default(),
                 worker_target_count: crate::workers::RECOMMENDED_WORKERS_PER_FAMILY,
+                worker_limit_state: None,
                 worker_broker: test_worker_broker(),
                 managed_chat_broker: test_managed_chat_broker(),
                 companion_auth: None,
@@ -12945,6 +12973,7 @@ mod tests {
                 browser_runtime: &None,
                 worker_execution_profile: ChatExecutionProfile::default(),
                 worker_target_count: crate::workers::RECOMMENDED_WORKERS_PER_FAMILY,
+                worker_limit_state: None,
                 worker_broker: test_worker_broker(),
                 managed_chat_broker: test_managed_chat_broker(),
                 companion_auth: None,
@@ -12977,6 +13006,7 @@ mod tests {
                 browser_runtime: &None,
                 worker_execution_profile: ChatExecutionProfile::default(),
                 worker_target_count: crate::workers::RECOMMENDED_WORKERS_PER_FAMILY,
+                worker_limit_state: None,
                 worker_broker: test_worker_broker(),
                 managed_chat_broker: test_managed_chat_broker(),
                 companion_auth: None,
@@ -13008,6 +13038,7 @@ mod tests {
                 browser_runtime: &None,
                 worker_execution_profile: ChatExecutionProfile::default(),
                 worker_target_count: crate::workers::RECOMMENDED_WORKERS_PER_FAMILY,
+                worker_limit_state: None,
                 worker_broker: test_worker_broker(),
                 managed_chat_broker: test_managed_chat_broker(),
                 companion_auth: None,

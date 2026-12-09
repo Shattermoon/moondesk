@@ -15,6 +15,7 @@ const chatgptDomPath = path.join(__dirname, 'chatgpt-dom.js');
 const contentPath = path.join(__dirname, 'content.js');
 const popupPath = path.join(__dirname, 'popup.js');
 const source = fs.readFileSync(backgroundPath, 'utf8');
+const currentRuntimeRevision = Number(source.match(/const COMPANION_RUNTIME_REVISION = (\d+);/)?.[1]);
 const providerCorrelationMainSource = fs.readFileSync(providerCorrelationMainPath, 'utf8');
 const modelStateMainSource = fs.readFileSync(modelStateMainPath, 'utf8');
 const chatgptDomSource = fs.readFileSync(chatgptDomPath, 'utf8');
@@ -32,6 +33,8 @@ function loadBackground({ existingTabs = {}, contentByTab = {}, sendMessageImpl 
   let tabRemovedHandler = null;
   let tabUpdatedHandler = null;
   let alarmHandler = null;
+  let installedHandler = null;
+  let startupHandler = null;
 
   const chrome = {
     storage: {
@@ -102,8 +105,8 @@ function loadBackground({ existingTabs = {}, contentByTab = {}, sendMessageImpl 
       getURL(path) { return `chrome-extension://test/${path}`; },
       reload() { runtimeReloads.push(true); },
       onMessage: { addListener(handler) { runtimeMessageHandler = handler; } },
-      onInstalled: { addListener() {} },
-      onStartup: { addListener() {} }
+      onInstalled: { addListener(handler) { installedHandler = handler; } },
+      onStartup: { addListener(handler) { startupHandler = handler; } }
     }
   };
 
@@ -154,6 +157,8 @@ function loadBackground({ existingTabs = {}, contentByTab = {}, sendMessageImpl 
         if (!keepAlive) resolve(undefined);
       });
     },
+    dispatchInstalled() { installedHandler?.(); },
+    dispatchStartup() { startupHandler?.(); },
     dispatchTabUpdated(tabId, changeInfo, tab) {
       if (!tabUpdatedHandler) throw new Error('tab updated handler was not registered');
       tabUpdatedHandler(tabId, changeInfo, tab);
@@ -1227,7 +1232,7 @@ test('bridge discovery prefers an exact runtime match over another MoonDesk vers
             app: 'moondesk-worker-companion',
             appVersion: manifest.version,
             protocolVersion: 2,
-            companionRuntimeRevision: 26
+            companionRuntimeRevision: currentRuntimeRevision
           };
         }
       };
@@ -1255,7 +1260,7 @@ test('bridge discovery prefers an exact runtime match over another MoonDesk vers
 
   const { evaluate, runtimeReloads } = loadBackground({ fetchImpl });
   const hello = await evaluate('discoverBridge(freshState())');
-  assert.equal(hello.companionRuntimeRevision, 26);
+  assert.equal(hello.companionRuntimeRevision, currentRuntimeRevision);
   assert.equal(runtimeReloads.length, 0);
 });
 
@@ -1368,7 +1373,7 @@ test('compatible bridge clears the one-shot runtime reload marker for a future m
             app: 'moondesk-worker-companion',
             appVersion: manifest.version,
             protocolVersion: 2,
-            companionRuntimeRevision: 26
+            companionRuntimeRevision: currentRuntimeRevision
           };
         }
       };
@@ -1381,7 +1386,7 @@ test('compatible bridge clears the one-shot runtime reload marker for a future m
   });
 
   const hello = await evaluate('discoverBridge(freshState())');
-  assert.equal(hello.companionRuntimeRevision, 26);
+  assert.equal(hello.companionRuntimeRevision, currentRuntimeRevision);
   const stored = await evaluate(`chrome.storage.local.get('${reloadKey}')`);
   assert.equal(stored[reloadKey], undefined);
 });
@@ -1399,7 +1404,7 @@ test('automatic pairing proves the extension was loaded from the MoonDesk-prepar
             app: 'moondesk-worker-companion',
             appVersion: manifest.version,
             protocolVersion: 2,
-            companionRuntimeRevision: 26
+            companionRuntimeRevision: currentRuntimeRevision
           };
         }
       };
@@ -1441,7 +1446,7 @@ test('source and release-ZIP installs without a bootstrap capability expose Manu
         app: 'moondesk-worker-companion',
         appVersion: manifest.version,
         protocolVersion: 2,
-        companionRuntimeRevision: 26
+        companionRuntimeRevision: currentRuntimeRevision
       };
       return {
         ok: true,
@@ -1562,7 +1567,7 @@ test('release version mismatch reloads the unpacked companion even when protocol
             app: 'moondesk-worker-companion',
             appVersion: '0.13.0',
             protocolVersion: 2,
-            companionRuntimeRevision: 26
+            companionRuntimeRevision: currentRuntimeRevision
           };
         }
       };
@@ -3249,47 +3254,142 @@ test('model discovery closes its owned helper even when Chromium assigns tab id 
   assert.deepEqual(removedTabs, [0]);
 });
 
-test('automatic model discovery waits for ChatGPT, persists the catalog, and avoids repeated picker work', async () => {
-  const existingTabs = {};
-  const catalog = [{
-    id: 'gpt-5.6-sol',
-    label: 'GPT-5.6 Sol',
-    efforts: ['high'],
-    aliases: ['gpt-5.6-sol'],
-    choices: [{ id: 'gpt-5.6-sol', effort: 'high' }]
-  }];
-  let signedIn = false;
-  const { createdTabs, evaluate, dispatchTabUpdated, dispatchAlarm } = loadBackground({
-    existingTabs,
-    scriptingExecuteImpl: async () => [{ result: signedIn }],
-    sendMessageImpl: async (id, message, { existingTabs: tabs }) => {
-      if (message.type === 'MOONDESK_CONTEXT') return { ok: true, context: {} };
-      if (message.type !== 'MOONDESK_MODEL_CATALOG') throw new Error('unexpected message');
-      assert.ok(tabs[id].url.includes('moondesk-model-catalog='));
-      return { ok: true, catalog };
+test('cold start and idle lifecycle never open ChatGPT or inspect models, including restored signed-in tabs', async () => {
+  for (const cached of [null, { catalog: [{ id: 'old', choices: [{ id: 'old', effort: 'high' }] }], updatedAt: 1 }]) {
+    const existingTabs = {
+      7: { id: 7, url: 'https://chatgpt.com/c/restored-core', active: true, status: 'complete' }
+    };
+    let modelInspections = 0;
+    let scriptExecutions = 0;
+    const initialStored = {
+      moondeskWorkerCompanionV1: {
+        baseUrl: 'http://127.0.0.1:47650', clientId: 'saved-browser', credential: 'a'.repeat(64)
+      },
+      ...(cached ? { moondeskWorkerModelCatalogV1: cached } : {})
+    };
+    const harness = loadBackground({
+      existingTabs,
+      initialStored,
+      scriptingExecuteImpl: async () => { scriptExecutions += 1; return [{ result: true }]; },
+      sendMessageImpl: async (_id, message) => {
+        if (message.type === 'MOONDESK_MODEL_CATALOG') modelInspections += 1;
+        return { ok: true, context: {} };
+      }
+    });
+    await flushMicrotasks();
+    harness.dispatchInstalled();
+    harness.dispatchStartup();
+    harness.dispatchAlarm();
+    harness.dispatchTabUpdated(7, { status: 'complete' }, existingTabs[7]);
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.equal(harness.createdTabs.length, 0, 'idle lifecycle must never create a helper tab');
+    assert.equal(modelInspections, 0, 'idle lifecycle must never select or inspect model choices');
+    assert.equal(scriptExecutions, 0, 'disconnected lifecycle must not inspect restored chat tabs');
+    assert.equal(existingTabs[7].url, 'https://chatgpt.com/c/restored-core');
+    if (cached) {
+      assert.deepEqual(JSON.parse(JSON.stringify(await harness.evaluate('readModelCatalogCache()'))), cached);
+    }
+  }
+});
+
+test('a successfully paired idle pump polls the host without model discovery for stale or missing catalogs', async () => {
+  for (const catalog of [null, { catalog: [{ id: 'old', choices: [{ id: 'old', effort: 'high' }] }], updatedAt: 1 }]) {
+    const conversationId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+    const existingTabs = {
+      7: { id: 7, url: 'https://chatgpt.com/c/' + conversationId, active: false, windowId: 1, status: 'complete' }
+    };
+    const requests = [];
+    const scripts = [];
+    const tabMessages = [];
+    const fetchImpl = async (url, options = {}) => {
+      const pathname = new URL(url).pathname;
+      requests.push(pathname);
+      let body;
+      if (pathname.endsWith('/hello')) {
+        body = {
+          app: 'moondesk-worker-companion', appVersion: manifest.version,
+          protocolVersion: 2, companionRuntimeRevision: currentRuntimeRevision
+        };
+      } else {
+        assert.equal(options.headers['x-moondesk-companion-token'], 'a'.repeat(64));
+        if (pathname.endsWith('/status')) body = { clientId: 'client-idle', paired: true, workerResetEpoch: 0 };
+        else if (pathname.endsWith('/presence')) body = { presence: { tabs: JSON.parse(options.body).tabs } };
+        else if (pathname.endsWith('/workers/recovery')) body = { epoch: 'idle', requests: [] };
+        else if (pathname.endsWith('/commands/redeem')) body = { command: null };
+        else throw new Error('unexpected host poll: ' + pathname);
+      }
+      return {
+        ok: true, status: 200,
+        async json() { return body; },
+        async text() { return JSON.stringify(body); }
+      };
+    };
+    const harness = loadBackground({
+      existingTabs, fetchImpl,
+      initialStored: {
+        moondeskWorkerCompanionV1: {
+          baseUrl: 'http://127.0.0.1:47650', clientId: 'client-idle', credential: 'a'.repeat(64)
+        },
+        ...(catalog ? { moondeskWorkerModelCatalogV1: catalog } : {})
+      },
+      scriptingExecuteImpl: async options => { scripts.push(options); return [{ result: true }]; },
+      sendMessageImpl: async (_id, message) => {
+        tabMessages.push(message.type);
+        return { ok: true, context: { conversationId, generating: false } };
+      }
+    });
+    harness.dispatchInstalled();
+    harness.dispatchStartup();
+    harness.dispatchTabUpdated(7, { status: 'complete' }, existingTabs[7]);
+    await harness.evaluate('pump()');
+    harness.dispatchAlarm();
+    await flushMicrotasks();
+    assert.ok(requests.some(pathname => pathname.endsWith('/status')), 'stored pairing must authenticate successfully');
+    assert.ok(requests.some(pathname => pathname.endsWith('/presence')), 'idle pump must publish actual presence');
+    assert.ok(requests.some(pathname => pathname.endsWith('/workers/recovery')), 'idle pump must poll worker recovery');
+    assert.ok(requests.some(pathname => pathname.endsWith('/commands/redeem')), 'idle pump must reach the empty command queue');
+    assert.ok(tabMessages.includes('MOONDESK_CONTEXT'), 'presence observes the restored chat without touching its picker');
+    assert.equal(harness.createdTabs.length, 0);
+    assert.equal(scripts.length, 0, 'idle model discovery must not inject account or picker probes');
+    assert.equal(tabMessages.includes('MOONDESK_MODEL_CATALOG'), false);
+    assert.equal(tabMessages.includes('MOONDESK_PREPARE_WORKER'), false);
+    assert.equal(existingTabs[7].url, 'https://chatgpt.com/c/' + conversationId);
+    const saved = JSON.parse(JSON.stringify(await harness.evaluate('readModelCatalogCache()')));
+    assert.deepEqual(saved, catalog || {});
+  }
+});
+
+test('explicit model refresh fails before opening a helper when a cached pairing cannot reach MoonDesk', async () => {
+  const { createdTabs, dispatchRuntimeMessage } = loadBackground({
+    existingTabs: { 7: { id: 7, url: 'https://chatgpt.com/c/restored-core', status: 'complete' } },
+    initialStored: {
+      moondeskWorkerCompanionV1: {
+        baseUrl: 'http://127.0.0.1:47650', clientId: 'saved-browser', credential: 'a'.repeat(64)
+      }
     }
   });
+  const response = await dispatchRuntimeMessage({ type: 'MOONDESK_DISCOVER_MODELS' });
+  assert.equal(response.ok, false);
+  assert.match(response.error, /MoonDesk|bridge/i);
+  assert.equal(createdTabs.length, 0);
+});
 
-  await flushMicrotasks();
-  assert.equal(createdTabs.length, 0, 'startup without ChatGPT must wait instead of opening a browser tab');
-
-  existingTabs[7] = { id: 7, url: 'https://chatgpt.com/c/anchor', active: true, status: 'complete' };
-  dispatchTabUpdated(7, { status: 'complete' }, existingTabs[7]);
-  await flushMicrotasks();
-  assert.equal(createdTabs.length, 0, 'signed-out ChatGPT must not trigger picker discovery');
-
-  signedIn = true;
-  dispatchTabUpdated(7, { status: 'complete' }, existingTabs[7]);
-  await flushMicrotasks();
-  await flushMicrotasks();
-  assert.equal(createdTabs.length, 1, 'opening a signed-in ChatGPT page later must trigger automatic discovery');
-  const cached = await evaluate('readModelCatalogCache()');
-  assert.deepEqual(JSON.parse(JSON.stringify(cached.catalog)), catalog);
-  assert.ok(Number.isFinite(cached.updatedAt));
-
-  dispatchAlarm();
-  await flushMicrotasks();
-  assert.equal(createdTabs.length, 1, 'the periodic fallback must reuse a fresh cache instead of reopening the picker');
+test('the explicit connected popup action discovers models and closes its owned helper', async () => {
+  const catalog = [{
+    id: 'model', label: 'Model', efforts: ['high'], aliases: ['model'],
+    choices: [{ id: 'model', effort: 'high' }]
+  }];
+  const { createdTabs, removedTabs, dispatchRuntimeMessage, evaluate } = loadBackground({
+    sendMessageImpl: async (_id, message) => message.type === 'MOONDESK_MODEL_CATALOG'
+      ? { ok: true, catalog } : { ok: true, context: {} }
+  });
+  evaluate('ensureConnected = async () => freshState()');
+  const response = await dispatchRuntimeMessage({ type: 'MOONDESK_DISCOVER_MODELS' });
+  assert.equal(response.ok, true);
+  assert.equal(createdTabs.length, 1);
+  assert.deepEqual(removedTabs, [createdTabs[0].id]);
+  assert.deepEqual(JSON.parse(JSON.stringify(response.result)), catalog);
 });
 
 test('extension reload reuses a fresh model catalog instead of opening another helper tab', async () => {
@@ -3316,7 +3416,7 @@ test('extension reload reuses a fresh model catalog instead of opening another h
   assert.deepEqual(JSON.parse(JSON.stringify(cached.catalog)), catalog);
 });
 
-test('manual model refresh bypasses the automatic cache while stale automatic cache revalidates', async () => {
+test('explicit model inspection reuses fresh cache unless refresh is requested', async () => {
   const existingTabs = {
     7: { id: 7, url: 'https://chatgpt.com/c/anchor', active: true, status: 'complete' }
   };
@@ -3338,15 +3438,199 @@ test('manual model refresh bypasses the automatic cache while stale automatic ca
   await flushMicrotasks();
   signedIn = true;
   await evaluate(`writeModelCatalogCache(${JSON.stringify({ catalog, updatedAt: Date.now(), lastAttemptAt: 0 })})`);
-  await evaluate('discoverModelCatalog({ requireExistingPage: true })');
+  await evaluate('discoverModelCatalog()');
   assert.equal(createdTabs.length, 0, 'fresh automatic cache should be reused');
 
   await evaluate('discoverModelCatalog({ force: true })');
   assert.equal(createdTabs.length, 1, 'explicit repair refresh must inspect again');
 
   await evaluate(`writeModelCatalogCache(${JSON.stringify({ catalog, updatedAt: Date.now() - 7 * 60 * 60 * 1000, lastAttemptAt: 0 })})`);
-  await evaluate('discoverModelCatalog({ requireExistingPage: true })');
+  await evaluate('discoverModelCatalog()');
   assert.equal(createdTabs.length, 2, 'stale automatic cache should be revalidated when ChatGPT is available');
+});
+
+test('worker limit uses the authenticated host setting and survives popup reloads without a separate browser default', async () => {
+  let savedLimit = 2;
+  let writes = 0;
+  const fetchImpl = async (url, options = {}) => {
+    assert.equal(String(url), 'http://127.0.0.1:47650/__moondesk/companion/v1/worker-limit');
+    assert.equal(options.headers['x-moondesk-companion-token'], 'test-credential');
+    if (options.method === 'POST') {
+      savedLimit = JSON.parse(options.body).workerLimit;
+      writes += 1;
+    }
+    return { ok: true, status: 200, async text() {
+      return JSON.stringify({ workerLimit: savedLimit, defaultWorkerLimit: 2, maxWorkerLimit: 8 });
+    } };
+  };
+  const connected = () => {
+    const harness = loadBackground({ fetchImpl });
+    harness.evaluate('ensureConnected = async () => ({ baseUrl: "http://127.0.0.1:47650", credential: "test-credential" })');
+    return harness;
+  };
+  const first = connected();
+  assert.equal((await first.dispatchRuntimeMessage({ type: 'MOONDESK_WORKER_LIMIT' })).result.workerLimit, 2);
+  const saved = await first.dispatchRuntimeMessage({ type: 'MOONDESK_SET_WORKER_LIMIT', workerLimit: 8 });
+  assert.equal(saved.ok, true);
+  assert.equal(saved.result.workerLimit, 8);
+  const reopened = connected();
+  assert.equal((await reopened.dispatchRuntimeMessage({ type: 'MOONDESK_WORKER_LIMIT' })).result.workerLimit, 8);
+  for (const workerLimit of [0, 9, 2.5, '8']) {
+    const rejected = await reopened.dispatchRuntimeMessage({ type: 'MOONDESK_SET_WORKER_LIMIT', workerLimit });
+    assert.equal(rejected.ok, false);
+    assert.match(rejected.error, /whole number from 1 to 8/);
+  }
+  assert.equal(savedLimit, 8);
+  assert.equal(writes, 1, 'invalid values never reach the host');
+});
+
+function loadWorkerLimitPopup({
+  readLimit = async () => ({ workerLimit: 2 }),
+  saveLimit = async limit => ({ workerLimit: limit })
+} = {}) {
+  const elements = {};
+  const handlers = {};
+  const messages = [];
+  const element = id => elements[id] ||= {
+    textContent: '', value: '', hidden: false,
+    disabled: id === 'workerLimit' || id === 'saveWorkerLimit',
+    options: [], children: [], dataset: {},
+    classList: { add() {}, remove() {} },
+    addEventListener(type, handler) { handlers[id + ':' + type] = handler; },
+    append(child) { this.children.push(child); this.options.push(child); },
+    prepend(child) { this.children.unshift(child); this.options.unshift(child); },
+    setAttribute() {}
+  };
+  let cacheReads = 0;
+  const context = vm.createContext({
+    document: { getElementById: element, createElement: tag => element(Symbol(tag)) },
+    chrome: {
+      runtime: { async sendMessage(message) {
+        messages.push(message);
+        switch (message.type) {
+          case 'MOONDESK_STATUS':
+            return { ok: true, result: { connected: true, hasWorkerState: true } };
+          case 'MOONDESK_WORKER_LIMIT':
+            return { ok: true, result: await readLimit() };
+          case 'MOONDESK_SET_WORKER_LIMIT':
+            return { ok: true, result: await saveLimit(message.workerLimit) };
+          case 'MOONDESK_PROFILE':
+            return { ok: true, result: { modelKey: 'fixture', modelLabel: 'Fixture model', reasoningEffort: 'high' } };
+          case 'MOONDESK_CLIENTS':
+            return { ok: true, result: [] };
+          default: throw new Error('unexpected popup message: ' + message.type);
+        }
+      } },
+      storage: { local: { async get() { cacheReads += 1; return {}; } } },
+      tabs: { async query() { return []; } }
+    },
+    URL
+  });
+  vm.runInContext(popupSource, context);
+  return {
+    element, handlers, messages,
+    get cacheReads() { return cacheReads; },
+    evaluate(expression) { return vm.runInContext(expression, context); },
+    changeLimit(value) {
+      if (element('workerLimit').disabled) return false;
+      element('workerLimit').value = String(value);
+      handlers['workerLimit:change']();
+      return true;
+    }
+  };
+}
+
+test('popup limit stays disabled during a delayed host read and saves only an intentional change', async () => {
+  const html = fs.readFileSync(path.join(__dirname, 'popup.html'), 'utf8');
+  assert.match(html, /<select\b[^>]*\bid="workerLimit"[^>]*\bdisabled/);
+  assert.match(html, /<button\b[^>]*\bid="saveWorkerLimit"[^>]*\bdisabled/);
+  let resolveRead;
+  const read = new Promise(resolve => { resolveRead = resolve; });
+  const popup = loadWorkerLimitPopup({ readLimit: () => read });
+  await flushMicrotasks();
+  assert.equal(popup.element('workerLimit').disabled, true);
+  assert.equal(popup.element('saveWorkerLimit').disabled, true);
+  assert.equal(popup.element('workerLimit').value, '');
+  assert.match(popup.element('workerLimitStatus').textContent, /Loading/);
+  assert.match(popup.element('currentProfile').textContent, /Fixture model/);
+  assert.equal(popup.element('clearWorkers').disabled, false, 'other cards load while the limit read is pending');
+  await popup.handlers['saveWorkerLimit:click']();
+  assert.equal(popup.messages.filter(message => message.type === 'MOONDESK_SET_WORKER_LIMIT').length, 0);
+
+  resolveRead({ workerLimit: 8 });
+  await flushMicrotasks();
+  assert.equal(popup.element('workerLimit').value, '8', 'host setting replaces the loading placeholder');
+  assert.equal(popup.element('workerLimit').disabled, false);
+  assert.equal(popup.element('saveWorkerLimit').disabled, true, 'unchanged settings cannot be submitted');
+  popup.changeLimit(8);
+  assert.equal(popup.element('saveWorkerLimit').disabled, true);
+  popup.changeLimit(2);
+  assert.equal(popup.element('saveWorkerLimit').disabled, false);
+  await popup.handlers['saveWorkerLimit:click']();
+  assert.equal(popup.messages.at(-1).workerLimit, 2);
+  assert.equal(popup.element('workerLimitStatus').textContent, 'Limit saved.');
+  assert.equal(popup.element('saveWorkerLimit').disabled, true);
+});
+
+test('a failed worker-limit read disables only its card and leaves the rest of the popup usable', async () => {
+  const popup = loadWorkerLimitPopup({ readLimit: async () => { throw new Error('limit read failed'); } });
+  await flushMicrotasks();
+  assert.equal(popup.element('workerLimit').disabled, true);
+  assert.equal(popup.element('saveWorkerLimit').disabled, true);
+  assert.equal(popup.element('workerLimit').value, '');
+  assert.match(popup.element('workerLimitStatus').textContent, /Could not load worker limit: limit read failed/);
+  assert.equal(popup.element('workerLimitPlaceholder').textContent, 'Unavailable');
+  assert.match(popup.element('currentProfile').textContent, /Fixture model/);
+  assert.ok(popup.messages.some(message => message.type === 'MOONDESK_CLIENTS'));
+  assert.ok(popup.cacheReads > 0);
+  assert.match(popup.element('catalogStatus').textContent, /Refresh models/);
+  assert.equal(popup.element('clearWorkers').disabled, false);
+  assert.equal(popup.element('error').textContent, '', 'the limit failure stays in its own card');
+  await popup.handlers['saveWorkerLimit:click']();
+  assert.equal(popup.messages.filter(message => message.type === 'MOONDESK_SET_WORKER_LIMIT').length, 0);
+});
+
+test('a pending worker-limit save locks both controls and does not race popup refreshes', async () => {
+  let resolveSave;
+  const pendingSave = new Promise(resolve => { resolveSave = resolve; });
+  const popup = loadWorkerLimitPopup({ saveLimit: () => pendingSave });
+  await flushMicrotasks();
+  popup.changeLimit(8);
+  const saving = popup.handlers['saveWorkerLimit:click']();
+  assert.equal(popup.element('workerLimit').disabled, true);
+  assert.equal(popup.element('saveWorkerLimit').disabled, true);
+  assert.equal(popup.changeLimit(1), false, 'disabled selector cannot accept an intervening edit');
+  assert.equal(popup.element('workerLimit').value, '8');
+  await popup.handlers['saveWorkerLimit:click']();
+  assert.equal(popup.messages.filter(message => message.type === 'MOONDESK_SET_WORKER_LIMIT').length, 1);
+  const readsBeforeRefresh = popup.messages.filter(message => message.type === 'MOONDESK_WORKER_LIMIT').length;
+  await popup.evaluate('render()');
+  assert.equal(popup.messages.filter(message => message.type === 'MOONDESK_WORKER_LIMIT').length, readsBeforeRefresh);
+  assert.equal(popup.element('workerLimit').disabled, true);
+  resolveSave({ workerLimit: 8 });
+  await saving;
+  assert.equal(popup.element('workerLimit').value, '8');
+  assert.equal(popup.element('workerLimit').disabled, false);
+  assert.equal(popup.element('saveWorkerLimit').disabled, true);
+  popup.changeLimit(2);
+  assert.equal(popup.element('saveWorkerLimit').disabled, false);
+});
+
+test('a superseded limit read cannot overwrite the value from a newer popup refresh', async () => {
+  const pending = [];
+  const popup = loadWorkerLimitPopup({
+    readLimit: () => new Promise(resolve => { pending.push(resolve); })
+  });
+  await flushMicrotasks();
+  await popup.evaluate('render()');
+  assert.equal(pending.length, 2);
+  pending[1]({ workerLimit: 8 });
+  await flushMicrotasks();
+  assert.equal(popup.element('workerLimit').value, '8');
+  pending[0]({ workerLimit: 2 });
+  await flushMicrotasks();
+  assert.equal(popup.element('workerLimit').value, '8');
+  assert.equal(popup.element('saveWorkerLimit').disabled, true);
 });
 
 test('ChatGPT URL routing extracts exact conversation and Project IDs without using visible names', () => {

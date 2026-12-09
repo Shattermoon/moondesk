@@ -56,6 +56,7 @@ pub const COMPANION_PRESENCE_ROUTE: &str = "/__moondesk/companion/v1/presence";
 pub const COMPANION_CORRELATIONS_ROUTE: &str = "/__moondesk/companion/v1/correlations";
 pub const COMPANION_WORKSPACES_ROUTE: &str = "/__moondesk/companion/v1/workspaces";
 pub const COMPANION_PROFILE_ROUTE: &str = "/__moondesk/companion/v1/profile";
+pub const COMPANION_WORKER_LIMIT_ROUTE: &str = "/__moondesk/companion/v1/worker-limit";
 pub const COMPANION_REDEEM_ROUTE: &str = "/__moondesk/companion/v1/commands/redeem";
 pub const COMPANION_SEND_STARTED_ROUTE: &str = "/__moondesk/companion/v1/commands/send-started";
 pub const COMPANION_ACK_ROUTE: &str = "/__moondesk/companion/v1/commands/ack";
@@ -66,7 +67,7 @@ pub const COMPANION_USER_BROWSER_ROUTE: &str = "/__moondesk/companion/v1/browser
 pub const COMPANION_TOKEN_HEADER: &str = "x-moondesk-companion-token";
 // Bump with any shipped companion runtime change that requires Chromium to load new bytes. Keep
 // this aligned with COMPANION_RUNTIME_REVISION in background.js.
-pub const COMPANION_RUNTIME_REVISION: u32 = 26;
+pub const COMPANION_RUNTIME_REVISION: u32 = 27;
 const MAX_COMPANION_BODY_BYTES: usize = 16 * 1024;
 const MAX_COMPANION_USER_BROWSER_BODY_BYTES: usize = 2 * 1024 * 1024;
 
@@ -204,6 +205,12 @@ pub fn companion_bridge_router(
             COMPANION_PROFILE_ROUTE,
             get(companion_profile)
                 .post(update_companion_profile)
+                .layer(DefaultBodyLimit::max(MAX_COMPANION_BODY_BYTES)),
+        )
+        .route(
+            COMPANION_WORKER_LIMIT_ROUTE,
+            get(companion_worker_limit)
+                .post(update_companion_worker_limit)
                 .layer(DefaultBodyLimit::max(MAX_COMPANION_BODY_BYTES)),
         )
         .route(
@@ -1010,6 +1017,67 @@ async fn update_companion_profile(
         );
     }
     json_response(StatusCode::OK, json!({ "profile": profile }))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CompanionWorkerLimitRequest {
+    worker_limit: usize,
+}
+
+fn companion_worker_limit_response(limit: usize) -> Response<Body> {
+    json_response(
+        StatusCode::OK,
+        json!({
+            "workerLimit": limit,
+            "defaultWorkerLimit": crate::workers::RECOMMENDED_WORKERS_PER_FAMILY,
+            "maxWorkerLimit": crate::workers::MAX_WORKERS_PER_FAMILY
+        }),
+    )
+}
+
+async fn companion_worker_limit(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> Response<Body> {
+    if !companion_origin_allowed(&headers) {
+        return companion_origin_error();
+    }
+    if companion_client_id(&state, &headers).await.is_none() {
+        return companion_unauthorized();
+    }
+    let limit = state.app.lock().await.worker_target_count;
+    companion_worker_limit_response(limit)
+}
+
+async fn update_companion_worker_limit(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(request): Json<CompanionWorkerLimitRequest>,
+) -> Response<Body> {
+    if !companion_origin_allowed(&headers) {
+        return companion_origin_error();
+    }
+    if companion_client_id(&state, &headers).await.is_none() {
+        return companion_unauthorized();
+    }
+    if !(1..=crate::workers::MAX_WORKERS_PER_FAMILY).contains(&request.worker_limit) {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "Worker limit must be a whole number from 1 to 8" }),
+        );
+    }
+    let _lifecycle_guard = crate::workers::WORKER_LIFECYCLE_LOCK.lock().await;
+    {
+        let mut app = state.app.lock().await;
+        app.worker_target_count = request.worker_limit;
+        app.mark_config_dirty();
+        app.log(
+            "INFO",
+            format!("Concurrent worker limit: {}", request.worker_limit),
+        );
+    }
+    companion_worker_limit_response(request.worker_limit)
 }
 
 async fn eligible_anchor_conversations_for_client(
@@ -2510,6 +2578,7 @@ async fn post_mcp_with_request_id(
             browser_runtime: &s.browser_runtime,
             worker_execution_profile,
             worker_target_count,
+            worker_limit_state: Some(s.app.clone()),
             worker_broker,
             managed_chat_broker,
             companion_auth: Some(companion_auth),
@@ -4253,6 +4322,78 @@ mod tests {
                     .iter()
                     .any(|item| { item.get("workspaceId") == Some(&json!(workspace_id)) }))
         );
+
+        let worker_limit_url = format!("http://{address}{COMPANION_WORKER_LIMIT_ROUTE}");
+        let unpaired_limit = client
+            .get(&worker_limit_url)
+            .send()
+            .await
+            .expect("unpaired limit read");
+        assert_eq!(unpaired_limit.status(), StatusCode::UNAUTHORIZED);
+        let initial_limit = client
+            .get(&worker_limit_url)
+            .header(COMPANION_TOKEN_HEADER, &credential)
+            .send()
+            .await
+            .expect("read worker limit");
+        assert_eq!(initial_limit.status(), StatusCode::OK);
+        let initial_limit = reqwest_response_json(initial_limit).await;
+        assert_eq!(initial_limit["workerLimit"], json!(2));
+        assert_eq!(initial_limit["maxWorkerLimit"], json!(8));
+        for limit in [8, 1, 2] {
+            let response = client
+                .post(&worker_limit_url)
+                .header(COMPANION_TOKEN_HEADER, &credential)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(reqwest_json_body(&json!({ "workerLimit": limit })))
+                .send()
+                .await
+                .expect("save worker limit");
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                reqwest_response_json(response).await["workerLimit"],
+                json!(limit)
+            );
+            let saved = client
+                .get(&worker_limit_url)
+                .header(COMPANION_TOKEN_HEADER, &credential)
+                .send()
+                .await
+                .expect("read saved limit");
+            assert_eq!(
+                reqwest_response_json(saved).await["workerLimit"],
+                json!(limit)
+            );
+        }
+        for limit in [0, 9] {
+            let response = client
+                .post(&worker_limit_url)
+                .header(COMPANION_TOKEN_HEADER, &credential)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(reqwest_json_body(&json!({ "workerLimit": limit })))
+                .send()
+                .await
+                .expect("reject invalid worker limit");
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        let unpaired_update = client
+            .post(&worker_limit_url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(reqwest_json_body(&json!({ "workerLimit": 8 })))
+            .send()
+            .await
+            .expect("unpaired update");
+        assert_eq!(unpaired_update.status(), StatusCode::UNAUTHORIZED);
+        let forbidden_update = client
+            .post(&worker_limit_url)
+            .header(COMPANION_TOKEN_HEADER, &credential)
+            .header(reqwest::header::ORIGIN, "https://untrusted.example")
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(reqwest_json_body(&json!({ "workerLimit": 8 })))
+            .send()
+            .await
+            .expect("cross-origin update");
+        assert_eq!(forbidden_update.status(), StatusCode::FORBIDDEN);
 
         let profile_url = format!("http://{address}{COMPANION_PROFILE_ROUTE}");
         let initial_profile = client

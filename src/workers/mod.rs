@@ -14,7 +14,7 @@ pub const WORKER_STORE_FILE_NAME: &str = "worker-state-v1.json";
 pub const MAX_WORKER_STORE_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_WORKER_FAMILIES: usize = 64;
 pub const MAX_WORKERS_PER_FAMILY: usize = 8;
-pub const RECOMMENDED_WORKERS_PER_FAMILY: usize = 4;
+pub const RECOMMENDED_WORKERS_PER_FAMILY: usize = 2;
 pub const MAX_WORKER_RECORDS_PER_FAMILY: usize = 64;
 // Serialize the short cross-store worker lifecycle boundaries (recovery, spawn/reuse linking,
 // companion command transitions, and destructive maintenance). Browser execution happens after

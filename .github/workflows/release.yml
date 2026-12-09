@@ -169,7 +169,7 @@ jobs:
       - npm-preflight
     if: needs.gate.outputs.should_release == 'true' && needs.npm-preflight.result == 'success'
     runs-on: ubuntu-22.04
-    timeout-minutes: 20
+    timeout-minutes: 40
     permissions:
       contents: read
       actions: write
@@ -221,6 +221,9 @@ jobs:
             echo "::error::Could not determine npm state for moondesk@${current_version}; registry returned HTTP ${registry_status}."
             exit 1
           fi
+
+          # Current main enforces Pages even when the immutable older tag predates this gate.
+          node .github/scripts/release-site.mjs deploy "$current_tag" "$tag_sha" "pages-repair-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
 
           nonce="repair-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           title="Publish ${current_tag} (${nonce})"
@@ -315,6 +318,7 @@ jobs:
           cargo +stable test --locked
           node --check .github/scripts/npm-oidc-preflight.mjs
           node --check .github/scripts/pr-changelog.mjs
+          node --check .github/scripts/release-site.mjs
           node --check .github/scripts/pr-changelog.test.mjs
           node --check .github/scripts/release-prs.mjs
           node --check .github/scripts/site-changelog.mjs
@@ -328,6 +332,7 @@ jobs:
           node --check .github/scripts/verify-npm-package.mjs
           node --check .github/scripts/verify-managed-browser-manifest.mjs
           node --test .github/scripts/pr-changelog.test.mjs
+          node --test .github/scripts/release-site.test.mjs
           node --check extensions/moondesk-worker-companion/background.js
           node --check extensions/moondesk-worker-companion/content.js
           node --check extensions/moondesk-worker-companion/chatgpt-dom.js
@@ -852,14 +857,14 @@ jobs:
           cd "$verify_dir"
           sha256sum --check SHA256SUMS
 
-      - name: Deploy project website
+      - name: Deploy and verify project website
+        timeout-minutes: 15
         env:
           GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          tag="${{ needs.prepare.outputs.tag }}"
-          gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref "$tag"
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_SHA: ${{ needs.prepare.outputs.candidate_sha }}
+          PAGES_NONCE: pages-${{ github.run_id }}-${{ github.run_attempt }}
+        run: node .github/scripts/release-site.mjs deploy "$RELEASE_TAG" "$RELEASE_SHA" "$PAGES_NONCE"
 
       - name: Publish npm from the immutable tag context
         env:
@@ -907,6 +912,7 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
+      actions: read
       id-token: write
 
     steps:
@@ -964,6 +970,11 @@ jobs:
           gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir "$verify_dir"
           cd "$verify_dir"
           sha256sum --check SHA256SUMS
+
+      - name: Require the verified release website before npm publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node .github/scripts/release-site.mjs verify "$GITHUB_REF_NAME" "$GITHUB_SHA"
 
       - name: Verify npm Trusted Publisher for this tag context
         run: node .github/scripts/npm-oidc-preflight.mjs moondesk

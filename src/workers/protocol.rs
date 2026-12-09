@@ -166,6 +166,16 @@ pub struct WorkerLaunchContext<'a> {
     /// alongside a still-active legacy/browser Core family in the same workspace.
     pub local_ide_core: bool,
     pub worker_target_count: usize,
+    pub worker_limit_state: Option<&'a crate::state::SharedState>,
+}
+
+impl WorkerLaunchContext<'_> {
+    async fn current_worker_limit(&self) -> usize {
+        match self.worker_limit_state {
+            Some(state) => state.lock().await.worker_target_count,
+            None => self.worker_target_count,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -461,7 +471,7 @@ pub async fn handle(
     broker: &WorkerBroker,
     launch_context: WorkerLaunchContext<'_>,
 ) -> Result<Value, String> {
-    let worker_target_count = launch_context.worker_target_count;
+    let worker_target_count = launch_context.current_worker_limit().await;
     let connector = if launch_context.local_ide_core {
         prompt::WorkerConnector::Generalized
     } else {
@@ -471,6 +481,9 @@ pub async fn handle(
     match action {
         "spawn" => {
             let _lifecycle_guard = super::WORKER_LIFECYCLE_LOCK.lock().await;
+            // Routing may have awaited provider evidence after the HTTP snapshot was captured.
+            // Admission and both settings writers share this lock, so read the live limit here.
+            let worker_target_count = launch_context.current_worker_limit().await;
             recover_incomplete_launch_transactions(
                 workspace_id,
                 broker,
@@ -489,15 +502,18 @@ pub async fn handle(
             let execution_profile = execution_profile.clone();
             let operation_id = parse_operation_id(arguments)?;
             let receipt = broker
-                .spawn_worker(SpawnWorkerRequest {
-                    operation_id: operation_id.clone(),
-                    workspace_id: workspace_id.clone(),
-                    anchor_identity: caller_identity.clone(),
-                    label: required_string(arguments, "label")?.to_string(),
-                    assignment: assignment.clone(),
-                    context: context.clone(),
-                    execution_profile: execution_profile.clone(),
-                })
+                .spawn_worker_with_limit(
+                    SpawnWorkerRequest {
+                        operation_id: operation_id.clone(),
+                        workspace_id: workspace_id.clone(),
+                        anchor_identity: caller_identity.clone(),
+                        label: required_string(arguments, "label")?.to_string(),
+                        assignment: assignment.clone(),
+                        context: context.clone(),
+                        execution_profile: execution_profile.clone(),
+                    },
+                    worker_target_count,
+                )
                 .await
                 .map_err(broker_error)?;
             maybe_pause_after_worker_persist(&operation_id).await;
@@ -643,12 +659,14 @@ pub async fn handle(
                 "launchCommandId": launch.id,
                 "state": "provisioning",
                 "targetWorkerCount": worker_target_count,
+                "activeWorkerLimit": worker_target_count,
                 "recommendedWorkerCount": super::RECOMMENDED_WORKERS_PER_FAMILY,
                 "maxWorkerCount": super::MAX_WORKERS_PER_FAMILY
             }))
         }
         "reuse" => {
             let _lifecycle_guard = super::WORKER_LIFECYCLE_LOCK.lock().await;
+            let worker_target_count = launch_context.current_worker_limit().await;
             recover_incomplete_launch_transactions(
                 workspace_id,
                 broker,
@@ -678,13 +696,16 @@ pub async fn handle(
             let assignment = required_string(arguments, "task")?.to_string();
             let operation_id = parse_operation_id(arguments)?;
             let receipt = broker
-                .reuse_worker(ReuseWorkerRequest {
-                    operation_id: operation_id.clone(),
-                    workspace_id: workspace_id.clone(),
-                    anchor_identity: caller_identity.clone(),
-                    worker_id: parse_worker_id(arguments)?,
-                    assignment: assignment.clone(),
-                })
+                .reuse_worker_with_limit(
+                    ReuseWorkerRequest {
+                        operation_id: operation_id.clone(),
+                        workspace_id: workspace_id.clone(),
+                        anchor_identity: caller_identity.clone(),
+                        worker_id: parse_worker_id(arguments)?,
+                        assignment: assignment.clone(),
+                    },
+                    worker_target_count,
+                )
                 .await
                 .map_err(broker_error)?;
             broker
@@ -815,7 +836,8 @@ pub async fn handle(
                 "displayId": receipt.display_id,
                 "executionProfile": receipt.execution_profile,
                 "launchCommandId": launch.id,
-                "state": "waking"
+                "state": "waking",
+                "activeWorkerLimit": worker_target_count
             }))
         }
         "status" => {
@@ -829,6 +851,7 @@ pub async fn handle(
                     "family": null,
                     "workers": [],
                     "targetWorkerCount": worker_target_count,
+                    "activeWorkerLimit": worker_target_count,
                     "recommendedWorkerCount": super::RECOMMENDED_WORKERS_PER_FAMILY,
                     "maxWorkerCount": super::MAX_WORKERS_PER_FAMILY
                 }));
@@ -859,6 +882,7 @@ pub async fn handle(
                 "familyId": family.id,
                 "workers": workers,
                 "targetWorkerCount": worker_target_count,
+                "activeWorkerLimit": worker_target_count,
                 "recommendedWorkerCount": super::RECOMMENDED_WORKERS_PER_FAMILY,
                 "maxWorkerCount": super::MAX_WORKERS_PER_FAMILY
             }))
@@ -1826,6 +1850,169 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    fn live_worker_limit_fixture(
+        name: &str,
+    ) -> (
+        std::path::PathBuf,
+        crate::state::SharedState,
+        WorkspaceId,
+        std::sync::Arc<WorkerBroker>,
+        std::sync::Arc<ManagedChatBroker>,
+    ) {
+        let root = temp_root(name);
+        let mut app = crate::state::AppState::new_for_test(
+            8787,
+            root.to_string_lossy().into_owned(),
+            root.join("config.toml"),
+        )
+        .expect("create isolated live worker limit state");
+        app.worker_target_count = 8;
+        let workspace = app.workspaces[0].id.clone();
+        let worker = app.worker_broker.clone();
+        let managed = app.managed_chat_broker.clone();
+        let state = std::sync::Arc::new(tokio::sync::Mutex::new(app));
+        (root, state, workspace, worker, managed)
+    }
+
+    async fn seed_active_limit_worker(
+        workspace: &WorkspaceId,
+        core: &ChatIdentity,
+        worker: &WorkerBroker,
+        managed: &ManagedChatBroker,
+    ) {
+        handle(
+            &json!({
+                "action": "spawn",
+                "operation_id": OperationId::new().to_string(),
+                "label": "existing active worker",
+                "task": "keep this accepted worker active"
+            }),
+            workspace,
+            "live-limit",
+            core,
+            &ChatExecutionProfile::default(),
+            worker,
+            WorkerLaunchContext {
+                managed_chat_broker: managed,
+                anchor_route: Some(&core_route()),
+                browserless_client_id: None,
+                local_ide_core: false,
+                worker_target_count: 8,
+                worker_limit_state: None,
+            },
+        )
+        .await
+        .expect("seed complete worker launch transaction");
+    }
+
+    #[tokio::test]
+    async fn stale_spawn_snapshot_cannot_bypass_live_worker_limit() {
+        let (root, state, workspace, worker, managed) =
+            live_worker_limit_fixture("moondesk-stale-spawn-limit");
+        let core = identity("stale-spawn-limit-core");
+        for _ in 0..2 {
+            seed_active_limit_worker(&workspace, &core, &worker, &managed).await;
+        }
+        let route = core_route();
+        let stale_context = WorkerLaunchContext {
+            managed_chat_broker: &managed,
+            anchor_route: Some(&route),
+            browserless_client_id: None,
+            local_ide_core: false,
+            worker_target_count: 8,
+            worker_limit_state: Some(&state),
+        };
+        // The HTTP request captured eight before a successful settings update. No timing or
+        // scheduler assumptions are needed to exercise that stale admission snapshot.
+        {
+            let _lifecycle_guard = super::super::WORKER_LIFECYCLE_LOCK.lock().await;
+            state.lock().await.worker_target_count = 2;
+        }
+        let before_commands = managed.snapshot().await.commands.len();
+        let error = handle(
+            &json!({
+                "action": "spawn",
+                "operation_id": OperationId::new().to_string(),
+                "label": "must be limited",
+                "task": "must not create a third worker"
+            }),
+            &workspace,
+            "live-limit",
+            &core,
+            &ChatExecutionProfile::default(),
+            &worker,
+            stale_context,
+        )
+        .await
+        .expect_err("live limit must override the old HTTP snapshot");
+        assert!(error.contains("limit is 2"), "{error}");
+        let family = worker
+            .family_for_anchor(&workspace, &core)
+            .await
+            .expect("read family")
+            .expect("family exists");
+        assert_eq!(family.workers.len(), 2);
+        assert_eq!(managed.snapshot().await.commands.len(), before_commands);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn stale_reuse_snapshot_cannot_bypass_live_worker_limit() {
+        let (root, state, workspace, worker, managed) =
+            live_worker_limit_fixture("moondesk-stale-reuse-limit");
+        let core = identity("stale-reuse-limit-core");
+        let (idle_worker_id, _) = make_idle_collected_worker(&worker, &workspace, &core).await;
+        for _ in 0..2 {
+            seed_active_limit_worker(&workspace, &core, &worker, &managed).await;
+        }
+        let route = core_route();
+        let stale_context = WorkerLaunchContext {
+            managed_chat_broker: &managed,
+            anchor_route: Some(&route),
+            browserless_client_id: None,
+            local_ide_core: false,
+            worker_target_count: 8,
+            worker_limit_state: Some(&state),
+        };
+        {
+            let _lifecycle_guard = super::super::WORKER_LIFECYCLE_LOCK.lock().await;
+            state.lock().await.worker_target_count = 2;
+        }
+        let before_commands = managed.snapshot().await.commands.len();
+        let error = handle(
+            &json!({
+                "action": "reuse",
+                "operation_id": OperationId::new().to_string(),
+                "worker_id": idle_worker_id,
+                "task": "must not wake a third active worker"
+            }),
+            &workspace,
+            "live-limit",
+            &core,
+            &ChatExecutionProfile::default(),
+            &worker,
+            stale_context,
+        )
+        .await
+        .expect_err("live limit must also apply to idle worker reuse");
+        assert!(error.contains("limit is 2"), "{error}");
+        let family = worker
+            .family_for_anchor(&workspace, &core)
+            .await
+            .expect("read family")
+            .expect("family exists");
+        assert_eq!(family.workers.len(), 3);
+        let idle = family
+            .workers
+            .get(&idle_worker_id)
+            .expect("retained idle worker");
+        assert_eq!(idle.state, WorkerState::Idle);
+        assert!(idle.current_task_id.is_none());
+        assert_eq!(idle.tasks.len(), 1, "rejected reuse must not create a task");
+        assert_eq!(managed.snapshot().await.commands.len(), before_commands);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[tokio::test]
     async fn concurrent_spawn_status_and_spawn_cannot_rollback_live_transaction() {
         let root = temp_root("moondesk-worker-spawn-concurrency");
@@ -1865,6 +2052,7 @@ mod tests {
                         browserless_client_id: None,
                         local_ide_core: false,
                         worker_target_count: super::super::RECOMMENDED_WORKERS_PER_FAMILY,
+                        worker_limit_state: None,
                     },
                 )
                 .await
@@ -1885,6 +2073,7 @@ mod tests {
                 browserless_client_id: None,
                 local_ide_core: false,
                 worker_target_count: super::super::RECOMMENDED_WORKERS_PER_FAMILY,
+                worker_limit_state: None,
             },
         )
         .await
@@ -1915,6 +2104,7 @@ mod tests {
                         browserless_client_id: None,
                         local_ide_core: false,
                         worker_target_count: super::super::RECOMMENDED_WORKERS_PER_FAMILY,
+                        worker_limit_state: None,
                     },
                 )
                 .await
@@ -2048,6 +2238,7 @@ mod tests {
                         browserless_client_id: None,
                         local_ide_core: false,
                         worker_target_count: super::super::RECOMMENDED_WORKERS_PER_FAMILY,
+                        worker_limit_state: None,
                     },
                 )
                 .await
@@ -2090,6 +2281,7 @@ mod tests {
                 browserless_client_id: None,
                 local_ide_core: false,
                 worker_target_count: super::super::RECOMMENDED_WORKERS_PER_FAMILY,
+                worker_limit_state: None,
             },
         )
         .await
@@ -2171,6 +2363,7 @@ mod tests {
                 browserless_client_id: None,
                 local_ide_core: false,
                 worker_target_count: super::super::RECOMMENDED_WORKERS_PER_FAMILY,
+                worker_limit_state: None,
             },
         )
         .await

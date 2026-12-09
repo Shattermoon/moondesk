@@ -36,6 +36,29 @@
       </div>
     </section>
 
+    <section id="limitCard" class="card" hidden>
+      <h2 class="card-title">Worker Limit</h2>
+      <div class="selector-row">
+        <div class="selector-group">
+          <label for="workerLimit" class="selector-label">Concurrent workers per Core</label>
+          <select id="workerLimit" class="sel" disabled>
+            <option id="workerLimitPlaceholder" value="" disabled selected>Loading…</option>
+            <option value="1">1</option>
+            <option value="2">2 (default)</option>
+            <option value="3">3</option>
+            <option value="4">4</option>
+            <option value="5">5</option>
+            <option value="6">6</option>
+            <option value="7">7</option>
+            <option value="8">8</option>
+          </select>
+        </div>
+        <button id="saveWorkerLimit" type="button" class="btn btn-subtle btn-sm" disabled>Save limit</button>
+      </div>
+      <p class="catalog-hint">Up to 8 at a time. Lowering the limit lets existing work finish.</p>
+      <span id="workerLimitStatus" class="catalog-hint" aria-live="polite"></span>
+    </section>
+
     <!-- Worker Profile Card -->
     <section id="profileCard" class="card" hidden>
       <h2 class="card-title">Worker Profile</h2>

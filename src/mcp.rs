@@ -1,3 +1,7 @@
+#[cfg(test)]
+#[path = "mcp_discovery_tests.rs"]
+mod discovery_tests;
+
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -37,7 +41,7 @@ use crate::workspaces::{self, WorkspaceAvailability, WorkspaceId};
 
 const SERVER_NAME: &str = "moondesk";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
-const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
+const MCP_PROTOCOL_VERSION: &str = crate::mcp_protocol::LEGACY_PROTOCOL_VERSION;
 pub const LOCAL_IDE_CORE_META_KEY: &str = "moondesk/local-ide-core";
 pub const WORKER_GATEWAY_META_KEY: &str = "moondesk/worker-gateway";
 
@@ -122,6 +126,7 @@ pub async fn handle_request(
             local_ide_core_request(req),
             worker_gateway_request(req),
         )),
+        "server/discover" => Some(handle_discover(req)),
         m if m.starts_with("notifications/") => None,
         "tools/list" => Some(handle_tools_list(req, context.mode, context.tool_mode).await),
         "tools/call" => Some(handle_tools_call_for_workspace(req, context).await),
@@ -139,19 +144,17 @@ fn handle_initialize(
     local_ide_core: bool,
     worker_gateway: bool,
 ) -> JsonRpcResponse {
-    let server_name = if local_ide_core {
-        "moondesk-local-workers"
-    } else if worker_gateway {
-        "moondesk-worker-gateway"
-    } else {
-        SERVER_NAME
-    };
+    let requested_version = req
+        .params
+        .get("protocolVersion")
+        .and_then(Value::as_str)
+        .unwrap_or(MCP_PROTOCOL_VERSION);
     let mut result = json!({
-        "protocolVersion": MCP_PROTOCOL_VERSION,
+        "protocolVersion": crate::mcp_protocol::initialize_version(Some(requested_version)),
         "capabilities": {
             "tools": { "listChanged": false }
         },
-        "serverInfo": { "name": server_name, "version": SERVER_VERSION }
+        "serverInfo": server_info(local_ide_core, worker_gateway)
     });
     if local_ide_core {
         result["instructions"] = Value::String(
@@ -165,6 +168,57 @@ fn handle_initialize(
         );
     }
     JsonRpcResponse::success(req.id.clone(), result)
+}
+
+pub fn complete_modern_result(req: &JsonRpcRequest, response: &mut JsonRpcResponse) {
+    if let Some(result) = response.result.as_mut().and_then(Value::as_object_mut) {
+        result.insert("resultType".into(), json!("complete"));
+        if matches!(req.method.as_str(), "server/discover" | "tools/list") {
+            // The catalog can change with local settings and differs by authority.
+            // Do not allow shared or stale catalogs to bypass those changes.
+            result.insert("ttlMs".into(), json!(0));
+            result.insert("cacheScope".into(), json!("private"));
+        }
+        let meta = result
+            .entry("_meta".to_string())
+            .or_insert_with(|| json!({}));
+        if let Some(meta) = meta.as_object_mut() {
+            meta.insert(
+                crate::mcp_protocol::SERVER_INFO_META.into(),
+                server_info(local_ide_core_request(req), worker_gateway_request(req)),
+            );
+        }
+    }
+}
+
+fn server_info(local_ide_core: bool, worker_gateway: bool) -> Value {
+    let name = if local_ide_core {
+        "moondesk-local-workers"
+    } else if worker_gateway {
+        "moondesk-worker-gateway"
+    } else {
+        SERVER_NAME
+    };
+    json!({ "name": name, "version": SERVER_VERSION })
+}
+
+fn handle_discover(req: &JsonRpcRequest) -> JsonRpcResponse {
+    let mut response = handle_initialize(
+        req,
+        local_ide_core_request(req),
+        worker_gateway_request(req),
+    );
+    if let Some(result) = response.result.as_mut().and_then(Value::as_object_mut) {
+        result.remove("protocolVersion");
+        result.remove("serverInfo");
+        result.insert(
+            "supportedVersions".into(),
+            json!(crate::mcp_protocol::SUPPORTED_VERSIONS),
+        );
+        result.insert("capabilities".into(), json!({ "tools": {} }));
+    }
+    complete_modern_result(req, &mut response);
+    response
 }
 
 // ── tools/list ──────────────────────────────────────────────

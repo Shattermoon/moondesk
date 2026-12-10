@@ -68,6 +68,8 @@ moondesk browser evaluate_script "() => ({title: document.title, href: location.
 
 Use `moondesk browser <command> --help` when a command's positional arguments or flags are unclear.
 
+Shift uppercases ASCII letters in key chords (`Shift+a` types `A`). Other printable characters are sent literally; pass the desired Unicode character or symbol directly.
+
 ## Scripted flows
 
 For repetitive deterministic work in Both mode, keep the browser operations in one shell script instead of spending one MCP schema/tool call per action. Example:

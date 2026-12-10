@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::process::{Child, ChildStderr, ChildStdout, Command};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::time::{Duration, timeout};
 
 const READ_CHUNK_BYTES: usize = 8 * 1024;
@@ -45,6 +45,10 @@ pub struct SpawnedProcess {
 impl SpawnedProcess {
     pub fn pid(&self) -> Option<u32> {
         self.child.id()
+    }
+
+    pub fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.child.stdin.take()
     }
 
     pub fn take_stdout(&mut self) -> Option<ChildStdout> {
@@ -531,6 +535,186 @@ fn spawn_owned_command_blocking(mut command: Command, stdin: Stdio) -> io::Resul
 
 pub fn spawn_owned_program(command: Command) -> io::Result<SpawnedProcess> {
     spawn_owned_command_blocking(command, Stdio::piped())
+}
+
+#[derive(Clone, Copy)]
+pub enum ProgramOutputLimit {
+    Reject(usize),
+    Truncate(usize),
+}
+
+#[derive(Debug)]
+pub struct CapturedProgramOutput {
+    pub output: std::process::Output,
+    pub stdout_truncated: bool,
+}
+
+pub async fn read_program_output(
+    mut reader: impl AsyncRead + Unpin,
+    limit: ProgramOutputLimit,
+) -> io::Result<(Vec<u8>, bool)> {
+    let (max_bytes, reject) = match limit {
+        ProgramOutputLimit::Reject(max_bytes) => (max_bytes, true),
+        ProgramOutputLimit::Truncate(max_bytes) => (max_bytes, false),
+    };
+    let mut output = BoundedBytes::new(max_bytes);
+    let mut buffer = [0_u8; READ_CHUNK_BYTES];
+    loop {
+        let count = reader.read(&mut buffer).await?;
+        if count == 0 {
+            break;
+        }
+        output.push(&buffer[..count]);
+        if reject && output.truncated {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "native program output exceeded its limit",
+            ));
+        }
+    }
+    Ok((output.bytes, output.truncated))
+}
+
+pub async fn terminate_owned_program(child: &mut SpawnedProcess) -> io::Result<()> {
+    child.terminate_tree().await;
+    match timeout(Duration::from_secs(1), child.wait()).await {
+        Ok(Ok(_)) => {
+            child.disarm().await;
+            Ok(())
+        }
+        Ok(Err(_)) | Err(_) => Err(io::Error::other("native program cleanup did not complete")),
+    }
+}
+
+/// Capture a finite helper without detached pipe tasks. Errors never include
+/// input or output bytes, which can contain clipboard contents or other secrets.
+pub async fn capture_owned_program(
+    command: Command,
+    input: &[u8],
+    deadline: Duration,
+    limit: ProgramOutputLimit,
+) -> io::Result<CapturedProgramOutput> {
+    let mut child = spawn_owned_program(command)?;
+    let mut stdin = child
+        .take_stdin()
+        .ok_or_else(|| io::Error::other("native program stdin unavailable"))?;
+    let stdout = child
+        .take_stdout()
+        .ok_or_else(|| io::Error::other("native program stdout unavailable"))?;
+    let stderr = child
+        .take_stderr()
+        .ok_or_else(|| io::Error::other("native program stderr unavailable"))?;
+    let result = timeout(deadline, async {
+        let write_input = async move {
+            stdin.write_all(input).await?;
+            stdin.shutdown().await
+        };
+        let (_, (stdout, stdout_truncated), (stderr, _), status) = tokio::try_join!(
+            write_input,
+            read_program_output(stdout, limit),
+            read_program_output(stderr, limit),
+            child.wait(),
+        )?;
+        Ok(CapturedProgramOutput {
+            output: std::process::Output {
+                status,
+                stdout,
+                stderr,
+            },
+            stdout_truncated,
+        })
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "native program timed out",
+        ))
+    });
+    if result.is_err() {
+        terminate_owned_program(&mut child).await?;
+    } else {
+        child.disarm().await;
+    }
+    result
+}
+
+/// Preserve synchronous tool callers without nesting a Tokio runtime in an
+/// existing runtime thread. Only bounded async capture runs in the worker.
+pub fn capture_owned_program_blocking(
+    command: std::process::Command,
+    deadline: Duration,
+    limit: ProgramOutputLimit,
+) -> io::Result<CapturedProgramOutput> {
+    std::thread::Builder::new()
+        .name("moondesk-native-capture".into())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            runtime.block_on(capture_owned_program(
+                Command::from(command),
+                &[],
+                deadline,
+                limit,
+            ))
+        })?
+        .join()
+        .map_err(|_| io::Error::other("native capture worker failed"))?
+}
+
+#[cfg(test)]
+mod bounded_program_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn output_cap_distinguishes_rejection_from_retained_prefix() {
+        let (bytes, truncated) =
+            read_program_output(&b"abcdef"[..], ProgramOutputLimit::Truncate(3))
+                .await
+                .unwrap();
+        assert_eq!(bytes, b"abc");
+        assert!(truncated);
+        let error = read_program_output(&b"abcdef"[..], ProgramOutputLimit::Reject(3))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn large_stderr_is_drained_while_stdout_is_pending() {
+        #[cfg(windows)]
+        let mut command = {
+            let mut command = Command::new("powershell.exe");
+            command.args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[Console]::Error.Write(('x' * 262144)); [Console]::Write('ready')",
+            ]);
+            command
+        };
+        #[cfg(not(windows))]
+        let mut command = {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", "head -c 262144 /dev/zero >&2; printf ready"]);
+            command
+        };
+        command.stdin(Stdio::null());
+        let result = capture_owned_program(
+            command,
+            &[],
+            Duration::from_secs(10),
+            ProgramOutputLimit::Truncate(1024),
+        )
+        .await
+        .unwrap();
+        assert!(result.output.status.success());
+        assert_eq!(result.output.stdout, b"ready");
+        assert_eq!(result.output.stderr.len(), 1024);
+        assert!(!result.stdout_truncated);
+    }
 }
 
 fn spawn_shell_command_blocking(command: &str, cwd: &Path) -> io::Result<SpawnedProcess> {

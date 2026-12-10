@@ -369,6 +369,25 @@ function createBrowserControl(chrome, transport, protectedTab = () => false) {
     if (args.x >= shot.width || args.y >= shot.height) error('BROWSER_COORDINATES_OUTSIDE_IMAGE');
     return { x:args.x / shot.scale,y:args.y / shot.scale };
   }
+  let keyboardPlatform;
+  async function editingCommands(key) {
+    keyboardPlatform ??= chrome.runtime?.getPlatformInfo?.() ||
+      Promise.resolve({ os: /^Mac/.test(globalThis.navigator?.platform || '') ? 'mac' : 'other' });
+    if ((await keyboardPlatform).os !== 'mac') return [];
+    const commands = {
+      '4:KeyA':'selectAll', '4:KeyC':'copy', '4:KeyX':'cut', '4:KeyV':'paste',
+      '13:KeyV':'pasteAndMatchStyle', '4:KeyZ':'undo', '12:KeyZ':'redo',
+      '4:ArrowLeft':'moveToBeginningOfLine', '4:ArrowRight':'moveToEndOfLine',
+      '4:ArrowUp':'moveToBeginningOfDocument', '4:ArrowDown':'moveToEndOfDocument',
+      '12:ArrowLeft':'moveToBeginningOfLineAndModifySelection',
+      '12:ArrowRight':'moveToEndOfLineAndModifySelection',
+      '12:ArrowUp':'moveToBeginningOfDocumentAndModifySelection',
+      '12:ArrowDown':'moveToEndOfDocumentAndModifySelection',
+      '4:Backspace':'deleteToBeginningOfLine'
+    };
+    const command = commands[`${key.modifiers}:${key.code}`];
+    return command ? [command] : [];
+  }
   function keyEvents(chord) {
     if (typeof chord !== 'string' || !chord) error('BROWSER_KEY_REQUIRED');
     const parts = chord.split('+'); let modifiers = 0;
@@ -383,7 +402,8 @@ function createBrowserControl(chrome, transport, protectedTab = () => false) {
     const key = Object.keys(special).find(name => name.toLowerCase() === supplied.toLowerCase()) || aliases[supplied.toLowerCase()] || supplied;
     const named = special[key];
     if (!named && key.length !== 1) error('BROWSER_KEY_INVALID: use a character, Enter, Tab, Escape, Backspace, Delete, ArrowLeft/Right/Up/Down, Home, End, PageUp/Down or Space, optionally prefixed by Control/Shift/Alt/Meta. Named keys are case-insensitive.');
-    const actual = key === 'Space' ? ' ' : key;
+    // Shift changes ASCII letter case; Unicode and symbols remain literal.
+    const actual = key === 'Space' ? ' ' : (modifiers & 8) && /^[a-z]$/i.test(key) ? key.toUpperCase() : key;
     const code = named?.[0] || (/^[a-z]$/i.test(key) ? `Key${key.toUpperCase()}` : /^\d$/.test(key) ? `Digit${key}` : '');
     const vk = named?.[1] || key.toUpperCase().charCodeAt(0);
     return { key:actual,code,windowsVirtualKeyCode:vk,modifiers,...(!(modifiers & 7) && (actual.length === 1 || key === 'Enter') ? { text:key === 'Enter' ? '\r' : actual } : {}) };
@@ -400,7 +420,9 @@ function createBrowserControl(chrome, transport, protectedTab = () => false) {
         await authorize(command);
         await page(state,'focus',{ref:args.ref,frameId:state.refFrames?.get(args.ref),keyTarget:true},command);
       }
-      await input(state,'Input.dispatchKeyEvent',{ type:'keyDown',...key },command);
+      // CDP bypasses AppKit; editing commands accompany only the authorized key-down.
+      const commands = await editingCommands(key);
+      await input(state,'Input.dispatchKeyEvent',{ type:key.text ? 'keyDown' : 'rawKeyDown',...key,...(commands.length ? {commands} : {}) },command);
       const { text:_text,...up } = key;
       try {
         if (args.holdMs) await new Promise(resolve => setTimeout(resolve,Math.min(2000,Math.max(0,args.holdMs))));

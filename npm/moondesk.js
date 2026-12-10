@@ -73,8 +73,32 @@ function runNative(binaryPath, args, options = {}) {
     // wrapper before the native child restores the terminal and closes ngrok.
     const ignoreParentSigint = () => {};
     signalTarget.on?.("SIGINT", ignoreParentSigint);
+    let terminationSignal = null;
+    const terminationHandlers = new Map();
+    if ((options.platform ?? process.platform) !== "win32") {
+      for (const signal of ["SIGTERM", "SIGHUP"]) {
+        const forward = () => {
+          if (terminationSignal) return;
+          terminationSignal = signal;
+          // Signal only this owned native child. Its Unix handler performs the
+          // normal cleanup; the wrapper must remain alive until it finishes.
+          try {
+            child.kill(signal);
+          } catch (error) {
+            if (error.code !== "ESRCH") {
+              (options.logger ?? console).error(`MoonDesk could not forward ${signal}: ${error.message}`);
+            }
+          }
+        };
+        terminationHandlers.set(signal, forward);
+        signalTarget.on?.(signal, forward);
+      }
+    }
     const cleanupSignalHandler = () => {
       signalTarget.off?.("SIGINT", ignoreParentSigint);
+      for (const [signal, handler] of terminationHandlers) {
+        signalTarget.off?.(signal, handler);
+      }
     };
 
     child.once("error", (error) => {
@@ -83,7 +107,7 @@ function runNative(binaryPath, args, options = {}) {
     });
     child.once("exit", (code, signal) => {
       cleanupSignalHandler();
-      resolve({ code: code ?? 1, signal });
+      resolve({ code: code ?? 1, signal, ...(terminationSignal ? { terminationSignal } : {}) });
     });
   });
 }
@@ -247,6 +271,12 @@ async function orchestrate(options = {}) {
   if (result.signal) {
     cleanupEphemeralUpdateFiles(null, updateRequestPath);
     return result;
+  }
+
+  if (result.terminationSignal) {
+    cleanupEphemeralUpdateFiles(null, updateRequestPath);
+    // A graceful stop wins even if native shutdown raced an update request.
+    return { code: result.code === UPDATE_EXIT_CODE ? 0 : (result.code ?? 1), signal: null };
   }
 
   if (result.code !== UPDATE_EXIT_CODE) {

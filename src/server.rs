@@ -67,7 +67,7 @@ pub const COMPANION_USER_BROWSER_ROUTE: &str = "/__moondesk/companion/v1/browser
 pub const COMPANION_TOKEN_HEADER: &str = "x-moondesk-companion-token";
 // Bump with any shipped companion runtime change that requires Chromium to load new bytes. Keep
 // this aligned with COMPANION_RUNTIME_REVISION in background.js.
-pub const COMPANION_RUNTIME_REVISION: u32 = 27;
+pub const COMPANION_RUNTIME_REVISION: u32 = 28;
 const MAX_COMPANION_BODY_BYTES: usize = 16 * 1024;
 const MAX_COMPANION_USER_BROWSER_BODY_BYTES: usize = 2 * 1024 * 1024;
 
@@ -1542,12 +1542,15 @@ fn jsonrpc_error_response(status: StatusCode, code: i64, msg: &str) -> Response<
     response_with_body(status, "application/json", Body::from(body))
 }
 
-fn tool_rate_limit_response(retry_after: Duration) -> Response<Body> {
-    let mut response = jsonrpc_error_response(
-        StatusCode::TOO_MANY_REQUESTS,
-        -32000,
-        "Tool invocation rate limit exceeded; retry shortly",
-    );
+fn tool_rate_limit_response(retry_after: Duration, request_id: Option<Value>) -> Response<Body> {
+    let mut body = json!({
+        "jsonrpc": "2.0",
+        "error": { "code": -32000, "message": "Tool invocation rate limit exceeded; retry shortly" }
+    });
+    if let Some(id) = request_id {
+        body["id"] = id;
+    }
+    let mut response = json_response(StatusCode::TOO_MANY_REQUESTS, body);
     let retry_after_seconds = retry_after
         .as_secs()
         .saturating_add(u64::from(retry_after.subsec_nanos() != 0))
@@ -2360,27 +2363,42 @@ async fn post_worker_mcp_http(
     {
         return not_found_response();
     }
-    let req: mcp::JsonRpcRequest = match serde_json::from_slice(&body_bytes) {
+    let (body, _protocol) = match parse_mcp_http_message(&headers, &body_bytes) {
+        Ok(message) => message,
+        Err(response) => return *response,
+    };
+    if body.get("method").is_none() {
+        return response_with_body(StatusCode::ACCEPTED, "application/json", Body::empty());
+    }
+    let req: mcp::JsonRpcRequest = match serde_json::from_value(body) {
         Ok(req) => req,
         Err(error) => {
             return jsonrpc_error_response(
                 StatusCode::BAD_REQUEST,
-                -32700,
-                &format!("Parse error: {error}"),
+                -32600,
+                &format!("Invalid request: {error}"),
             );
         }
     };
     let workspace_slug = match worker_gateway_workspace_slug(&s, &req).await {
         Ok(slug) => slug,
-        Err(error) => return jsonrpc_error_response(StatusCode::OK, -32001, &error),
+        Err(error) => {
+            let mut body =
+                json!({ "jsonrpc": "2.0", "error": { "code": -32001, "message": error } });
+            if let Some(id) = req.id {
+                body["id"] = id;
+            }
+            return json_response(StatusCode::OK, body);
+        }
     };
-    post_mcp_with_request_id(
+    post_mcp_request(
         AxumPath(workspace_slug),
         State(s),
         body_bytes,
         normalized_openai_request_id(&headers),
         false,
         true,
+        headers,
     )
     .await
 }
@@ -2392,13 +2410,7 @@ async fn get_worker_mcp(
     if !worker_gateway_slug_matches(&s, &worker_slug).await {
         return not_found_response();
     }
-    response_with_body(
-        StatusCode::METHOD_NOT_ALLOWED,
-        "application/json",
-        Body::from(
-            r#"{"jsonrpc":"2.0","error":{"code":-32601,"message":"GET SSE stream is disabled in pure HTTP mode"}}"#,
-        ),
-    )
+    mcp_method_not_allowed_response()
 }
 
 async fn delete_worker_mcp(
@@ -2408,7 +2420,7 @@ async fn delete_worker_mcp(
     if !worker_gateway_slug_matches(&s, &worker_slug).await {
         return not_found_response();
     }
-    response_with_body(StatusCode::OK, "application/json", Body::from("{}"))
+    mcp_method_not_allowed_response()
 }
 
 async fn post_mcp_http(
@@ -2426,13 +2438,14 @@ async fn post_mcp_http(
         // a definitive pre-dispatch rejection rather than receiving a different tool/identity model.
         return not_found_response();
     }
-    post_mcp_with_request_id(
+    post_mcp_request(
         AxumPath(slug),
         State(s),
         body_bytes,
         inbound_request_id,
         local_ide_core,
         false,
+        headers,
     )
     .await
 }
@@ -2446,45 +2459,66 @@ async fn post_mcp(
     post_mcp_with_request_id(AxumPath(slug), State(s), body_bytes, None, false, false).await
 }
 
-async fn post_mcp_with_request_id(
+async fn post_mcp_request(
     AxumPath(slug): AxumPath<String>,
     State(s): State<ServerState>,
     body_bytes: Bytes,
     inbound_request_id: Option<String>,
     local_ide_core: bool,
     worker_gateway: bool,
+    headers: HeaderMap,
 ) -> Response<Body> {
     let Some((workspace, runtime, _request_lease)) = resolve_workspace(&s, &slug).await else {
         return not_found_response();
     };
-
-    let mut body: Value = match serde_json::from_slice(&body_bytes) {
-        Ok(v) => v,
-        Err(e) => {
-            return jsonrpc_error_response(
-                StatusCode::BAD_REQUEST,
-                -32700,
-                &format!("Parse error: {e}"),
-            );
-        }
+    let (mut body, protocol) = match parse_mcp_http_message(&headers, &body_bytes) {
+        Ok(message) => message,
+        Err(response) => return *response,
     };
-    if !body.is_object() {
-        return jsonrpc_error_response(
-            StatusCode::BAD_REQUEST,
-            -32600,
-            "Invalid request: expected a single JSON-RPC message object",
-        );
+    // A legacy client response is transport traffic, not evidence of a newly
+    // initialized connection. Validate it but do not reset or establish the UI.
+    if body.get("method").is_none() {
+        s.app
+            .lock()
+            .await
+            .apply_server_ui_event(ServerUiEvent::IncrementRequestCount {
+                workspace_id: workspace.workspace_id.clone(),
+            });
+        return response_with_body(StatusCode::ACCEPTED, "application/json", Body::empty());
     }
     apply_local_ide_core_marker(&mut body, local_ide_core);
     apply_worker_gateway_marker(&mut body, worker_gateway);
-
-    if body.get("method").and_then(Value::as_str) == Some("tools/call")
+    let req: JsonRpcRequest = match serde_json::from_value(body.clone()) {
+        Ok(request) => request,
+        Err(error) => {
+            return jsonrpc_error_response(
+                StatusCode::BAD_REQUEST,
+                -32600,
+                &format!("Invalid request: {error}"),
+            );
+        }
+    };
+    if protocol == crate::mcp_protocol::Protocol::Modern && req.method == "initialize" {
+        return json_response(
+            StatusCode::NOT_FOUND,
+            json!({
+                "jsonrpc": "2.0", "id": req.id,
+                "error": { "code": -32601, "message": "Method not found: initialize" }
+            }),
+        );
+    }
+    if req.method == "tools/call"
         && let Err(retry_after) = runtime.check_tool_invocation()
     {
-        return tool_rate_limit_response(retry_after);
+        return tool_rate_limit_response(retry_after, req.id.clone());
     }
 
-    {
+    // Gateway discovery uses a fallback workspace only to build the tool catalog.
+    // It must not mark that unrelated workspace connected before a Worker claims it.
+    let observe_workspace = !worker_gateway || req.method == "tools/call";
+    let request_summary = summarize_request(&body);
+    let request_flow_event = request_flow_label(&body);
+    if observe_workspace {
         let mut app = s.app.lock().await;
         app.apply_server_ui_event(ServerUiEvent::IncrementRequestCount {
             workspace_id: workspace.workspace_id.clone(),
@@ -2493,46 +2527,16 @@ async fn post_mcp_with_request_id(
             workspace_id: workspace.workspace_id.clone(),
             connected: true,
         });
-    }
-
-    let has_method = body.get("method").and_then(Value::as_str).is_some();
-    if !has_method {
-        let _ = s.ui_events.send(ServerUiEvent::Log {
-            workspace_id: Some(workspace.workspace_id.clone()),
-            level: "INFO",
-            message: format!(
-                "POST workspace={} flow={STATELESS_FLOW_LABEL} accepted non-request JSON-RPC message",
-                workspace.name
-            ),
-        });
-        return response_with_body(StatusCode::ACCEPTED, "application/json", Body::empty());
-    }
-
-    let request_summary = summarize_request(&body);
-    let request_flow_event = request_flow_label(&body);
-
-    s.app
-        .lock()
-        .await
-        .apply_server_ui_event(ServerUiEvent::RecordFlow {
+        app.apply_server_ui_event(ServerUiEvent::RecordFlow {
             workspace_id: workspace.workspace_id.clone(),
             flow_id: STATELESS_FLOW_ID.to_string(),
             events: vec![request_flow_event.clone()],
             direction: FlowDirection::Forward,
         });
+    }
 
-    let req: JsonRpcRequest = match serde_json::from_value(body.clone()) {
-        Ok(r) => r,
-        Err(e) => {
-            return jsonrpc_error_response(
-                StatusCode::BAD_REQUEST,
-                -32600,
-                &format!("Invalid request: {e}"),
-            );
-        }
-    };
-    // TUI-only observability stays local to MoonDesk. Apply state transitions
-    // directly so a full best-effort log queue cannot lose command lifecycle state.
+    // TUI lifecycle transitions are applied directly, so a full best-effort log
+    // queue cannot lose command completion or connection readiness.
     let (command_ui_request, command_start_event) =
         begin_command_ui_request(&body, &workspace.workspace_id);
     if let Some(event) = command_start_event {
@@ -2563,8 +2567,7 @@ async fn post_mcp_with_request_id(
         )
     };
 
-    let mut response_json: Option<Value> = None;
-    if let Some(resp) = mcp::handle_request(
+    let response = mcp::handle_request(
         &req,
         mcp::McpRequestContext {
             workspace_id: &workspace.workspace_id,
@@ -2585,17 +2588,37 @@ async fn post_mcp_with_request_id(
             inbound_request_id,
         },
     )
-    .await
-    {
+    .await;
+    let successful = response
+        .as_ref()
+        .is_some_and(|response| response.result.is_some())
+        || (protocol == crate::mcp_protocol::Protocol::Legacy
+            && req.method == "notifications/initialized");
+    let mut response_json: Option<Value> = None;
+    let mut response_status = StatusCode::OK;
+    if let Some(mut response) = response {
         if req.method == "tools/call"
-            && let Some(result) = resp.result.as_ref()
+            && let Some(result) = response.result.as_ref()
         {
             let (tool_input_tokens, tool_output_tokens) =
                 mcp::estimate_turn_token_usage(&req, result);
-            let mut app = s.app.lock().await;
-            app.record_turn_usage(tool_input_tokens, tool_output_tokens);
+            s.app
+                .lock()
+                .await
+                .record_turn_usage(tool_input_tokens, tool_output_tokens);
         }
-        let response_value = match serde_json::to_value(resp) {
+        if protocol == crate::mcp_protocol::Protocol::Modern {
+            mcp::complete_modern_result(&req, &mut response);
+            response_status = match response.error.as_ref().map(|error| error.code) {
+                Some(-32601) => StatusCode::NOT_FOUND,
+                Some(-32700 | -32600 | -32602 | -32020 | -32021 | -32022) => {
+                    StatusCode::BAD_REQUEST
+                }
+                Some(-32603) => StatusCode::INTERNAL_SERVER_ERROR,
+                _ => StatusCode::OK,
+            };
+        }
+        let response_value = match serde_json::to_value(response) {
             Ok(value) => value,
             Err(error) => {
                 return jsonrpc_error_response(
@@ -2619,43 +2642,47 @@ async fn post_mcp_with_request_id(
         response_json = Some(response_value);
     }
 
-    {
+    if observe_workspace {
+        let mut app = s.app.lock().await;
         if req.id.is_some() {
-            s.app
-                .lock()
-                .await
-                .apply_server_ui_event(ServerUiEvent::RecordFlow {
-                    workspace_id: workspace.workspace_id.clone(),
-                    flow_id: STATELESS_FLOW_ID.to_string(),
-                    events: vec![request_flow_event.clone()],
-                    direction: FlowDirection::Backward,
-                });
-        }
-        let _ = s.ui_events.send(ServerUiEvent::Log {
-            workspace_id: Some(workspace.workspace_id.clone()),
-            level: "INFO",
-            message: format!(
-                "POST workspace={} flow={STATELESS_FLOW_LABEL} [{}]",
-                workspace.name, request_summary,
-            ),
-        });
-        if let Some(ref resp_json) = response_json {
-            let response_summary = summarize_response(resp_json);
-            let _ = s.ui_events.send(ServerUiEvent::Log {
-                workspace_id: Some(workspace.workspace_id.clone()),
-                level: "INFO",
-                message: format!(
-                    "POST workspace={} flow={STATELESS_FLOW_LABEL} response [{response_summary}]",
-                    workspace.name
-                ),
+            app.apply_server_ui_event(ServerUiEvent::RecordFlow {
+                workspace_id: workspace.workspace_id.clone(),
+                flow_id: STATELESS_FLOW_ID.to_string(),
+                events: vec![request_flow_event],
+                direction: FlowDirection::Backward,
             });
         }
+        app.apply_server_ui_event(ServerUiEvent::McpRequestCompleted {
+            workspace_id: workspace.workspace_id.clone(),
+            method: req.method.clone(),
+            successful,
+        });
+    }
+    let log_workspace_id = observe_workspace.then(|| workspace.workspace_id.clone());
+    let log_context = if observe_workspace {
+        workspace.name.as_str()
+    } else {
+        "Worker gateway"
+    };
+    let _ = s.ui_events.send(ServerUiEvent::Log {
+        workspace_id: log_workspace_id.clone(),
+        level: "INFO",
+        message: format!(
+            "POST workspace={log_context} flow={STATELESS_FLOW_LABEL} [{request_summary}]"
+        ),
+    });
+    if let Some(ref response_json) = response_json {
+        let response_summary = summarize_response(response_json);
+        let _ = s.ui_events.send(ServerUiEvent::Log {
+            workspace_id: log_workspace_id,
+            level: "INFO",
+            message: format!("POST workspace={log_context} flow={STATELESS_FLOW_LABEL} response [{response_summary}]"),
+        });
     }
 
     if req.id.is_none() {
         return response_with_body(StatusCode::ACCEPTED, "application/json", Body::empty());
     }
-
     let Some(response_json) = response_json else {
         return jsonrpc_error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2663,60 +2690,88 @@ async fn post_mcp_with_request_id(
             "Internal error: request did not produce a JSON-RPC response",
         );
     };
-    let response_body = response_json.to_string();
     response_with_body(
-        StatusCode::OK,
+        response_status,
         "application/json",
-        Body::from(response_body),
+        Body::from(response_json.to_string()),
     )
 }
 
-// ── GET /<slug>/mcp — pure HTTP mode (no SSE) ───────────────
+fn parse_mcp_http_message(
+    headers: &HeaderMap,
+    bytes: &[u8],
+) -> Result<(Value, crate::mcp_protocol::Protocol), Box<Response<Body>>> {
+    let body: Value = serde_json::from_slice(bytes).map_err(|error| {
+        jsonrpc_error_response(
+            StatusCode::BAD_REQUEST,
+            -32700,
+            &format!("Parse error: {error}"),
+        )
+    })?;
+    let protocol = crate::mcp_protocol::validate_http(headers, &body).map_err(|error| {
+        response_with_body(
+            StatusCode::BAD_REQUEST,
+            "application/json",
+            Body::from(error.response(&body).to_string()),
+        )
+    })?;
+    Ok((body, protocol))
+}
+
+#[cfg(test)]
+async fn post_mcp_with_request_id(
+    slug: AxumPath<String>,
+    state: State<ServerState>,
+    body_bytes: Bytes,
+    inbound_request_id: Option<String>,
+    local_ide_core: bool,
+    worker_gateway: bool,
+) -> Response<Body> {
+    post_mcp_request(
+        slug,
+        state,
+        body_bytes,
+        inbound_request_id,
+        local_ide_core,
+        worker_gateway,
+        HeaderMap::new(),
+    )
+    .await
+}
+
+// MoonDesk does not issue MCP session IDs. A client's transport close must not
+// disconnect other clients or reset workspace/browser ownership.
+fn mcp_method_not_allowed_response() -> Response<Body> {
+    let mut response = jsonrpc_error_response(
+        StatusCode::METHOD_NOT_ALLOWED,
+        -32601,
+        "MoonDesk uses stateless MCP; send requests with POST",
+    );
+    response
+        .headers_mut()
+        .insert(header::ALLOW, HeaderValue::from_static("POST"));
+    response
+}
 
 async fn get_mcp(AxumPath(slug): AxumPath<String>, State(s): State<ServerState>) -> Response<Body> {
     let Some((_workspace, _runtime, _request_lease)) = resolve_workspace(&s, &slug).await else {
         return not_found_response();
     };
-    response_with_body(
-        StatusCode::METHOD_NOT_ALLOWED,
-        "application/json",
-        Body::from(
-            r#"{"jsonrpc":"2.0","error":{"code":-32601,"message":"GET SSE stream is disabled in pure HTTP mode"}}"#,
-        ),
-    )
+    mcp_method_not_allowed_response()
 }
-
-// ── DELETE /<slug>/mcp ──────────────────────────────────────
 
 async fn delete_mcp(
     AxumPath(slug): AxumPath<String>,
     State(s): State<ServerState>,
 ) -> Response<Body> {
-    let Some((workspace, _runtime, _request_lease)) = resolve_workspace(&s, &slug).await else {
+    let Some((_workspace, _runtime, _request_lease)) = resolve_workspace(&s, &slug).await else {
         return not_found_response();
     };
-    {
-        let mut app = s.app.lock().await;
-        app.apply_server_ui_event(ServerUiEvent::SetRemoteConnected {
-            workspace_id: workspace.workspace_id.clone(),
-            connected: false,
-        });
-        app.apply_server_ui_event(ServerUiEvent::BeginFlowClose {
-            workspace_id: workspace.workspace_id.clone(),
-            flow_id: STATELESS_FLOW_ID.to_string(),
-        });
-    }
-    let _ = s.ui_events.send(ServerUiEvent::Log {
-        workspace_id: Some(workspace.workspace_id.clone()),
-        level: "INFO",
-        message: "DELETE mcp endpoint: stateless reset".to_string(),
-    });
-    response_with_body(
-        StatusCode::OK,
-        "application/json",
-        Body::from(r#"{"status":"ok"}"#),
-    )
+    mcp_method_not_allowed_response()
 }
+
+#[cfg(test)]
+mod protocol_tests;
 
 #[cfg(test)]
 mod tests {
@@ -5355,6 +5410,14 @@ mod tests {
             .and_then(|value| value.parse::<u64>().ok())
             .expect("429 response should include an integer Retry-After header");
         assert!((1..=workspaces::TOOL_INVOCATION_RATE_WINDOW.as_secs()).contains(&retry_after));
+        let limited_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(limited.into_body(), usize::MAX)
+                .await
+                .expect("read rate limit response"),
+        )
+        .expect("rate limit response JSON");
+        assert_eq!(limited_body["id"], "req-tool");
+        assert_eq!(limited_body["error"]["code"], -32000);
 
         let ping = post_mcp(
             AxumPath(slug),
@@ -6881,7 +6944,7 @@ document.getElementById('hidden-upload').addEventListener('change',event=>{docum
     }
 
     #[tokio::test]
-    async fn deleting_one_workspace_endpoint_does_not_disconnect_another() {
+    async fn stateless_delete_does_not_disconnect_any_workspace() {
         let workspace_a_root = unique_temp_path("moondesk-delete-isolation-a");
         let workspace_b_root = unique_temp_path("moondesk-delete-isolation-b");
         let config_root = unique_temp_path("moondesk-delete-isolation-config");
@@ -6930,10 +6993,11 @@ document.getElementById('hidden-upload').addEventListener('change',event=>{docum
         };
 
         let response = delete_mcp(AxumPath(slug_a), State(server_state)).await;
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(response.headers()[header::ALLOW], "POST");
         let app = app_state.lock().await;
         assert!(app.remote_connected);
-        assert!(!app.workspace_runtimes[&workspace_a_id].remote_connected());
+        assert!(app.workspace_runtimes[&workspace_a_id].remote_connected());
         assert!(app.workspace_runtimes[&workspace_b_id].remote_connected());
         drop(app);
 

@@ -779,15 +779,17 @@ pub enum ServerUiEvent {
         workspace_id: WorkspaceId,
         connected: bool,
     },
+    /// A validated request finished; connection readiness is independent of flow animation.
+    McpRequestCompleted {
+        workspace_id: WorkspaceId,
+        method: String,
+        successful: bool,
+    },
     RecordFlow {
         workspace_id: WorkspaceId,
         flow_id: String,
         events: Vec<String>,
         direction: FlowDirection,
-    },
-    BeginFlowClose {
-        workspace_id: WorkspaceId,
-        flow_id: String,
     },
     CommandStarted {
         workspace_id: WorkspaceId,
@@ -848,24 +850,16 @@ pub struct FlowBootstrapPhase {
 const FLOW_BOOTSTRAP_PHASE_1_STEPS: &[FlowBootstrapStep] = &[
     FlowBootstrapStep {
         event: "initialize",
-        label: "initialize#1",
-    },
-    FlowBootstrapStep {
-        event: "initialize",
-        label: "initialize#2",
+        label: "Handshake",
     },
     FlowBootstrapStep {
         event: "notifications/initialized",
-        label: "initialized",
-    },
-    FlowBootstrapStep {
-        event: "tools/list",
-        label: "tools/list",
+        label: "Ready",
     },
 ];
 
 pub const FLOW_BOOTSTRAP_PHASES: &[FlowBootstrapPhase] = &[FlowBootstrapPhase {
-    title: "Checking tools",
+    title: "Connecting",
     steps: FLOW_BOOTSTRAP_PHASE_1_STEPS,
 }];
 
@@ -985,6 +979,12 @@ impl ToolMode {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkspaceConnectionProgress {
+    Initialized,
+    Ready,
+}
+
 /// Shared application state across server, ngrok, and TUI.
 pub struct AppState {
     pub theme: String,
@@ -995,6 +995,7 @@ pub struct AppState {
     pub worker_mcp_slug: String,
     pub workspaces: Vec<WorkspaceConfig>,
     pub workspace_runtimes: HashMap<WorkspaceId, Arc<WorkspaceRuntime>>,
+    connection_progress: HashMap<WorkspaceId, WorkspaceConnectionProgress>,
     workspace_mutation_lock: Arc<Mutex<()>>,
     pub ngrok_domain: Option<String>,
     ngrok_authtoken: Option<String>,
@@ -1047,6 +1048,7 @@ const FLOW_STEP_FIXED_MS: u64 = FLOW_FORWARD_ANIMATION_DURATION_MS.div_ceil(FLOW
 const FLOW_TURN_TRANSITION_MS: u64 = 24;
 const FLOW_CLOSE_PRUNE_MULTIPLIER: u64 = 3;
 const FLOW_BOOTSTRAP_STATUS_CLOSE_DELAY_MS: u128 = 3_000;
+const FLOW_BOOTSTRAP_STATUS_TIMEOUT_MS: u128 = 15_000;
 
 fn short_flow_id(flow_id: &str) -> String {
     flow_id[..flow_id.len().min(8)].to_string()
@@ -1500,14 +1502,17 @@ pub fn flow_bootstrap_steps_total() -> usize {
 }
 
 fn events_start_bootstrap_status(events: &[String]) -> bool {
-    events.iter().any(|event| event == "initialize")
+    events
+        .iter()
+        .any(|event| matches!(event.as_str(), "initialize" | "server/discover"))
 }
 
 fn is_bootstrap_status_event(event: &str) -> bool {
-    FLOW_BOOTSTRAP_PHASES
-        .iter()
-        .flat_map(|phase| phase.steps)
-        .any(|step| step.event == event)
+    matches!(event, "server/discover" | "tools/list")
+        || FLOW_BOOTSTRAP_PHASES
+            .iter()
+            .flat_map(|phase| phase.steps)
+            .any(|step| step.event == event)
 }
 
 fn events_are_bootstrap_status_events(events: &[String]) -> bool {
@@ -1640,6 +1645,7 @@ impl AppState {
             worker_mcp_slug,
             workspaces: config.workspaces,
             workspace_runtimes,
+            connection_progress: HashMap::new(),
             workspace_mutation_lock: Arc::new(Mutex::new(())),
             ngrok_domain: config.ngrok_domain.clone(),
             ngrok_authtoken,
@@ -1761,7 +1767,84 @@ impl AppState {
             .map(u128::from);
     }
 
+    /// Readiness lasts for this workspace's connection, not one HTTP request.
+    pub fn workspace_connection_ready(&self, workspace_id: &WorkspaceId) -> bool {
+        self.connection_progress.get(workspace_id) == Some(&WorkspaceConnectionProgress::Ready)
+    }
+
+    fn dismiss_workspace_bootstrap(&mut self, workspace_id: &WorkspaceId) {
+        for flow in &mut self.flows {
+            if &flow.workspace_id == workspace_id {
+                flow.bootstrap_status_active = false;
+                flow.bootstrap_status_close_deadline_ms = None;
+            }
+        }
+    }
+
+    fn record_mcp_request_completed(
+        &mut self,
+        workspace_id: WorkspaceId,
+        method: &str,
+        successful: bool,
+    ) {
+        if !successful {
+            // A failed handshake must not leave an endless setup overlay.
+            if matches!(method, "initialize" | "server/discover") {
+                self.dismiss_workspace_bootstrap(&workspace_id);
+            }
+            return;
+        }
+        match method {
+            "initialize" => {
+                self.connection_progress
+                    .entry(workspace_id.clone())
+                    .or_insert(WorkspaceConnectionProgress::Initialized);
+            }
+            "notifications/initialized" => {
+                if let Some(progress) = self.connection_progress.get_mut(&workspace_id) {
+                    *progress = WorkspaceConnectionProgress::Ready;
+                }
+            }
+            // Clients may cache the catalog or use modern handshake-free discovery.
+            "server/discover" | "tools/list" | "tools/call" | "ping" => {
+                self.connection_progress
+                    .insert(workspace_id.clone(), WorkspaceConnectionProgress::Ready);
+            }
+            _ => {}
+        }
+        if self.workspace_connection_ready(&workspace_id) {
+            if let Some(runtime) = self.workspace_runtimes.get(&workspace_id) {
+                runtime.set_remote_connected(true);
+            }
+            self.recompute_remote_connection_state();
+            self.dismiss_workspace_bootstrap(&workspace_id);
+        }
+    }
+
+    fn reset_workspace_connection_progress(&mut self, workspace_id: &WorkspaceId) {
+        self.connection_progress.remove(workspace_id);
+        let flow_ids = self
+            .flows
+            .iter()
+            .filter(|flow| &flow.workspace_id == workspace_id)
+            .map(|flow| flow.flow_id.clone())
+            .collect::<Vec<_>>();
+        for flow_id in flow_ids {
+            self.begin_flow_close(&flow_id);
+        }
+    }
+
     pub fn clear_remote_connection_state(&mut self) {
+        self.connection_progress.clear();
+        self.flow_bootstrap_progress.clear();
+        let flow_ids = self
+            .flows
+            .iter()
+            .map(|flow| flow.flow_id.clone())
+            .collect::<Vec<_>>();
+        for flow_id in flow_ids {
+            self.begin_flow_close(&flow_id);
+        }
         for runtime in self.workspace_runtimes.values() {
             runtime.set_remote_connected(false);
         }
@@ -1769,6 +1852,7 @@ impl AppState {
     }
 
     fn purge_workspace_observability(&mut self, workspace_id: &WorkspaceId) {
+        self.connection_progress.remove(workspace_id);
         self.logs
             .retain(|entry| entry.workspace_id.as_ref() != Some(workspace_id));
         self.command_activities
@@ -2012,8 +2096,8 @@ impl AppState {
         let event_workspace_id = match &event {
             ServerUiEvent::IncrementRequestCount { workspace_id }
             | ServerUiEvent::SetRemoteConnected { workspace_id, .. }
+            | ServerUiEvent::McpRequestCompleted { workspace_id, .. }
             | ServerUiEvent::RecordFlow { workspace_id, .. }
-            | ServerUiEvent::BeginFlowClose { workspace_id, .. }
             | ServerUiEvent::CommandStarted { workspace_id, .. }
             | ServerUiEvent::CommandBoundToJob { workspace_id, .. }
             | ServerUiEvent::CommandUpdated { workspace_id, .. } => Some(workspace_id),
@@ -2039,8 +2123,16 @@ impl AppState {
                 if let Some(runtime) = self.workspace_runtimes.get(&workspace_id) {
                     runtime.set_remote_connected(connected);
                 }
+                if !connected {
+                    self.reset_workspace_connection_progress(&workspace_id);
+                }
                 self.recompute_remote_connection_state();
             }
+            ServerUiEvent::McpRequestCompleted {
+                workspace_id,
+                method,
+                successful,
+            } => self.record_mcp_request_completed(workspace_id, &method, successful),
             ServerUiEvent::RecordFlow {
                 workspace_id,
                 flow_id,
@@ -2049,13 +2141,6 @@ impl AppState {
             } => {
                 let flow_id = format!("{}:{flow_id}", workspace_id.as_str());
                 self.record_flow_scoped(workspace_id, &flow_id, &events, direction);
-            }
-            ServerUiEvent::BeginFlowClose {
-                workspace_id,
-                flow_id,
-            } => {
-                let flow_id = format!("{}:{flow_id}", workspace_id.as_str());
-                self.begin_flow_close(&flow_id);
             }
             ServerUiEvent::CommandStarted {
                 workspace_id,
@@ -2125,14 +2210,16 @@ impl AppState {
             .get(flow_id)
             .cloned()
             .unwrap_or_default();
-        let starts_bootstrap_status = events_start_bootstrap_status(events);
+        let ready = self.workspace_connection_ready(&workspace_id);
+        let starts_bootstrap_status =
+            !ready && direction == FlowDirection::Forward && events_start_bootstrap_status(events);
         let only_bootstrap_status_events = events_are_bootstrap_status_events(events);
 
         if let Some(idx) = self.flows.iter().position(|flow| flow.flow_id == flow_id) {
             let mut flow = self.flows.remove(idx);
             if starts_bootstrap_status {
                 flow.bootstrap_status_active = true;
-            } else if flow.bootstrap_status_active && !only_bootstrap_status_events {
+            } else if flow.bootstrap_status_active && (ready || !only_bootstrap_status_events) {
                 flow.bootstrap_status_active = false;
                 flow.bootstrap_status_close_deadline_ms = None;
             }
@@ -2155,7 +2242,15 @@ impl AppState {
                 .insert(flow_id.to_string(), bootstrap);
             flow.closing_started_ms = None;
             flow.closing_step_ms = 0;
-            flow.bootstrap_status_close_deadline_ms = None;
+            let bootstrap_incomplete = flow.bootstrap_completed_steps
+                < flow_bootstrap_steps_total()
+                || !flow.bootstrap_pending_steps.is_empty();
+            if flow.bootstrap_status_active && bootstrap_incomplete {
+                flow.bootstrap_status_close_deadline_ms
+                    .get_or_insert(now_ms + FLOW_BOOTSTRAP_STATUS_TIMEOUT_MS);
+            } else {
+                flow.bootstrap_status_close_deadline_ms = None;
+            }
             flow.last_direction = direction;
             enqueue_flow_segment(&mut flow.anim_queue, direction, now_ms, step_ms);
             self.flows.insert(0, flow);
@@ -2176,7 +2271,8 @@ impl AppState {
                 bootstrap_status_active: starts_bootstrap_status,
                 bootstrap_completed_steps: bootstrap.completed_steps,
                 bootstrap_pending_steps: bootstrap.pending_steps.clone(),
-                bootstrap_status_close_deadline_ms: None,
+                bootstrap_status_close_deadline_ms: starts_bootstrap_status
+                    .then_some(now_ms + FLOW_BOOTSTRAP_STATUS_TIMEOUT_MS),
                 anim_queue: VecDeque::new(),
                 last_direction: direction,
                 closing_started_ms: None,
@@ -2211,6 +2307,8 @@ impl AppState {
                 .map(|seg| seg.step_ms.max(1))
                 .unwrap_or_else(derive_flow_step_ms);
             flow.anim_queue.clear();
+            flow.bootstrap_completed_steps = 0;
+            flow.bootstrap_pending_steps.clear();
             flow.bootstrap_status_active = false;
             flow.bootstrap_status_close_deadline_ms = None;
         }
@@ -2245,7 +2343,13 @@ impl AppState {
                     flow.bootstrap_status_close_deadline_ms = None;
                 }
             } else {
-                flow.bootstrap_status_close_deadline_ms = None;
+                let deadline = flow
+                    .bootstrap_status_close_deadline_ms
+                    .get_or_insert(now_ms + FLOW_BOOTSTRAP_STATUS_TIMEOUT_MS);
+                if now_ms >= *deadline {
+                    flow.bootstrap_status_active = false;
+                    flow.bootstrap_status_close_deadline_ms = None;
+                }
             }
         }
         self.flows.retain(|flow| {
@@ -3951,70 +4055,155 @@ toolMode = "multiTools"
         let _ = std::fs::remove_dir_all(workspace);
     }
 
-    #[test]
-    fn record_flow_bootstrap_tracks_tool_discovery_sequence() {
-        let (mut app, workspace, config_path) = test_app("moondesk-flow-bootstrap-tools");
-
-        let sequence = [
-            // Phase 1: Checking tools
-            ("initialize", FlowDirection::Forward),
-            ("initialize", FlowDirection::Backward),
-            ("initialize", FlowDirection::Forward),
-            ("initialize", FlowDirection::Backward),
-            ("notifications/initialized", FlowDirection::Forward),
-            ("tools/list", FlowDirection::Forward),
-            ("tools/list", FlowDirection::Backward),
-        ];
-
-        for (event, direction) in sequence {
-            app.record_flow("stateless", &[event.to_string()], direction);
+    fn complete_mcp_request(
+        app: &mut AppState,
+        workspace_id: &WorkspaceId,
+        method: &str,
+        successful: bool,
+    ) {
+        app.apply_server_ui_event(ServerUiEvent::RecordFlow {
+            workspace_id: workspace_id.clone(),
+            flow_id: "stateless".into(),
+            events: vec![method.into()],
+            direction: FlowDirection::Forward,
+        });
+        if !method.starts_with("notifications/") {
+            app.apply_server_ui_event(ServerUiEvent::RecordFlow {
+                workspace_id: workspace_id.clone(),
+                flow_id: "stateless".into(),
+                events: vec![method.into()],
+                direction: FlowDirection::Backward,
+            });
         }
+        app.apply_server_ui_event(ServerUiEvent::McpRequestCompleted {
+            workspace_id: workspace_id.clone(),
+            method: method.into(),
+            successful,
+        });
+    }
 
-        let flow = app.flows.first().expect("missing flow");
-        assert!(flow.bootstrap_status_active);
-        let phase_step_counts: Vec<usize> = FLOW_BOOTSTRAP_PHASES
-            .iter()
-            .map(|phase| phase.steps.len())
-            .collect();
-        assert_eq!(phase_step_counts, vec![4]);
-        assert_eq!(flow_bootstrap_steps_total(), 4);
-        assert_eq!(flow.bootstrap_completed_steps, flow_bootstrap_steps_total());
-        assert!(flow.bootstrap_pending_steps.is_empty());
-
+    #[test]
+    fn one_legacy_handshake_establishes_readiness_without_a_tool_list() {
+        let (mut app, workspace, config_path) = test_app("moondesk-single-handshake");
+        let id = app.workspaces[0].id.clone();
+        complete_mcp_request(&mut app, &id, "initialize", true);
+        assert!(!app.workspace_connection_ready(&id));
+        assert!(app.flows[0].bootstrap_status_active);
+        assert_eq!(app.flows[0].bootstrap_completed_steps, 1);
+        complete_mcp_request(&mut app, &id, "notifications/initialized", true);
+        assert!(app.workspace_connection_ready(&id));
+        assert!(!app.flows[0].bootstrap_status_active);
+        assert_eq!(
+            app.flows[0].bootstrap_completed_steps,
+            flow_bootstrap_steps_total()
+        );
+        // A new HTTP request is not a new user connection, even when the client
+        // repeats its handshake before every tool invocation.
+        for _ in 0..5 {
+            app.apply_server_ui_event(ServerUiEvent::RecordFlow {
+                workspace_id: id.clone(),
+                flow_id: "stateless".into(),
+                events: vec!["initialize".into()],
+                direction: FlowDirection::Forward,
+            });
+            assert!(!app.flows[0].bootstrap_status_active);
+            complete_mcp_request(&mut app, &id, "initialize", true);
+            complete_mcp_request(&mut app, &id, "notifications/initialized", true);
+            assert!(app.workspace_connection_ready(&id));
+            assert!(!app.flows[0].bootstrap_status_active);
+        }
         let _ = std::fs::remove_file(config_path);
         let _ = std::fs::remove_dir_all(workspace);
     }
 
     #[test]
-    fn record_flow_bootstrap_ignores_optional_reinitialize_after_tool_discovery() {
-        let (mut app, workspace, config_path) = test_app("moondesk-flow-bootstrap-reinitialize");
-
-        let sequence = [
-            ("initialize", FlowDirection::Forward),
-            ("initialize", FlowDirection::Backward),
-            ("initialize", FlowDirection::Forward),
-            ("initialize", FlowDirection::Backward),
-            ("notifications/initialized", FlowDirection::Forward),
-            ("tools/list", FlowDirection::Forward),
-            ("tools/list", FlowDirection::Backward),
-            ("server/discover", FlowDirection::Forward),
-            ("server/discover", FlowDirection::Backward),
-            ("initialize", FlowDirection::Forward),
-            ("initialize", FlowDirection::Backward),
-            ("initialize", FlowDirection::Forward),
-            ("initialize", FlowDirection::Backward),
-            ("notifications/initialized", FlowDirection::Forward),
-        ];
-
-        for (event, direction) in sequence {
-            app.record_flow("stateless", &[event.to_string()], direction);
+    fn successful_cached_or_handshake_free_requests_establish_readiness() {
+        for method in ["tools/list", "tools/call", "server/discover", "ping"] {
+            let (mut app, workspace, config_path) = test_app("moondesk-request-ready");
+            let id = app.workspaces[0].id.clone();
+            complete_mcp_request(&mut app, &id, "initialize", false);
+            assert!(!app.workspace_connection_ready(&id));
+            assert!(!app.flows[0].bootstrap_status_active);
+            complete_mcp_request(&mut app, &id, method, false);
+            assert!(!app.workspace_connection_ready(&id));
+            complete_mcp_request(&mut app, &id, method, true);
+            assert!(app.workspace_connection_ready(&id));
+            assert!(!app.flows[0].bootstrap_status_active);
+            complete_mcp_request(&mut app, &id, "initialize", false);
+            assert!(
+                app.workspace_connection_ready(&id),
+                "later errors do not erase an established connection"
+            );
+            assert!(!app.flows[0].bootstrap_status_active);
+            let _ = std::fs::remove_file(config_path);
+            let _ = std::fs::remove_dir_all(workspace);
         }
+    }
 
-        let flow = app.flows.first().expect("missing flow");
-        assert!(flow.bootstrap_status_active);
-        assert_eq!(flow.bootstrap_completed_steps, 4);
-        assert!(flow.bootstrap_pending_steps.is_empty());
+    #[test]
+    fn connection_readiness_and_resets_are_workspace_scoped() {
+        let (mut app, workspace, config_path) = test_app("moondesk-readiness-a");
+        let (other, other_workspace, other_config_path) = test_app("moondesk-readiness-b");
+        let first = app.workspaces[0].id.clone();
+        let second = other.workspaces[0].id.clone();
+        app.workspaces.push(other.workspaces[0].clone());
+        app.workspace_runtimes
+            .insert(second.clone(), Arc::new(WorkspaceRuntime::default()));
+        complete_mcp_request(&mut app, &first, "initialize", true);
+        complete_mcp_request(&mut app, &second, "tools/call", true);
+        assert!(!app.workspace_connection_ready(&first));
+        assert!(app.workspace_connection_ready(&second));
+        assert!(
+            app.flows
+                .iter()
+                .any(|flow| flow.workspace_id == first && flow.bootstrap_status_active)
+        );
+        complete_mcp_request(&mut app, &first, "notifications/initialized", true);
+        app.apply_server_ui_event(ServerUiEvent::SetRemoteConnected {
+            workspace_id: first.clone(),
+            connected: false,
+        });
+        assert!(!app.workspace_connection_ready(&first));
+        assert!(app.workspace_connection_ready(&second));
+        complete_mcp_request(&mut app, &first, "initialize", true);
+        assert_eq!(
+            app.flows[0].bootstrap_completed_steps, 1,
+            "a real disconnect clears the old handshake transcript"
+        );
+        assert!(!app.workspace_connection_ready(&first));
+        complete_mcp_request(&mut app, &first, "notifications/initialized", true);
+        assert!(app.workspace_connection_ready(&first));
+        app.purge_workspace_observability(&second);
+        assert!(!app.workspace_connection_ready(&second));
+        complete_mcp_request(&mut app, &first, "tools/list", true);
+        complete_mcp_request(&mut app, &second, "tools/list", true);
+        app.clear_remote_connection_state();
+        assert!(!app.workspace_connection_ready(&first));
+        assert!(!app.workspace_connection_ready(&second));
+        assert!(app.flows.iter().all(|flow| !flow.bootstrap_status_active));
+        for path in [config_path, other_config_path] {
+            let _ = std::fs::remove_file(path);
+        }
+        for path in [workspace, other_workspace] {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
 
+    #[test]
+    fn abandoned_setup_overlay_expires_without_timing_out_connection_readiness() {
+        let (mut app, workspace, config_path) = test_app("moondesk-setup-timeout");
+        let id = app.workspaces[0].id.clone();
+        complete_mcp_request(&mut app, &id, "initialize", true);
+        assert!(app.flows[0].bootstrap_status_close_deadline_ms.is_some());
+        app.flows[0].bootstrap_status_close_deadline_ms = Some(now_unix_millis().saturating_sub(1));
+        app.prune_closed_flows();
+        assert!(!app.flows[0].bootstrap_status_active);
+        assert!(!app.workspace_connection_ready(&id));
+        complete_mcp_request(&mut app, &id, "tools/call", true);
+        app.last_remote_activity_ms = Some(0);
+        app.prune_closed_flows();
+        assert!(app.workspace_connection_ready(&id));
+        assert!(!app.flows[0].bootstrap_status_active);
         let _ = std::fs::remove_file(config_path);
         let _ = std::fs::remove_dir_all(workspace);
     }

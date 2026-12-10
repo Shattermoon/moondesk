@@ -4437,10 +4437,151 @@ mod tests {
         let _ = std::fs::remove_dir_all(root_b);
     }
 
-    #[cfg(windows)]
     #[tokio::test]
-    #[ignore = "serialized Windows owned browser lifecycle smoke"]
-    async fn windows_owned_browser_runtime_is_lazy_and_recovers_after_child_exit() {
+    #[ignore = "serialized native browser keyboard and rendered-pixel smoke"]
+    async fn owned_browser_keyboard_input_and_native_shortcuts_work() {
+        async fn invoke(
+            runtime: &BrowserRuntime,
+            workspace: &str,
+            command: &str,
+            arguments: Value,
+        ) -> BrowserCommandOutput {
+            let args =
+                crate::browser_contract::browser_structured_arguments_to_cli(command, &arguments)
+                    .expect("valid browser smoke arguments");
+            let output = runtime
+                .run(workspace, command, &args, DEFAULT_BROWSER_COMMAND_TIMEOUT)
+                .await
+                .unwrap_or_else(|error| panic!("{command} failed: {error}"));
+            assert!(output.success(), "{command} failed: {output:?}");
+            output
+        }
+
+        let workspace = std::env::temp_dir().join(format!(
+            "moondesk-browser-input-日本語-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&workspace).expect("create Unicode browser workspace");
+        let workspace_str = workspace.to_string_lossy().into_owned();
+        let runtime = BrowserRuntime::standalone();
+        let fixture = "<!doctype html><meta charset=utf-8><title>Keyboard parity</title><textarea id=editor>seed</textarea><script>const editor=document.getElementById('editor');editor.focus();editor.setSelectionRange(4,4);window.inputEvents=[];editor.addEventListener('input',()=>inputEvents.push(editor.value));</script>";
+        let url = format!(
+            "data:text/html;base64,{}",
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, fixture)
+        );
+        invoke(
+            &runtime,
+            &workspace_str,
+            "new_page",
+            serde_json::json!({ "url": url }),
+        )
+        .await;
+        for key in ["a", "B", "Shift+a", "Enter"] {
+            invoke(
+                &runtime,
+                &workspace_str,
+                "press_key",
+                serde_json::json!({ "key": key }),
+            )
+            .await;
+        }
+        let typed = invoke(
+            &runtime,
+            &workspace_str,
+            "evaluate_script",
+            serde_json::json!({ "function": "() => document.getElementById('editor').value === 'seedaBA\\n' && inputEvents.length === 4 ? 'INPUT_OK' : JSON.stringify({value:editor.value,events:inputEvents})" }),
+        ).await;
+        assert!(
+            typed.stdout.contains("INPUT_OK"),
+            "text or Enter input was lost: {typed:?}"
+        );
+
+        invoke(
+            &runtime,
+            &workspace_str,
+            "type_text",
+            serde_json::json!({ "text": "λ🙂" }),
+        )
+        .await;
+        let select_all = if cfg!(target_os = "macos") {
+            "Meta+a"
+        } else {
+            "Control+a"
+        };
+        invoke(
+            &runtime,
+            &workspace_str,
+            "press_key",
+            serde_json::json!({ "key": select_all }),
+        )
+        .await;
+        let selected = invoke(
+            &runtime,
+            &workspace_str,
+            "evaluate_script",
+            serde_json::json!({ "function": "() => editor.selectionStart === 0 && editor.selectionEnd === editor.value.length ? 'SELECTION_OK' : JSON.stringify({start:editor.selectionStart,end:editor.selectionEnd,value:editor.value})" }),
+        ).await;
+        assert!(
+            selected.stdout.contains("SELECTION_OK"),
+            "native select-all failed: {selected:?}"
+        );
+        invoke(
+            &runtime,
+            &workspace_str,
+            "press_key",
+            serde_json::json!({ "key": "Backspace" }),
+        )
+        .await;
+        invoke(
+            &runtime,
+            &workspace_str,
+            "type_text",
+            serde_json::json!({ "text": "cross platform", "submitKey": "Enter" }),
+        )
+        .await;
+        let submitted = invoke(
+            &runtime,
+            &workspace_str,
+            "evaluate_script",
+            serde_json::json!({ "function": "() => editor.value === 'cross platform\\n' ? 'SUBMIT_OK' : JSON.stringify(editor.value)" }),
+        ).await;
+        assert!(
+            submitted.stdout.contains("SUBMIT_OK"),
+            "type_text submit lost Enter: {submitted:?}"
+        );
+        invoke(
+            &runtime,
+            &workspace_str,
+            "resize_page",
+            serde_json::json!({ "width": 640, "height": 480 }),
+        )
+        .await;
+        invoke(
+            &runtime,
+            &workspace_str,
+            "take_screenshot",
+            serde_json::json!({ "format": "png", "filePath": "keyboard-parity.png" }),
+        )
+        .await;
+        let png =
+            std::fs::read(workspace.join("keyboard-parity.png")).expect("read rendered screenshot");
+        assert!(png.len() > 24, "screenshot must contain a PNG header");
+        assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        assert_eq!(
+            u32::from_be_bytes(png[16..20].try_into().expect("PNG width")),
+            640
+        );
+        assert_eq!(
+            u32::from_be_bytes(png[20..24].try_into().expect("PNG height")),
+            480
+        );
+        runtime.stop().await;
+        let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    #[tokio::test]
+    #[ignore = "serialized native owned browser lifecycle smoke"]
+    async fn owned_browser_runtime_is_lazy_and_recovers_after_child_exit() {
         let workspace = std::env::temp_dir().join(format!(
             "moondesk-owned-browser-lifecycle-{}",
             uuid::Uuid::new_v4()

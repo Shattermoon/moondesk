@@ -500,6 +500,12 @@ Use read-only mode when mutation is unnecessary. For untrusted code, use a VM or
 > [!CAUTION]
 > Never share a workspace MCP URL. Treat it as a credential: anyone who can use it may be able to invoke the tools you exposed.
 
+## Connection status
+
+Each workspace shows **READY** after a successful connection handshake or tool exchange. Routine requests and a client's repeated initialization do not reopen the setup screen, and an idle ready workspace stays ready. The initial setup display expires if a client never finishes connecting; the main dashboard remains available while other workspaces connect. Restarting the host or explicitly resetting a workspace clears its connection status.
+
+MoonDesk accepts both legacy MCP clients and clients using the `2026-07-28` per-request protocol, including `server/discover`. Connections share a stateless HTTP endpoint, so one client's close request cannot disconnect another client's work.
+
 ## Reference
 
 <details>
@@ -542,6 +548,7 @@ Workspace `AGENTS.md` instructions take priority.
 - When upgrading from older MoonDesk versions, a tab still using the legacy `MoonDesk` Terminal.app profile is restored to your Terminal default settings. This best-effort migration has a bounded timeout so an unresponsive Terminal or Automation prompt cannot indefinitely block startup.
 - Text clipping and expanded command wrapping preserve Unicode grapheme clusters and terminal-cell widths, including CJK text, emoji, and decomposed accents.
 - Set `MOONDESK_SKIP_MACOS_TERMINAL_PROFILE=1` only if you want to skip that legacy-profile migration.
+- On macOS and Linux, `SIGTERM` and `SIGHUP` trigger normal terminal restoration and cleanup of MoonDesk-owned processes. The npm launcher waits for that cleanup. Interactive Ctrl+C keeps its confirmation flow.
 
 </details>
 
@@ -565,7 +572,7 @@ Do not disable antivirus protection or exclude the entire MoonDesk directory jus
 | TUI | Ratatui |
 | Tunnel | ngrok |
 | MCP server | Custom implementation |
-| MCP protocol | `2025-11-25` |
+| MCP protocol | `2026-07-28` plus legacy `2025-11-25`, `2025-06-18`, and `2025-03-26` |
 | Browser runtime | MoonDesk-managed Chrome for Testing + native Rust CDP |
 | Distribution | npm + verified native binaries |
 

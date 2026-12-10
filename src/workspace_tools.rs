@@ -191,6 +191,7 @@ struct ResolvedSearchTextOptions<'a> {
     no_ignore: bool,
 }
 
+#[derive(Debug)]
 enum SearchBackendError {
     Unavailable,
     Failed(String),
@@ -651,17 +652,153 @@ pub fn search_text(
     )
 }
 
-fn command_available(program: &str) -> bool {
-    match ProcessCommand::new(program)
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-    {
-        Ok(_) => true,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(_) => false,
+const SEARCH_PROGRAM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[derive(Debug)]
+struct SearchProgramOutput {
+    status: std::process::ExitStatus,
+    stderr: Vec<u8>,
+}
+
+fn run_search_program(
+    command: ProcessCommand,
+    deadline: std::time::Duration,
+    mut on_line: impl FnMut(String, bool, bool) -> Result<bool, SearchBackendError> + Send,
+) -> Result<SearchProgramOutput, SearchBackendError> {
+    // The public search API is synchronous. A scoped worker keeps its borrowed
+    // streaming callback valid without nesting a runtime on an async caller.
+    std::thread::scope(|scope| {
+        scope
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|error| SearchBackendError::Failed(error.to_string()))?;
+                runtime.block_on(async {
+                    let mut child = crate::process_runner::spawn_owned_program(
+                        tokio::process::Command::from(command),
+                    )
+                    .map_err(|error| {
+                        if error.kind() == std::io::ErrorKind::NotFound {
+                            SearchBackendError::Unavailable
+                        } else {
+                            SearchBackendError::Failed(error.to_string())
+                        }
+                    })?;
+                    drop(child.take_stdin());
+                    let stdout = child.take_stdout().ok_or_else(|| {
+                        SearchBackendError::Failed("Search stdout unavailable".into())
+                    })?;
+                    let stderr = child.take_stderr().ok_or_else(|| {
+                        SearchBackendError::Failed("Search stderr unavailable".into())
+                    })?;
+                    let result = tokio::time::timeout(deadline, async {
+                        let consume_stdout = async {
+                            let mut reader = tokio::io::BufReader::new(stdout);
+                            while let Some((line, binary, truncated)) =
+                                read_bounded_search_line_async(&mut reader)
+                                    .await
+                                    .map_err(SearchBackendError::Failed)?
+                            {
+                                if !on_line(line, binary, truncated)? {
+                                    child.terminate_tree().await;
+                                    break;
+                                }
+                            }
+                            child
+                                .wait()
+                                .await
+                                .map_err(|error| SearchBackendError::Failed(error.to_string()))
+                        };
+                        let consume_stderr = async {
+                            crate::process_runner::read_program_output(
+                                stderr,
+                                crate::process_runner::ProgramOutputLimit::Truncate(
+                                    MAX_SEARCH_RESPONSE_BYTES,
+                                ),
+                            )
+                            .await
+                            .map(|(bytes, _)| bytes)
+                            .map_err(|error| SearchBackendError::Failed(error.to_string()))
+                        };
+                        let (status, stderr) = tokio::try_join!(consume_stdout, consume_stderr)?;
+                        Ok(SearchProgramOutput { status, stderr })
+                    })
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(SearchBackendError::Failed(
+                            "Search process timed out".into(),
+                        ))
+                    });
+                    if result.is_err() {
+                        crate::process_runner::terminate_owned_program(&mut child)
+                            .await
+                            .map_err(|error| SearchBackendError::Failed(error.to_string()))?;
+                    } else {
+                        child.disarm().await;
+                    }
+                    result
+                })
+            })
+            .join()
+            .map_err(|_| SearchBackendError::Failed("Search process worker failed".into()))?
+    })
+}
+
+async fn read_bounded_search_line_async<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> Result<Option<(String, bool, bool)>, String> {
+    use tokio::io::AsyncBufReadExt as _;
+    let mut kept = Vec::with_capacity(MAX_SEARCH_LINE_BYTES);
+    let mut saw_any = false;
+    let mut binary = false;
+    let mut scan_truncated = false;
+    loop {
+        let available = reader.fill_buf().await.map_err(|error| error.to_string())?;
+        if available.is_empty() {
+            break;
+        }
+        saw_any = true;
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let consume_len = newline.map_or(available.len(), |index| index + 1);
+        let chunk = &available[..consume_len];
+        binary |= chunk.contains(&0);
+        let content = if newline.is_some() {
+            &chunk[..chunk.len().saturating_sub(1)]
+        } else {
+            chunk
+        };
+        let remaining = MAX_SEARCH_SCAN_LINE_BYTES.saturating_sub(kept.len());
+        let copy_len = remaining.min(content.len());
+        kept.extend_from_slice(&content[..copy_len]);
+        scan_truncated |= copy_len < content.len();
+        reader.consume(consume_len);
+        if newline.is_some() {
+            break;
+        }
     }
+    if !saw_any {
+        return Ok(None);
+    }
+    if kept.last() == Some(&b'\r') {
+        kept.pop();
+    }
+    Ok(Some((
+        String::from_utf8_lossy(&kept).into_owned(),
+        binary,
+        scan_truncated,
+    )))
+}
+
+fn command_available(program: &str) -> bool {
+    let mut command = ProcessCommand::new(program);
+    command.arg("--version");
+    crate::process_runner::capture_owned_program_blocking(
+        command,
+        std::time::Duration::from_secs(5),
+        crate::process_runner::ProgramOutputLimit::Truncate(0),
+    )
+    .is_ok()
 }
 
 fn search_text_rg(
@@ -719,63 +856,47 @@ fn search_text_rg(
     command.arg("--regexp").arg(options.pattern).arg(start);
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
 
-    let mut child = command.spawn().map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            SearchBackendError::Unavailable
-        } else {
-            SearchBackendError::Failed(e.to_string())
-        }
-    })?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| SearchBackendError::Failed("Failed to capture ripgrep stdout".into()))?;
-    let mut reader = BufReader::new(stdout);
     let mut results: Vec<SearchTextEntry> = Vec::new();
     let mut returned_matches = 0_usize;
     let mut truncated = false;
     let mut killed_early = false;
     let mut oversized_record_seen = false;
-
-    while let Some((line, _, scan_truncated)) =
-        read_bounded_search_line(&mut reader).map_err(SearchBackendError::Failed)?
-    {
-        if scan_truncated {
-            oversized_record_seen = true;
-            truncated = true;
-            continue;
-        }
-        let event: Value = serde_json::from_str(line.trim_end()).map_err(|e| {
-            SearchBackendError::Failed(format!("Failed to parse ripgrep JSON output: {e}"))
-        })?;
-        let event_type = event.get("type").and_then(Value::as_str);
-        match event_type {
-            Some("match") => {
-                if returned_matches >= options.max_matches {
-                    truncated = true;
-                    killed_early = true;
-                    let _ = child.kill();
-                    break;
+    let output = run_search_program(
+        command,
+        SEARCH_PROGRAM_TIMEOUT,
+        |line, _, scan_truncated| {
+            if scan_truncated {
+                oversized_record_seen = true;
+                truncated = true;
+                return Ok(true);
+            }
+            let event: Value = serde_json::from_str(line.trim_end()).map_err(|error| {
+                SearchBackendError::Failed(format!("Failed to parse ripgrep JSON output: {error}"))
+            })?;
+            match event.get("type").and_then(Value::as_str) {
+                Some("match") => {
+                    if returned_matches >= options.max_matches {
+                        truncated = true;
+                        killed_early = true;
+                        return Ok(false);
+                    }
+                    results.push(
+                        parse_rg_search_entry(root, &event, false)
+                            .map_err(SearchBackendError::Failed)?,
+                    );
+                    returned_matches += 1;
                 }
-                results.push(
-                    parse_rg_search_entry(root, &event, false)
-                        .map_err(SearchBackendError::Failed)?,
-                );
-                returned_matches += 1;
+                Some("context") if include_context => {
+                    results.push(
+                        parse_rg_search_entry(root, &event, true)
+                            .map_err(SearchBackendError::Failed)?,
+                    );
+                }
+                _ => {}
             }
-            Some("context") if include_context => {
-                results.push(
-                    parse_rg_search_entry(root, &event, true)
-                        .map_err(SearchBackendError::Failed)?,
-                );
-            }
-            _ => {}
-        }
-    }
-
-    let output = child
-        .wait_with_output()
-        .map_err(|e| SearchBackendError::Failed(e.to_string()))?;
+            Ok(true)
+        },
+    )?;
     let status_code = output.status.code().unwrap_or(2);
     if !killed_early && status_code != 0 && status_code != 1 {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -804,23 +925,6 @@ fn search_text_rg(
     })
 }
 
-fn drain_reader_bounded<R: Read>(mut reader: R, max_bytes: usize) -> Result<Vec<u8>, String> {
-    let mut retained = Vec::with_capacity(max_bytes.min(8 * 1024));
-    let mut buffer = [0_u8; 8 * 1024];
-    loop {
-        let read = reader
-            .read(&mut buffer)
-            .map_err(|error| error.to_string())?;
-        if read == 0 {
-            break;
-        }
-        let remaining = max_bytes.saturating_sub(retained.len());
-        let keep = remaining.min(read);
-        retained.extend_from_slice(&buffer[..keep]);
-    }
-    Ok(retained)
-}
-
 fn search_text_grep(
     root: &Path,
     start: &Path,
@@ -832,6 +936,7 @@ fn search_text_grep(
     let mut returned_matches = 0_usize;
     let mut truncated = false;
     let mut bounded_long_line_seen = false;
+    let deadline = std::time::Instant::now() + SEARCH_PROGRAM_TIMEOUT;
 
     for file in files.iter() {
         let remaining_matches = options.max_matches.saturating_sub(returned_matches);
@@ -868,61 +973,38 @@ fn search_text_grep(
         command.arg("--").arg(options.pattern).arg(file);
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
 
-        let mut child = command.spawn().map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                SearchBackendError::Unavailable
-            } else {
-                SearchBackendError::Failed(error.to_string())
-            }
-        })?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| SearchBackendError::Failed("Failed to capture grep stdout".into()))?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| SearchBackendError::Failed("Failed to capture grep stderr".into()))?;
-        let stderr_task =
-            std::thread::spawn(move || drain_reader_bounded(stderr, MAX_SEARCH_RESPONSE_BYTES));
-
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(SearchBackendError::Failed("grep search timed out".into()));
+        }
         let mut file_matches = 0_usize;
-        let mut reader = BufReader::new(stdout);
-        while let Some((line, _, scan_truncated)) =
-            read_bounded_search_line(&mut reader).map_err(SearchBackendError::Failed)?
-        {
+        let output = run_search_program(command, remaining, |line, _, scan_truncated| {
             bounded_long_line_seen |= scan_truncated;
             if line == "--" {
-                continue;
+                return Ok(true);
             }
             let Some(entry) = parse_grep_search_entry(root, file, &line) else {
-                continue;
+                return Ok(true);
             };
             if !entry.is_context {
                 if returned_matches >= options.max_matches {
                     truncated = true;
-                    let _ = child.kill();
-                    break;
+                    return Ok(false);
                 }
                 if options
                     .max_matches_per_file
-                    .is_some_and(|max_per_file| file_matches >= max_per_file)
+                    .is_some_and(|limit| file_matches >= limit)
                 {
-                    continue;
+                    return Ok(true);
                 }
                 file_matches = file_matches.saturating_add(1);
                 returned_matches = returned_matches.saturating_add(1);
             }
             results.push(entry);
-        }
-
-        let status = child
-            .wait()
-            .map_err(|error| SearchBackendError::Failed(error.to_string()))?;
-        let stderr = stderr_task
-            .join()
-            .map_err(|_| SearchBackendError::Failed("grep stderr reader panicked".into()))?
-            .map_err(SearchBackendError::Failed)?;
+            Ok(true)
+        })?;
+        let status = output.status;
+        let stderr = output.stderr;
         let status_code = status.code().unwrap_or(2);
         if !truncated && status_code != 0 && status_code != 1 {
             let stderr = String::from_utf8_lossy(&stderr);
@@ -1334,6 +1416,28 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn move_with_rename(
+    src: &Path,
+    dst: &Path,
+    rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), String> {
+    match rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
+            let meta = fs::symlink_metadata(src).map_err(|error| error.to_string())?;
+            if meta.file_type().is_dir() {
+                copy_dir_recursive(src, dst)?;
+                fs::remove_dir_all(src).map_err(|error| error.to_string())?;
+            } else {
+                copy_file(src, dst)?;
+                fs::remove_file(src).map_err(|error| error.to_string())?;
+            }
+            Ok(())
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 pub fn move_path(
     workspace_root: &str,
     from: &str,
@@ -1388,24 +1492,7 @@ pub fn move_path(
         }
     }
 
-    match fs::rename(&src, &dst) {
-        Ok(_) => {}
-        Err(e) => {
-            // Cross-device rename fallback.
-            if e.raw_os_error() == Some(18) {
-                let meta = fs::symlink_metadata(&src).map_err(|err| err.to_string())?;
-                if meta.file_type().is_dir() {
-                    copy_dir_recursive(&src, &dst)?;
-                    fs::remove_dir_all(&src).map_err(|err| err.to_string())?;
-                } else {
-                    copy_file(&src, &dst)?;
-                    fs::remove_file(&src).map_err(|err| err.to_string())?;
-                }
-            } else {
-                return Err(e.to_string());
-            }
-        }
-    }
+    move_with_rename(&src, &dst, |from, to| fs::rename(from, to))?;
 
     Ok(format!(
         "moved {} -> {}",
@@ -1476,6 +1563,86 @@ mod tests {
         ))
     }
 
+    fn synthetic_search_command(script: &str) -> ProcessCommand {
+        #[cfg(windows)]
+        {
+            let mut command = ProcessCommand::new("powershell.exe");
+            command.args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                script,
+            ]);
+            command
+        }
+        #[cfg(not(windows))]
+        {
+            let mut command = ProcessCommand::new("/bin/sh");
+            command.args(["-c", script]);
+            command
+        }
+    }
+
+    #[test]
+    fn search_stream_drains_large_stderr_before_stdout_eof() {
+        #[cfg(windows)]
+        let script = "[Console]::Error.Write(('x' * 262144)); [Console]::WriteLine('ready')";
+        #[cfg(not(windows))]
+        let script = "head -c 262144 /dev/zero >&2; printf 'ready\\n'";
+        let mut lines = Vec::new();
+        let output = run_search_program(
+            synthetic_search_command(script),
+            std::time::Duration::from_secs(10),
+            |line, _, _| {
+                lines.push(line);
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert!(output.status.success());
+        assert_eq!(lines, vec!["ready"]);
+        assert_eq!(output.stderr.len(), MAX_SEARCH_RESPONSE_BYTES);
+    }
+
+    #[test]
+    fn search_stream_stops_owned_process_at_callback_limit() {
+        #[cfg(windows)]
+        let script = "[Console]::WriteLine('first'); [Console]::WriteLine('second'); Start-Sleep -Seconds 30";
+        #[cfg(not(windows))]
+        let script = "printf 'first\\nsecond\\n'; sleep 30";
+        let mut lines = Vec::new();
+        let started = std::time::Instant::now();
+        let output = run_search_program(
+            synthetic_search_command(script),
+            std::time::Duration::from_secs(10),
+            |line, _, _| {
+                lines.push(line);
+                Ok(false)
+            },
+        )
+        .unwrap();
+        assert_eq!(lines, vec!["first"]);
+        assert!(!output.status.success());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn search_stream_deadline_covers_inherited_pipes() {
+        let started = std::time::Instant::now();
+        let error = run_search_program(
+            synthetic_search_command("sleep 30 & exit 0"),
+            std::time::Duration::from_millis(100),
+            |_, _, _| Ok(true),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, SearchBackendError::Failed(message) if message.contains("timed out"))
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    }
+
     #[test]
     fn delete_path_refuses_workspace_root() {
         let workspace_root = test_workspace("delete-root-guard");
@@ -1489,6 +1656,33 @@ mod tests {
         assert!(workspace_root.join("sentinel.txt").exists());
 
         let _ = fs::remove_dir_all(workspace_root);
+    }
+
+    #[test]
+    fn cross_volume_move_copies_contents_before_removing_source() {
+        let root = test_workspace("cross-volume-move");
+        fs::create_dir_all(root.join("source-dir")).unwrap();
+        fs::write(root.join("source-file"), b"file payload").unwrap();
+        fs::write(root.join("source-dir/nested"), b"directory payload").unwrap();
+        #[cfg(windows)]
+        let native_error = 17; // ERROR_NOT_SAME_DEVICE
+        #[cfg(unix)]
+        let native_error = libc::EXDEV;
+        #[cfg(not(any(windows, unix)))]
+        let native_error = 18;
+        for (source, destination) in [("source-file", "dest-file"), ("source-dir", "dest-dir")] {
+            move_with_rename(&root.join(source), &root.join(destination), |_, _| {
+                Err(std::io::Error::from_raw_os_error(native_error))
+            })
+            .unwrap();
+            assert!(!root.join(source).exists());
+        }
+        assert_eq!(fs::read(root.join("dest-file")).unwrap(), b"file payload");
+        assert_eq!(
+            fs::read(root.join("dest-dir/nested")).unwrap(),
+            b"directory payload"
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

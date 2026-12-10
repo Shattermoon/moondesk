@@ -1,4 +1,8 @@
 use crate::command;
+
+mod move_fs;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod move_long_path_tests;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
 use regex::{Regex, RegexBuilder};
@@ -1466,9 +1470,9 @@ pub fn delete_path(workspace_root: &str, path: &str, recursive: bool) -> Result<
 
 fn copy_file(src: &Path, dst: &Path) -> Result<(), String> {
     if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        move_fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    fs::copy(src, dst).map_err(|e| e.to_string())?;
+    move_fs::copy(src, dst).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -1476,7 +1480,7 @@ fn copy_symlink(src: &Path, dst: &Path) -> Result<(), String> {
     let target = fs::read_link(src).map_err(|error| error.to_string())?;
     #[cfg(unix)]
     {
-        std::os::unix::fs::symlink(target, dst).map_err(|error| error.to_string())
+        move_fs::symlink(&target, dst).map_err(|error| error.to_string())
     }
     #[cfg(windows)]
     {
@@ -1499,7 +1503,7 @@ fn copy_symlink(src: &Path, dst: &Path) -> Result<(), String> {
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
-    fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+    move_fs::create_dir_all(dst).map_err(|e| e.to_string())?;
     for entry_res in fs::read_dir(src).map_err(|e| e.to_string())? {
         let entry = entry_res.map_err(|e| e.to_string())?;
         let src_path = entry.path();
@@ -1542,15 +1546,7 @@ impl MoveRecoveryDirectory {
             .ok_or_else(|| "Destination has no parent directory".to_string())?;
         for _ in 0..8 {
             let path = parent.join(format!(".moondesk-move-{}", uuid::Uuid::new_v4()));
-            let builder = fs::DirBuilder::new();
-            #[cfg(unix)]
-            let builder = {
-                use std::os::unix::fs::DirBuilderExt as _;
-                let mut builder = builder;
-                builder.mode(0o700);
-                builder
-            };
-            match builder.create(&path) {
+            match move_fs::create_private_dir(&path) {
                 Ok(()) => {
                     return Ok(Self {
                         path,
@@ -1564,9 +1560,30 @@ impl MoveRecoveryDirectory {
         Err("Could not create move recovery directory".into())
     }
 
+    fn preserve_destination(
+        &mut self,
+        destination: &Path,
+        rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    ) -> Result<(), String> {
+        // A filesystem may report failure after completing the rename. Only
+        // removing an empty directory proves that no backup is being discarded.
+        self.preserve = true;
+        if let Err(error) = rename(destination, &self.path.join("previous")) {
+            let recovery_note = if move_fs::remove_dir(&self.path).is_ok() {
+                String::new()
+            } else {
+                format!(" Inspect recovery at {}", self.path.display())
+            };
+            return Err(format!(
+                "Could not preserve the previous destination: {error}.{recovery_note}"
+            ));
+        }
+        Ok(())
+    }
+
     fn finish(&mut self) -> Result<(), String> {
         self.preserve = true;
-        fs::remove_dir_all(&self.path).map_err(|error| {
+        move_fs::remove_dir_all(&self.path).map_err(|error| {
             format!(
                 "Move completed, but recovery cleanup failed: {error}. Inspect {}",
                 self.path.display()
@@ -1578,7 +1595,7 @@ impl MoveRecoveryDirectory {
 impl Drop for MoveRecoveryDirectory {
     fn drop(&mut self) {
         if !self.preserve {
-            let _ = fs::remove_dir_all(&self.path);
+            let _ = move_fs::remove_dir_all(&self.path);
         }
     }
 }
@@ -1593,50 +1610,29 @@ impl Drop for MoveRecoveryDirectory {
     target_os = "ios"
 ))]
 fn restore_move_backup(backup: &Path, destination: &Path) -> std::io::Result<()> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt as _;
-    let from = CString::new(backup.as_os_str().as_bytes())
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
-    let to = CString::new(destination.as_os_str().as_bytes())
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    // SAFETY: both paths are valid NUL-terminated buffers for this call.
-    let outcome = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            from.as_ptr(),
-            libc::AT_FDCWD,
-            to.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    // SAFETY: both paths are valid NUL-terminated buffers for this call.
-    let outcome = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
-    if outcome == 0 {
-        return Ok(());
-    }
-    let error = std::io::Error::last_os_error();
-    if matches!(
-        error.raw_os_error(),
-        Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)
-    ) {
-        restore_move_backup_with_link(backup, destination)
-    } else {
+    match move_fs::rename_noreplace(backup, destination) {
         Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)
+            ) =>
+        {
+            restore_move_backup_with_link(backup, destination)
+        }
+        other => other,
     }
 }
 
 #[cfg(not(windows))]
 fn restore_move_backup_with_link(backup: &Path, destination: &Path) -> std::io::Result<()> {
-    if !fs::symlink_metadata(backup)?.file_type().is_file() {
+    if !move_fs::is_regular_file(backup)? {
         return Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "This filesystem cannot exclusively restore this entry type; recovery is retained",
         ));
     }
-    fs::hard_link(backup, destination)?;
-    fs::remove_file(backup)
+    move_fs::hard_link(backup, destination)?;
+    move_fs::remove_file(backup)
 }
 
 #[cfg(windows)]
@@ -1736,7 +1732,7 @@ pub fn move_path(
         to,
         overwrite,
         create_dirs,
-        |source, destination| fs::rename(source, destination),
+        move_fs::rename,
         copy_move_entry,
     )
 }
@@ -1819,14 +1815,7 @@ fn move_path_with_operations(
     let backup = recovery.path.join("previous");
     let candidate = recovery.path.join("entry");
     if destination_exists {
-        // Keep the original even if a filesystem reports an error after rename.
-        recovery.preserve = true;
-        fs::rename(&dst, &backup).map_err(|error| {
-            format!(
-                "Could not preserve the previous destination: {error}. Inspect recovery at {}",
-                recovery.path.display()
-            )
-        })?;
+        recovery.preserve_destination(&dst, move_fs::rename)?;
     }
 
     let mut copy_published = false;
@@ -1846,9 +1835,9 @@ fn move_path_with_operations(
         rename(&candidate, &dst).map_err(|error| error.to_string())?;
         copy_published = true;
         if source_is_directory {
-            fs::remove_dir_all(&src).map_err(|error| error.to_string())
+            move_fs::remove_dir_all(&src).map_err(|error| error.to_string())
         } else {
-            fs::remove_file(&src).map_err(|error| error.to_string())
+            move_fs::remove_file(&src).map_err(|error| error.to_string())
         }
     })();
     if let Err(error) = result {
@@ -2210,6 +2199,61 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(paths.len(), 1);
         paths[0].clone()
+    }
+
+    #[test]
+    fn failed_move_backup_removes_empty_recovery_directory() {
+        let root = test_workspace("failed-move-backup-empty-recovery");
+        fs::create_dir_all(&root).unwrap();
+        let destination = root.join("destination");
+        fs::write(&destination, b"previous destination").unwrap();
+        let mut recovery = MoveRecoveryDirectory::create(&destination).unwrap();
+        let recovery_path = recovery.path.clone();
+
+        let error = recovery
+            .preserve_destination(&destination, |_, _| {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            })
+            .unwrap_err();
+
+        assert!(error.contains("Could not preserve the previous destination"));
+        assert!(!error.contains("Inspect recovery"));
+        assert!(!recovery_path.exists(), "empty recovery must be removed");
+        drop(recovery);
+        assert_eq!(fs::read(destination).unwrap(), b"previous destination");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn uncertain_move_backup_error_retains_nonempty_recovery_directory() {
+        let root = test_workspace("failed-move-backup-retained-recovery");
+        fs::create_dir_all(&root).unwrap();
+        let destination = root.join("destination");
+        fs::write(&destination, b"previous destination").unwrap();
+        let mut recovery = MoveRecoveryDirectory::create(&destination).unwrap();
+        let recovery_path = recovery.path.clone();
+
+        let error = recovery
+            .preserve_destination(&destination, |from, to| {
+                fs::rename(from, to)?;
+                Err(std::io::Error::other(
+                    "failure after completed backup rename",
+                ))
+            })
+            .unwrap_err();
+
+        assert!(error.contains("failure after completed backup rename"));
+        assert!(error.contains("Inspect recovery"));
+        assert!(error.contains(&recovery_path.display().to_string()));
+        assert!(!destination.exists());
+        drop(recovery);
+        assert_eq!(
+            fs::read(recovery_path.join("previous")).unwrap(),
+            b"previous destination",
+            "an ambiguous rename error must retain the actual backup"
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(any(windows, unix))]

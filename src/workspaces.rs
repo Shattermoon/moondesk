@@ -1048,6 +1048,41 @@ mod tests {
         assert!(validate_workspace_registry(&[first, duplicate_root]).is_err());
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_case_and_unicode_aliases_follow_filesystem_identity() {
+        let root = absolute_test_root("native-aliases");
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let original = root.join("Case-Café");
+        std::fs::create_dir(&original).unwrap();
+        for alias_name in ["case-café", "Case-Cafe\u{301}"] {
+            let alias = root.join(alias_name);
+            let resolves_to_original = alias.exists();
+            if !resolves_to_original {
+                std::fs::create_dir(&alias).unwrap();
+            }
+            let same = same_filesystem_object(&original, &alias);
+            assert_eq!(same, resolves_to_original);
+            let workspaces = [
+                config("Original", original.clone(), "SecretSlugAAAAAA"),
+                config("Variant", alias.clone(), "SecretSlugBBBBBB"),
+            ];
+            let result = validate_workspace_registry(&workspaces);
+            if same {
+                assert!(result.unwrap_err().contains("duplicate workspace root"));
+            } else {
+                result.expect("distinct native directories must remain distinct workspaces");
+            }
+            let registered = canonicalize_workspace_registration_root(&alias).unwrap();
+            assert_eq!(
+                workspace_availability(&registered),
+                WorkspaceAvailability::Available
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn registry_rejects_nested_workspace_roots() {
         let parent = absolute_test_root("parent");

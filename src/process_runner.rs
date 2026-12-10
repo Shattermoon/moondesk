@@ -5,11 +5,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::process::{Child, ChildStderr, ChildStdout, Command};
-use tokio::time::{Duration, timeout};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
+use tokio::time::{Duration, Instant, timeout, timeout_at};
 
 const READ_CHUNK_BYTES: usize = 8 * 1024;
 pub const MAX_COMMAND_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
+#[cfg(unix)]
+const UNIX_TERMINATION_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
 pub struct ProcessRunResult {
@@ -47,6 +49,10 @@ impl SpawnedProcess {
         self.child.id()
     }
 
+    pub fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.child.stdin.take()
+    }
+
     pub fn take_stdout(&mut self) -> Option<ChildStdout> {
         self.stdout.take()
     }
@@ -56,12 +62,50 @@ impl SpawnedProcess {
     }
 
     pub async fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
+        #[cfg(unix)]
+        {
+            // Match Tokio's wait contract before observing exit ourselves.
+            drop(self.child.stdin.take());
+            if self.tree.is_armed() {
+                if self.child.id().is_none() {
+                    // Tokio already cached/reaped this child. Its numeric PID
+                    // must never be used to signal a possibly reused group.
+                    self.tree.armed = false;
+                } else {
+                    let observation = wait_for_unreaped_child_exit(self.tree.pid);
+                    let still_owned = if self.tree.termination_requested {
+                        timeout(UNIX_TERMINATION_TIMEOUT, observation)
+                            .await
+                            .map_err(|_| {
+                                io::Error::new(
+                                    io::ErrorKind::TimedOut,
+                                    "native program did not exit after termination",
+                                )
+                            })??
+                    } else {
+                        observation.await?
+                    };
+                    if still_owned {
+                        // The leader is still an unreaped child here. Finish
+                        // group cleanup and release its identity without an
+                        // await between the last signal and disarming.
+                        self.tree.finish_unix_group(terminate_process_tree);
+                    } else {
+                        self.tree.armed = false;
+                    }
+                }
+            }
+        }
         self.child.wait().await
     }
 
     /// Terminate the root process and all descendants owned by this command.
     pub async fn terminate_tree(&mut self) {
         self.tree.terminate().await;
+        #[cfg(unix)]
+        if !self.tree.is_armed() {
+            return;
+        }
         // Job-object / process-group termination should already include the
         // root, but keep Tokio's direct kill as a best-effort fallback.
         let _ = self.child.start_kill();
@@ -78,8 +122,19 @@ impl SpawnedProcess {
 impl Drop for SpawnedProcess {
     fn drop(&mut self) {
         if self.tree.is_armed() {
-            self.tree.terminate_blocking();
-            let _ = self.child.start_kill();
+            #[cfg(unix)]
+            {
+                let child = &mut self.child;
+                self.tree
+                    .terminate_unix_blocking(terminate_process_tree, || {
+                        let _ = child.start_kill();
+                    });
+            }
+            #[cfg(not(unix))]
+            {
+                self.tree.terminate_blocking();
+                let _ = self.child.start_kill();
+            }
         }
     }
 }
@@ -88,6 +143,8 @@ impl Drop for SpawnedProcess {
 struct ProcessTreeGuard {
     pid: u32,
     armed: bool,
+    #[cfg(unix)]
+    termination_requested: bool,
     #[cfg(windows)]
     job_handle: Option<usize>,
 }
@@ -95,7 +152,12 @@ struct ProcessTreeGuard {
 impl ProcessTreeGuard {
     #[cfg(not(windows))]
     fn new(pid: u32) -> Self {
-        Self { pid, armed: true }
+        Self {
+            pid,
+            armed: true,
+            #[cfg(unix)]
+            termination_requested: false,
+        }
     }
 
     #[cfg(windows)]
@@ -111,6 +173,36 @@ impl ProcessTreeGuard {
         self.armed
     }
 
+    #[cfg(unix)]
+    fn request_unix_termination(&mut self, signal_group: impl FnOnce(u32)) {
+        if !self.armed {
+            return;
+        }
+        match unreaped_child_state(self.pid) {
+            Ok(UnreapedChildState::Reaped) => self.armed = false,
+            Ok(UnreapedChildState::Running | UnreapedChildState::Exited) => {
+                self.termination_requested = true;
+                signal_group(self.pid);
+                // A fork can race this first group signal. Ownership remains
+                // armed until wait observes leader exit without reaping it.
+            }
+            Err(_) => {}
+        }
+    }
+
+    #[cfg(unix)]
+    fn finish_unix_group(&mut self, signal_group: impl FnOnce(u32)) {
+        if self.armed
+            && matches!(
+                unreaped_child_state(self.pid),
+                Ok(UnreapedChildState::Running | UnreapedChildState::Exited)
+            )
+        {
+            signal_group(self.pid);
+        }
+        self.armed = false;
+    }
+
     async fn disarm(&mut self) {
         if !self.armed {
             return;
@@ -123,7 +215,9 @@ impl ProcessTreeGuard {
                 terminate_process_tree_async(self.pid).await;
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(unix)]
+        self.finish_unix_group(terminate_process_tree);
+        #[cfg(not(any(windows, unix)))]
         terminate_process_tree(self.pid);
         self.armed = false;
     }
@@ -138,9 +232,60 @@ impl ProcessTreeGuard {
                 terminate_process_tree_async(self.pid).await;
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(unix)]
+        self.request_unix_termination(terminate_process_tree);
+        #[cfg(not(any(windows, unix)))]
         terminate_process_tree(self.pid);
-        self.armed = false;
+        #[cfg(not(unix))]
+        {
+            self.armed = false;
+        }
+    }
+
+    #[cfg(unix)]
+    fn terminate_unix_blocking(
+        &mut self,
+        mut signal_group: impl FnMut(u32),
+        kill_root: impl FnOnce(),
+    ) {
+        if !self.armed {
+            return;
+        }
+        let deadline = std::time::Instant::now() + UNIX_TERMINATION_TIMEOUT;
+        match unreaped_child_state(self.pid) {
+            Ok(UnreapedChildState::Running | UnreapedChildState::Exited) => {
+                self.termination_requested = true;
+                signal_group(self.pid);
+                // The verified direct-root fallback must precede observation.
+                // Neither this signal nor WNOWAIT releases the leader identity.
+                kill_root();
+            }
+            Ok(UnreapedChildState::Reaped) | Err(_) => {
+                self.armed = false;
+                return;
+            }
+        }
+
+        loop {
+            match unreaped_child_state(self.pid) {
+                Ok(UnreapedChildState::Exited) => break,
+                Ok(UnreapedChildState::Reaped) => {
+                    self.armed = false;
+                    return;
+                }
+                Ok(UnreapedChildState::Running) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(
+                        std::time::Duration::from_millis(1)
+                            .min(deadline.saturating_duration_since(std::time::Instant::now())),
+                    );
+                }
+                Ok(UnreapedChildState::Running) | Err(_) => break,
+            }
+        }
+        // A completed exit closes the first signal's fork window. On deadline
+        // expiry this is a final best-effort signal while the leader remains
+        // unreaped; Drop must not block indefinitely or signal a reused PGID.
+        self.finish_unix_group(signal_group);
     }
 
     fn terminate_blocking(&mut self) {
@@ -153,7 +298,9 @@ impl ProcessTreeGuard {
                 terminate_process_tree_blocking(self.pid);
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(unix)]
+        self.terminate_unix_blocking(terminate_process_tree, || {});
+        #[cfg(not(any(windows, unix)))]
         terminate_process_tree(self.pid);
         self.armed = false;
     }
@@ -162,6 +309,70 @@ impl ProcessTreeGuard {
 impl Drop for ProcessTreeGuard {
     fn drop(&mut self) {
         self.terminate_blocking();
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnreapedChildState {
+    Running,
+    Exited,
+    Reaped,
+}
+
+#[cfg(unix)]
+fn unreaped_child_state(pid: u32) -> io::Result<UnreapedChildState> {
+    loop {
+        // Zeroing also makes the no-event WNOHANG result unambiguous on POSIX
+        // implementations that leave fields unchanged when no child exited.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if result == 0 {
+            let observed_pid = unsafe { info.si_pid() };
+            return if observed_pid == 0 {
+                Ok(UnreapedChildState::Running)
+            } else if observed_pid == pid as libc::pid_t {
+                Ok(UnreapedChildState::Exited)
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "native wait returned an unexpected child identity",
+                ))
+            };
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ECHILD) {
+            return Ok(UnreapedChildState::Reaped);
+        }
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn wait_for_unreaped_child_exit(pid: u32) -> io::Result<bool> {
+    use tokio::signal::unix::{SignalKind, signal};
+    // Subscribe before checking so exit between the check and recv cannot lose
+    // its notification. Tokio's Child remains unpolled and retains the leader.
+    let mut exits = signal(SignalKind::child())?;
+    loop {
+        match unreaped_child_state(pid)? {
+            UnreapedChildState::Exited => return Ok(true),
+            UnreapedChildState::Reaped => return Ok(false),
+            UnreapedChildState::Running => {
+                if exits.recv().await.is_none() {
+                    return Err(io::Error::other("native child exit notifications closed"));
+                }
+            }
+        }
     }
 }
 
@@ -531,6 +742,516 @@ fn spawn_owned_command_blocking(mut command: Command, stdin: Stdio) -> io::Resul
 
 pub fn spawn_owned_program(command: Command) -> io::Result<SpawnedProcess> {
     spawn_owned_command_blocking(command, Stdio::piped())
+}
+
+#[derive(Clone, Copy)]
+pub enum ProgramOutputLimit {
+    Reject(usize),
+    Truncate(usize),
+}
+
+#[derive(Debug)]
+pub struct CapturedProgramOutput {
+    pub output: std::process::Output,
+    pub stdout_truncated: bool,
+}
+
+pub async fn read_program_output(
+    mut reader: impl AsyncRead + Unpin,
+    limit: ProgramOutputLimit,
+) -> io::Result<(Vec<u8>, bool)> {
+    let (max_bytes, reject) = match limit {
+        ProgramOutputLimit::Reject(max_bytes) => (max_bytes, true),
+        ProgramOutputLimit::Truncate(max_bytes) => (max_bytes, false),
+    };
+    let mut output = BoundedBytes::new(max_bytes);
+    let mut buffer = [0_u8; READ_CHUNK_BYTES];
+    loop {
+        let count = reader.read(&mut buffer).await?;
+        if count == 0 {
+            break;
+        }
+        output.push(&buffer[..count]);
+        if reject && output.truncated {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "native program output exceeded its limit",
+            ));
+        }
+    }
+    Ok((output.bytes, output.truncated))
+}
+
+pub async fn terminate_owned_program(child: &mut SpawnedProcess) -> io::Result<()> {
+    child.terminate_tree().await;
+    match timeout(Duration::from_secs(1), child.wait()).await {
+        Ok(Ok(_)) => {
+            child.disarm().await;
+            Ok(())
+        }
+        Ok(Err(_)) | Err(_) => Err(io::Error::other("native program cleanup did not complete")),
+    }
+}
+
+#[derive(Debug)]
+struct ProgramFailureWithCleanup {
+    primary: io::Error,
+    cleanup: io::Error,
+}
+
+impl std::fmt::Display for ProgramFailureWithCleanup {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{}; cleanup also failed: {}",
+            self.primary, self.cleanup
+        )
+    }
+}
+
+impl std::error::Error for ProgramFailureWithCleanup {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.primary)
+    }
+}
+
+pub(crate) fn preserve_program_error(primary: io::Error, cleanup: io::Result<()>) -> io::Error {
+    match cleanup {
+        Ok(()) => primary,
+        Err(cleanup) => io::Error::new(
+            primary.kind(),
+            ProgramFailureWithCleanup { primary, cleanup },
+        ),
+    }
+}
+
+pub(crate) fn program_cleanup_failed(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<ProgramFailureWithCleanup>())
+}
+
+async fn write_program_input(
+    mut stdin: impl tokio::io::AsyncWrite + Unpin,
+    input: &[u8],
+) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt as _;
+    stdin.write_all(input).await?;
+    // Tokio's Windows pipe writer can finish its blocking write after
+    // write_all returns. Flush observes that write's deferred error.
+    stdin.flush().await?;
+    stdin.shutdown().await
+}
+
+fn capture_timeout_error() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "native program timed out")
+}
+
+async fn capture_before_deadline<T>(
+    deadline: Instant,
+    operation: impl std::future::Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    let result = timeout_at(deadline, operation)
+        .await
+        .unwrap_or_else(|_| Err(capture_timeout_error()));
+    // Tokio can poll a ready operation before its expired timer. Only a
+    // successful capture needs this final check; retain a primary I/O error.
+    if result.is_ok() && Instant::now() >= deadline {
+        Err(capture_timeout_error())
+    } else {
+        result
+    }
+}
+
+/// Capture a finite helper under the caller's absolute deadline, including
+/// launch time. Errors never include input or output bytes, which can contain
+/// clipboard contents or other secrets.
+pub async fn capture_owned_program(
+    command: Command,
+    input: &[u8],
+    deadline: Instant,
+    limit: ProgramOutputLimit,
+) -> io::Result<CapturedProgramOutput> {
+    if Instant::now() >= deadline {
+        return Err(capture_timeout_error());
+    }
+    let mut child = spawn_owned_program(command)?;
+    let stdin = child
+        .take_stdin()
+        .ok_or_else(|| io::Error::other("native program stdin unavailable"))?;
+    let stdout = child
+        .take_stdout()
+        .ok_or_else(|| io::Error::other("native program stdout unavailable"))?;
+    let stderr = child
+        .take_stderr()
+        .ok_or_else(|| io::Error::other("native program stderr unavailable"))?;
+    let result = capture_before_deadline(deadline, async {
+        let write_input = write_program_input(stdin, input);
+        // Keep an exited leader unreaped while inherited pipes are still
+        // open. Timeout cleanup can then signal its original owned group.
+        let (_, (stdout, stdout_truncated), (stderr, _)) = tokio::try_join!(
+            write_input,
+            read_program_output(stdout, limit),
+            read_program_output(stderr, limit),
+        )?;
+        let status = child.wait().await?;
+        Ok(CapturedProgramOutput {
+            output: std::process::Output {
+                status,
+                stdout,
+                stderr,
+            },
+            stdout_truncated,
+        })
+    })
+    .await;
+    // Cleanup keeps its separate bound and cannot grant more capture time.
+    // Preserve the primary failure, while keeping incomplete cleanup observable.
+    match result {
+        Err(primary) => Err(preserve_program_error(
+            primary,
+            terminate_owned_program(&mut child).await,
+        )),
+        Ok(output) => {
+            child.disarm().await;
+            Ok(output)
+        }
+    }
+}
+
+/// Preserve synchronous tool callers without nesting a Tokio runtime in an
+/// existing runtime thread. Capture keeps its budget after worker/runtime setup.
+pub fn capture_owned_program_blocking(
+    command: std::process::Command,
+    budget: Duration,
+    limit: ProgramOutputLimit,
+) -> io::Result<CapturedProgramOutput> {
+    std::thread::Builder::new()
+        .name("moondesk-native-capture".into())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let deadline = Instant::now() + budget;
+            runtime.block_on(capture_owned_program(
+                Command::from(command),
+                &[],
+                deadline,
+                limit,
+            ))
+        })?
+        .join()
+        .map_err(|_| io::Error::other("native capture worker failed"))?
+}
+
+#[cfg(test)]
+mod bounded_program_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn capture_deadline_rejects_an_already_ready_success_after_expiry() {
+        let error = capture_before_deadline(
+            Instant::now() - Duration::from_secs(1),
+            std::future::ready(Ok(42)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(
+            capture_before_deadline(
+                Instant::now() + Duration::from_secs(60),
+                std::future::ready(Ok(42)),
+            )
+            .await
+            .unwrap(),
+            42
+        );
+    }
+
+    #[tokio::test]
+    async fn capture_deadline_preserves_a_primary_capture_error() {
+        let operation = std::future::ready(Err::<(), _>(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "synthetic capture failure",
+        )));
+        let error = capture_before_deadline(Instant::now(), operation)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "synthetic capture failure");
+    }
+
+    #[test]
+    fn capture_failure_retains_primary_kind_and_reports_failed_cleanup() {
+        for kind in [
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::InvalidData,
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::NotConnected,
+        ] {
+            let error = preserve_program_error(
+                io::Error::new(kind, "primary capture failure"),
+                Err(io::Error::other("secondary cleanup failure")),
+            );
+            assert_eq!(error.kind(), kind);
+            assert_eq!(
+                error.to_string(),
+                "primary capture failure; cleanup also failed: secondary cleanup failure"
+            );
+            assert!(program_cleanup_failed(&error));
+            let details = error
+                .get_ref()
+                .unwrap()
+                .downcast_ref::<ProgramFailureWithCleanup>()
+                .unwrap();
+            assert_eq!(details.primary.kind(), kind);
+            assert_eq!(details.cleanup.kind(), io::ErrorKind::Other);
+        }
+    }
+
+    #[test]
+    fn capture_failure_is_unchanged_when_cleanup_succeeds() {
+        let error = preserve_program_error(io::Error::from_raw_os_error(5), Ok(()));
+        assert_eq!(error.raw_os_error(), Some(5));
+        assert!(!program_cleanup_failed(&error));
+    }
+
+    #[tokio::test]
+    async fn expired_capture_deadline_does_not_attempt_launch() {
+        let missing_program =
+            std::env::temp_dir().join(format!("moondesk-expired-capture-{}", uuid::Uuid::new_v4()));
+        let error = capture_owned_program(
+            Command::new(missing_program),
+            &[],
+            Instant::now() - Duration::from_secs(1),
+            ProgramOutputLimit::Reject(8),
+        )
+        .await
+        .unwrap_err();
+        // Attempting to spawn this nonexistent program would report NotFound.
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_blocking_cleanup_finishes_a_missed_signal_before_reaping() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let fixture = crate::process_test_support::DescendantFixture::new("blocking-missed-signal");
+        let mut process = spawn_owned_program(Command::from(fixture.command(false))).unwrap();
+        let witness = fixture.wait_ready_async().await;
+        let started = std::time::Instant::now();
+        let mut group_signals = 0;
+        let child = &mut process.child;
+        process.tree.terminate_unix_blocking(
+            |pid| {
+                assert_eq!(pid, witness.root_pid);
+                group_signals += 1;
+                if group_signals == 2 {
+                    assert_eq!(
+                        unreaped_child_state(pid).unwrap(),
+                        UnreapedChildState::Exited,
+                        "the leader must remain unreaped through the final signal",
+                    );
+                    terminate_process_tree(pid);
+                }
+                // The first callback models a descendant missed by the first
+                // group signal. The real root fallback still terminates it.
+            },
+            || child.start_kill().unwrap(),
+        );
+        assert_eq!(group_signals, 2);
+        assert!(!process.tree.is_armed());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            unreaped_child_state(witness.root_pid).unwrap(),
+            UnreapedChildState::Exited
+        );
+        let status = process.wait().await.unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+
+        process.tree.armed = true;
+        process.tree.terminate_unix_blocking(
+            |_| panic!("a reaped leader must not receive another group signal"),
+            || panic!("a reaped leader must not receive a direct-root signal"),
+        );
+        assert!(!process.tree.is_armed());
+        assert_eq!(process.wait().await.unwrap(), status);
+        fixture.assert_stopped_async(witness).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_blocking_cleanup_has_a_finite_budget_when_signals_make_no_progress() {
+        let fixture =
+            crate::process_test_support::DescendantFixture::new("blocking-cleanup-budget");
+        let mut process = spawn_owned_program(Command::from(fixture.command(false))).unwrap();
+        let witness = fixture.wait_ready_async().await;
+        let started = std::time::Instant::now();
+        let mut group_signals = 0;
+        process.tree.terminate_unix_blocking(
+            |pid| {
+                assert_eq!(pid, witness.root_pid);
+                group_signals += 1;
+                // Model signals that have not yet caused leader exit.
+            },
+            || {},
+        );
+        let elapsed = started.elapsed();
+        // Restore the still-owned test guard before assertions or real cleanup.
+        // No production child ownership is transferred to a detached task.
+        process.tree.armed = true;
+        assert_eq!(group_signals, 2);
+        assert!(elapsed >= UNIX_TERMINATION_TIMEOUT);
+        assert!(elapsed < Duration::from_secs(3));
+        assert_eq!(
+            unreaped_child_state(witness.root_pid).unwrap(),
+            UnreapedChildState::Running
+        );
+        terminate_owned_program(&mut process).await.unwrap();
+        fixture.assert_stopped_async(witness).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_wait_finishes_a_missed_first_group_signal_before_reaping() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let fixture = crate::process_test_support::DescendantFixture::new("missed-first-signal");
+        let mut process = spawn_owned_program(Command::from(fixture.command(false))).unwrap();
+        let witness = fixture.wait_ready_async().await;
+        let mut first_signal_requested = false;
+        process.tree.request_unix_termination(|pid| {
+            assert_eq!(pid, witness.root_pid);
+            first_signal_requested = true;
+            // Model a fork not yet visible to the first group signal. The
+            // separate root fallback below exits while its descendant lives.
+        });
+        assert!(first_signal_requested);
+        assert!(process.tree.is_armed());
+        assert!(process.tree.termination_requested);
+        process.child.start_kill().unwrap();
+        let status = timeout(Duration::from_secs(2), process.wait())
+            .await
+            .expect("final owned cleanup must be bounded")
+            .unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        assert!(!process.tree.is_armed());
+        fixture.assert_stopped_async(witness).await;
+        assert_eq!(
+            process.wait().await.unwrap(),
+            status,
+            "cached exit status is preserved"
+        );
+
+        // An external/stale ownership record must fail the real WNOWAIT/ECHILD
+        // check without ever dispatching a numeric group signal.
+        process.tree.armed = true;
+        process
+            .tree
+            .request_unix_termination(|_| panic!("a reaped PID is no longer owned"));
+        assert!(!process.tree.is_armed());
+        assert_eq!(process.wait().await.unwrap(), status);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_wait_closes_stdin_and_preserves_normal_exit_status() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "cat >/dev/null; exit 7"]);
+        let mut process = spawn_owned_program(command).unwrap();
+        let status = timeout(Duration::from_secs(2), process.wait())
+            .await
+            .expect("unused stdin must close before exit observation")
+            .unwrap();
+        assert_eq!(status.code(), Some(7));
+        assert!(!process.tree.is_armed());
+        assert_eq!(process.wait().await.unwrap(), status);
+    }
+
+    #[tokio::test]
+    async fn program_input_observes_deferred_flush_failure() {
+        struct DeferredWriteFailure;
+        impl tokio::io::AsyncWrite for DeferredWriteFailure {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                input: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::task::Poll::Ready(Ok(input.len()))
+            }
+
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "deferred pipe write failed",
+                )))
+            }
+
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        let error = write_program_input(DeferredWriteFailure, b"clipboard text")
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+    }
+
+    #[tokio::test]
+    async fn output_cap_distinguishes_rejection_from_retained_prefix() {
+        let (bytes, truncated) =
+            read_program_output(&b"abcdef"[..], ProgramOutputLimit::Truncate(3))
+                .await
+                .unwrap();
+        assert_eq!(bytes, b"abc");
+        assert!(truncated);
+        let error = read_program_output(&b"abcdef"[..], ProgramOutputLimit::Reject(3))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn large_stderr_is_drained_while_stdout_is_pending() {
+        #[cfg(windows)]
+        let mut command = {
+            let mut command = Command::new("powershell.exe");
+            command.args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[Console]::Error.Write(('x' * 262144)); [Console]::Write('ready')",
+            ]);
+            command
+        };
+        #[cfg(not(windows))]
+        let mut command = {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", "head -c 262144 /dev/zero >&2; printf ready"]);
+            command
+        };
+        command.stdin(Stdio::null());
+        let result = capture_owned_program(
+            command,
+            &[],
+            Instant::now() + Duration::from_secs(10),
+            ProgramOutputLimit::Truncate(1024),
+        )
+        .await
+        .unwrap();
+        assert!(result.output.status.success());
+        assert_eq!(result.output.stdout, b"ready");
+        assert_eq!(result.output.stderr.len(), 1024);
+        assert!(!result.stdout_truncated);
+    }
 }
 
 fn spawn_shell_command_blocking(command: &str, cwd: &Path) -> io::Result<SpawnedProcess> {

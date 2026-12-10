@@ -1,12 +1,11 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command as ProcessCommand, ExitStatus, Stdio};
+use std::process::{Command as ProcessCommand, Stdio};
 use std::sync::{Mutex, MutexGuard, OnceLock};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
@@ -17,7 +16,6 @@ const MAX_HANDOFF_BYTES: usize = 128 * 1024;
 const MAX_GIT_STATUS_LINES: usize = 80;
 const MAX_GIT_OUTPUT_BYTES: usize = 128 * 1024;
 const GIT_CONTEXT_TIMEOUT_MS: u64 = 5_000;
-const GIT_WAIT_POLL_MS: u64 = 20;
 const RECENT_COMMIT_COUNT: usize = 5;
 const MAX_JOB_SNAPSHOTS: usize = 64;
 const MAX_RETAINED_CHECKPOINTS_PER_WORKSPACE: usize = 32;
@@ -735,101 +733,63 @@ fn git_command(workspace_root: &str) -> ProcessCommand {
     command
 }
 
-fn wait_for_child_with_timeout(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Some(status),
-            Ok(None) => {}
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
-        thread::sleep(Duration::from_millis(GIT_WAIT_POLL_MS));
-    }
+fn capture_git_program(
+    command: ProcessCommand,
+    deadline: Duration,
+) -> std::io::Result<crate::process_runner::CapturedProgramOutput> {
+    crate::process_runner::capture_owned_program_blocking(
+        command,
+        deadline,
+        crate::process_runner::ProgramOutputLimit::Truncate(MAX_GIT_OUTPUT_BYTES),
+    )
 }
 
 fn git_output(workspace_root: &str, args: &[&str]) -> Option<String> {
-    let mut child = git_command(workspace_root)
-        .args(args)
-        .stdout(Stdio::piped())
-        .spawn()
-        .ok()?;
-    let stdout = child.stdout.take()?;
-    let reader = thread::spawn(move || {
-        let mut reader = BufReader::new(stdout);
-        let mut output = Vec::new();
-        let mut chunk = [0_u8; 8 * 1024];
-        loop {
-            let read = reader.read(&mut chunk).ok()?;
-            if read == 0 {
-                break;
-            }
-            let remaining = MAX_GIT_OUTPUT_BYTES.saturating_sub(output.len());
-            if remaining > 0 {
-                output.extend_from_slice(&chunk[..read.min(remaining)]);
-            }
-        }
-        Some(output)
-    });
-    let child_status =
-        wait_for_child_with_timeout(&mut child, Duration::from_millis(GIT_CONTEXT_TIMEOUT_MS));
-    let output = reader.join().ok()??;
-    let child_status = child_status?;
-    child_status
+    let mut command = git_command(workspace_root);
+    command.args(args);
+    let captured =
+        capture_git_program(command, Duration::from_millis(GIT_CONTEXT_TIMEOUT_MS)).ok()?;
+    captured
+        .output
+        .status
         .success()
-        .then(|| String::from_utf8_lossy(&output).into_owned())
+        .then(|| String::from_utf8_lossy(&captured.output.stdout).into_owned())
+}
+
+fn parse_git_status_output(mut output: Vec<u8>, bytes_truncated: bool) -> Option<Vec<String>> {
+    if bytes_truncated {
+        // A capped prefix may end inside a filename. Never report that partial
+        // record as a real Git path.
+        let complete = output
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(0, |index| index + 1);
+        output.truncate(complete);
+    }
+    let text = String::from_utf8(output).ok()?;
+    let mut lines = text.lines();
+    let mut status = lines
+        .by_ref()
+        .take(MAX_GIT_STATUS_LINES)
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    if lines.next().is_some() || (bytes_truncated && status.len() == MAX_GIT_STATUS_LINES) {
+        status.push(format!("… truncated after {MAX_GIT_STATUS_LINES} lines"));
+    } else if bytes_truncated {
+        status.push(format!("… truncated after {MAX_GIT_OUTPUT_BYTES} bytes"));
+    }
+    Some(status)
 }
 
 fn git_status_output(workspace_root: &str) -> Option<Vec<String>> {
-    let mut child = git_command(workspace_root)
-        .args(["status", "--short", "--untracked-files=all", "--", "."])
-        .stdout(Stdio::piped())
-        .spawn()
-        .ok()?;
-    let stdout = child.stdout.take()?;
-    let reader = thread::spawn(move || {
-        let mut reader = BufReader::new(stdout);
-        let mut status = Vec::with_capacity(MAX_GIT_STATUS_LINES + 1);
-        let mut line = String::new();
-        let mut truncated = false;
-
-        loop {
-            line.clear();
-            let bytes_read = reader.read_line(&mut line).ok()?;
-            if bytes_read == 0 {
-                break;
-            }
-            while line.ends_with('\n') || line.ends_with('\r') {
-                line.pop();
-            }
-            if status.len() < MAX_GIT_STATUS_LINES {
-                status.push(line.clone());
-            } else {
-                truncated = true;
-            }
-        }
-        Some((status, truncated))
-    });
-
-    let child_status =
-        wait_for_child_with_timeout(&mut child, Duration::from_millis(GIT_CONTEXT_TIMEOUT_MS));
-    let (mut status, truncated) = reader.join().ok()??;
-    let child_status = child_status?;
-    if !child_status.success() {
+    let mut command = git_command(workspace_root);
+    command.args(["status", "--short", "--untracked-files=all", "--", "."]);
+    let captured =
+        capture_git_program(command, Duration::from_millis(GIT_CONTEXT_TIMEOUT_MS)).ok()?;
+    if !captured.output.status.success() {
         return None;
     }
-    if truncated {
-        status.push(format!("… truncated after {MAX_GIT_STATUS_LINES} lines"));
-    }
-    Some(status)
+    parse_git_status_output(captured.output.stdout, captured.stdout_truncated)
 }
 
 pub fn capture_git_context(workspace_root: &str) -> GitSnapshot {
@@ -1471,47 +1431,83 @@ mod tests {
                 .any(|pair| pair == ["-c", "core.fsmonitor=false"])
         );
     }
-    #[test]
-    fn child_wait_timeout_terminates_stalled_process() {
+    fn synthetic_git_command(script: &str) -> ProcessCommand {
         #[cfg(windows)]
-        let mut child = ProcessCommand::new("powershell.exe")
-            .args([
+        {
+            let mut command = ProcessCommand::new("powershell.exe");
+            command.args([
                 "-NoLogo",
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
-                "Start-Sleep -Seconds 5",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn stalled test process");
-
+                script,
+            ]);
+            command
+        }
         #[cfg(not(windows))]
-        let mut child = ProcessCommand::new("sh")
-            .args(["-c", "sleep 5"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn stalled test process");
+        {
+            let mut command = ProcessCommand::new("/bin/sh");
+            command.args(["-c", script]);
+            command
+        }
+    }
 
-        let started = Instant::now();
-        assert!(
-            wait_for_child_with_timeout(&mut child, Duration::from_millis(50)).is_none(),
-            "stalled child should time out"
+    #[tokio::test]
+    async fn git_capture_is_bounded_inside_an_existing_async_runtime() {
+        #[cfg(windows)]
+        let script = "Start-Sleep -Seconds 30";
+        #[cfg(not(windows))]
+        let script = "sleep 30";
+        let started = std::time::Instant::now();
+        let error = capture_git_program(synthetic_git_command(script), Duration::from_millis(100))
+            .expect_err("stalled Git helper must time out");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_capture_does_not_join_an_inherited_pipe_forever() {
+        let fixture = crate::process_test_support::DescendantFixture::new("handoff-inherited");
+        let command = fixture.command(true);
+        let started = std::time::Instant::now();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let operation = std::thread::spawn(move || {
+            let result = capture_git_program(command, Duration::from_secs(4));
+            let _ = sender.send(result);
+        });
+        let witness = fixture.wait_ready();
+        let result = receiver
+            .recv_timeout(Duration::from_secs(6).saturating_sub(started.elapsed()))
+            .expect("independent watchdog must bound the Git capture worker");
+        operation.join().expect("Git capture worker");
+        let error = result.expect_err("descendant holding stdout must respect the deadline");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        fixture.assert_stopped(witness);
+        assert!(started.elapsed() < Duration::from_secs(8));
+    }
+
+    #[test]
+    fn git_status_truncation_preserves_complete_records_and_explicit_reason() {
+        assert_eq!(
+            parse_git_status_output(b" M file\r\n?? other\n".to_vec(), false).unwrap(),
+            vec![" M file", "?? other"]
         );
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "timeout helper should return promptly"
+        assert_eq!(
+            parse_git_status_output(b" M file\n?? incomplete".to_vec(), true).unwrap(),
+            vec![
+                " M file".to_string(),
+                format!("… truncated after {MAX_GIT_OUTPUT_BYTES} bytes")
+            ]
         );
-        assert!(
-            child
-                .try_wait()
-                .expect("inspect child after timeout")
-                .is_some(),
-            "timed-out child must already be reaped"
+        let lines = (0..MAX_GIT_STATUS_LINES + 1)
+            .map(|i| format!(" M file{i}\n"))
+            .collect::<String>();
+        let status = parse_git_status_output(lines.into_bytes(), false).unwrap();
+        assert_eq!(status.len(), MAX_GIT_STATUS_LINES + 1);
+        assert_eq!(
+            status.last().unwrap(),
+            &format!("… truncated after {MAX_GIT_STATUS_LINES} lines")
         );
     }
 }

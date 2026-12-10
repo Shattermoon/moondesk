@@ -17,7 +17,7 @@ function eventHook() {
   };
 }
 
-function loadControl({ initialTabs = {}, protectedTab = () => false, pendingCommand = null, failCapture = false, delayFrameTreeMs = 0, onDebuggerCommand = null, navigationHistory = null } = {}) {
+function loadControl({ initialTabs = {}, protectedTab = () => false, pendingCommand = null, failCapture = false, delayFrameTreeMs = 0, onDebuggerCommand = null, navigationHistory = null, platform = 'win' } = {}) {
   const tabs = new Map(Object.entries(initialTabs).map(([id, tab]) => [Number(id), { id: Number(id), ...tab }]));
   let nextTabId = Math.max(100, ...tabs.keys()) + 1;
   let sessionStore = {};
@@ -35,6 +35,7 @@ function loadControl({ initialTabs = {}, protectedTab = () => false, pendingComm
   const onDebuggerDetach = eventHook();
 
   const chrome = {
+    runtime: { async getPlatformInfo() { return { os: platform }; } },
     storage: {
       session: {
         async get(key) { return { [key]: sessionStore[key] }; },
@@ -343,6 +344,52 @@ test('permission checks bound loopback transport by the remaining command lifeti
 test('unattached DOM inspection path is not shipped around protected-tab ownership checks', () => {
   assert.doesNotMatch(controlSource, /async function inspect\(/);
   assert.doesNotMatch(pageSource, /operation === ['"]inspect['"]/);
+});
+
+test('keyboard input preserves text and adds macOS editing commands only to authorized key-down', async () => {
+  for (const platform of ['mac', 'win', 'linux']) {
+    const env = loadControl({
+      platform,
+      initialTabs: { 5: { url: 'https://example.com/editor', title: 'Editor', active: false, pinned: false, status: 'complete' } }
+    });
+    await env.control.pump();
+    const attached = await env.control.execute(env.command('browser_tabs', { action: 'attach', tabId: 5 }));
+    for (const [key, text, macCommand] of [
+      ['a', 'a', null],
+      ['Shift+a', 'A', null],
+      ['Shift+é', 'é', null],
+      ['Shift+1', '1', null],
+      ['Shift+!', '!', null],
+      ['Control+Shift+a', null, null],
+      ['Enter', '\r', null],
+      ['Meta+a', null, 'selectAll'],
+      ['Command+Shift+z', null, 'redo'],
+      ['Control+a', null, null]
+    ]) {
+      const before = env.debuggerCommands.length;
+      await env.control.execute(env.command('browser_action', {
+        tabId: 5, pageId: attached.value.pageId, action: 'key', key
+      }));
+      const events = env.debuggerCommands.slice(before)
+        .filter(call => call.method === 'Input.dispatchKeyEvent').map(call => call.params);
+      assert.equal(events.length, 2);
+      assert.equal(events[0].type, text ? 'keyDown' : 'rawKeyDown');
+      assert.equal(events[0].text ?? null, text);
+      if (key.startsWith('Shift+')) {
+        assert.equal(events[0].key, text);
+        assert.equal(events[1].key, text);
+        assert.equal(events[0].modifiers, 8);
+      }
+      if (key === 'Control+Shift+a') assert.equal(events[0].key, 'A');
+      assert.equal(events[1].type, 'keyUp');
+      assert.equal(events[1].text, undefined);
+      assert.equal(events[1].commands, undefined, 'editing must not execute twice');
+      assert.equal(events[0].nativeVirtualKeyCode, undefined);
+      assert.equal(events[1].nativeVirtualKeyCode, undefined);
+      assert.deepEqual(JSON.parse(JSON.stringify(events[0].commands || [])),
+        platform === 'mac' && macCommand ? [macCommand] : []);
+    }
+  }
 });
 
 test('all compound input events retain command authority checks', () => {

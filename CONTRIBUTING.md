@@ -86,7 +86,7 @@ On Windows, run the test suite serially to match CI's process-heavy validation:
 cargo test --locked -- --test-threads 1
 ```
 
-macOS-specific changes are also compiled, linted, tested serially, and release-built on the repository's `macos-15` CI runner. When you have a physical Mac available, additionally exercise Terminal.app interactively for changes involving terminal profiles, keyboard handling, colors, or TUI cell geometry; the hosted runner cannot substitute for a live Terminal.app session.
+macOS-specific changes are compiled, linted, tested serially, and release-built on both native CI architectures: Apple Silicon (`macos-15`) and Intel (`macos-15-intel`). Both also run the npm wrapper's Unix signal/descendant cleanup test, the official MCP client compatibility test, native clipboard round trips, and actual managed-Chrome lifecycle, keyboard, and screenshot tests. When you have a physical Mac available, additionally exercise Terminal.app interactively for changes involving terminal profiles, keyboard handling, colors, or TUI cell geometry; hosted runners cannot substitute for a live Terminal.app session.
 
 If your change touches config paths, workspace bootstrap, persistence, or Windows home-directory handling, also run the explicit persistence regressions that CI keeps as a named gate:
 
@@ -107,7 +107,8 @@ If your change touches process execution, Windows environment handling, managed-
 ```bash
 cargo test --locked windows_owned_shell_does_not_share_parent_console_surface -- --ignored
 cargo test --locked windows_developer_toolchain_smoke_uses_normal_host_environment -- --ignored
-cargo test --locked windows_owned_browser_runtime_is_lazy_and_recovers_after_child_exit -- --ignored --test-threads 1
+cargo test --locked owned_browser_runtime_is_lazy_and_recovers_after_child_exit -- --ignored --test-threads 1
+cargo test --locked owned_browser_keyboard_input_and_native_shortcuts_work -- --ignored --test-threads 1
 cargo test --locked windows_browser_presentation_change_requires_confirmation_and_restarts -- --ignored --test-threads 1
 cargo test --locked windows_agent_can_request_visible_browser_with_restart_confirmation -- --ignored --test-threads 1
 cargo test --locked windows_browser_timeout_cancels_dispatched_mutation -- --ignored --test-threads 1
@@ -119,6 +120,19 @@ cargo test --locked windows_view_page_returns_native_mcp_image_content -- --igno
 ```
 
 The browser smokes verify that help/configuration does not launch Chromium, the MoonDesk-owned native CDP runtime starts only on first use without a headless startup window/context, the default runtime is headless while still supporting the real rendered-pixel path, and the browser never inherits a personal profile. The shared-routing smoke proves one managed Chromium process can serve multiple workspaces while each workspace gets isolated BrowserContext storage and each MCP conversation gets its own logical tabs; same-workspace conversations share project storage without sharing active-page authority, cross-workspace cookies/storage remain isolated, popup ownership stays with the initiating conversation, and raw CDP target/page IDs cannot be used to cross session boundaries. The host-browser smoke proves `moondesk browser` uses the same Chromium and workspace BrowserContext but a separate local-CLI logical tab session. Owned-child/CDP loss is recovered with a fresh generation, stale or vanished browser-global trace ownership is cleared fail-closed before another session can proceed, a dispatched timed-out mutation cannot continue after MoonDesk returns, responsive viewport emulation works, and `view_page` exercises the actual routed page pixels. Empty-cache browser validation should exercise managed-browser download, exact size/SHA-256 verification, safe extraction, atomic publication, and first launch. Presentation changes are process-global and must never discard a live shared Chromium runtime without explicit user confirmation that all workspace contexts/conversation tabs will be lost. Do not weaken or delete environment-specific tests merely to make them run where their stated prerequisites are missing.
+
+The Windows and both macOS CI jobs run the ignored `clipboard::tests::native_clipboard_roundtrip_preserves_text` test on disposable hosted runners. It exercises the actual `Set-Clipboard`/`Get-Clipboard` or `pbcopy`/`pbpaste` backend with Unicode, combining marks, emoji, mixed line endings, trailing whitespace, replacement text, and an empty selection. The test refuses before reading or writing the clipboard unless both `GITHUB_ACTIONS=true` and `MOONDESK_TEST_NATIVE_CLIPBOARD=1` are set. It replaces clipboard contents and must not be run against a user's desktop. This checks native text transport; interactive terminal rendering and folder-dialog behavior still require desktop validation.
+
+## MCP connection compatibility
+
+The host keeps its `2025-11-25` initialize/initialized protocol and stateless HTTP endpoint. Clients that probe `server/discover` receive the existing method-not-found response and can fall back to initialization. Run the official SDK fixture after server or connection-status changes:
+
+```bash
+npm ci --prefix tests/mcp-client --ignore-scripts
+cargo test --locked official_mcp_sdk_legacy_clients -- --ignored --test-threads 1
+```
+
+This test starts an isolated loopback server and checks explicit legacy mode and automatic discovery fallback against actual tool calls. It uses temporary workspace data and does not contact a live MoonDesk host. The regular Rust suite also checks a single handshake, cached tool traffic, repeated initialization, workspace-scoped readiness, stateless close acknowledgements, reset-generation fencing, and setup-screen rendering. The test dependency is pinned separately from the distributed npm wrapper.
 
 ## npm wrapper and distribution checks
 

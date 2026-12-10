@@ -1,0 +1,8 @@
+{
+  "name": "moondesk-mcp-compatibility-tests",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@modelcontextprotocol/client": "2.5.0"
+  }
+}

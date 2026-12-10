@@ -1,5 +1,6 @@
 const assert = require("node:assert/strict");
 const { EventEmitter } = require("node:events");
+const { spawn } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -146,6 +147,208 @@ test("native launch removes the parent SIGINT listener when spawn fails", async 
   child.emit("error", new Error("spawn failed"));
   await assert.rejects(running, /spawn failed/);
   assert.equal(signalTarget.listenerCount("SIGINT"), 0);
+});
+
+test("Unix native termination forwards the first signal once and waits for cleanup", async () => {
+  for (const firstSignal of ["SIGTERM", "SIGHUP"]) {
+    const child = new EventEmitter();
+    const signals = [];
+    child.kill = (signal) => { signals.push(signal); return true; };
+    const signalTarget = new EventEmitter();
+    let settled = false;
+    const running = runNative("/fake/moondesk", [], {
+      platform: "darwin",
+      signalTarget,
+      spawnImpl: () => child,
+    }).then((result) => { settled = true; return result; });
+    signalTarget.emit(firstSignal);
+    signalTarget.emit("SIGTERM");
+    signalTarget.emit("SIGHUP");
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(signals, [firstSignal], "repeated requests must not interrupt native cleanup");
+    assert.equal(settled, false);
+    child.emit("exit", 0, null);
+    assert.deepEqual(await running, { code: 0, signal: null, terminationSignal: firstSignal });
+    for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) assert.equal(signalTarget.listenerCount(signal), 0);
+  }
+});
+
+test("Unix termination listeners are removed on a native spawn error", async () => {
+  const child = new EventEmitter();
+  const signalTarget = new EventEmitter();
+  const running = runNative("/fake/moondesk", [], {
+    platform: "darwin", signalTarget, spawnImpl: () => child,
+  });
+  child.emit("error", new Error("spawn failed"));
+  await assert.rejects(running, /spawn failed/);
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) assert.equal(signalTarget.listenerCount(signal), 0);
+});
+
+test("termination prevents an update restart even if native exited with the update code", async () => {
+  const dir = tempDir();
+  const requestPath = path.join(dir, "request.json");
+  fs.writeFileSync(requestPath, "{}");
+  let monitorStopped = false;
+  try {
+    const result = await orchestrate({
+      cwd: dir,
+      logger: quietLogger(),
+      updateStatePath: path.join(dir, "state.json"),
+      updateRequestPath: requestPath,
+      ensureBinaryImpl: async () => "/fake/moondesk",
+      cleanupOldBinaryVersionsImpl: () => {},
+      cleanupOldUpdateVersionsImpl: () => {},
+      startUpdateMonitorImpl: () => () => { monitorStopped = true; },
+      runNativeImpl: async () => ({ code: UPDATE_EXIT_CODE, signal: null, terminationSignal: "SIGTERM" }),
+      readUpdateRequestImpl: () => { throw new Error("termination must not enter updater"); },
+      installExactVersionImpl: async () => { throw new Error("termination must not install"); },
+      restartUpdatedWrapperImpl: async () => { throw new Error("termination must not restart"); },
+    });
+    assert.deepEqual(result, { code: 0, signal: null });
+    assert.equal(monitorStopped, true);
+    assert.equal(fs.existsSync(requestPath), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Unix launcher TERM and HUP wait for owned native and worker cleanup", {
+  skip: process.platform === "win32",
+  timeout: 60_000,
+}, async (t) => {
+  for (const signal of ["SIGTERM", "SIGHUP"]) {
+    const dir = tempDir();
+    const gate = path.join(dir, "finish-cleanup");
+    const workerPath = path.join(dir, "worker-日本語.js");
+    const nativePath = path.join(dir, "native-λ.js");
+    const launcherPath = path.join(dir, "launcher.js");
+    fs.writeFileSync(workerPath, [
+      'const fs = require("node:fs");',
+      'const keepAlive = setInterval(() => {}, 1000);',
+      'process.once("SIGTERM", () => {',
+      '  process.stdout.write(JSON.stringify({kind:"cleanup-pending"}) + "\\n");',
+      '  const cleanup = setInterval(() => {',
+      '    if (!fs.existsSync(process.argv[2])) return;',
+      '    clearInterval(cleanup); clearInterval(keepAlive);',
+      '    process.stdout.write(JSON.stringify({kind:"worker-cleaned"}) + "\\n", () => process.exit(0));',
+      '  }, 10);',
+      '});',
+      'process.send("ready");',
+    ].join("\n"));
+    fs.writeFileSync(nativePath, [
+      'const { spawn } = require("node:child_process");',
+      'const worker = spawn(process.execPath, [process.argv[2], process.argv[3]], {stdio:["ignore","inherit","inherit","ipc"]});',
+      'let stopping = false;',
+      'for (const signal of ["SIGTERM","SIGHUP"]) process.on(signal, () => {',
+      '  if (stopping) return; stopping = true;',
+      '  process.stdout.write(JSON.stringify({kind:"native-signal",signal}) + "\\n");',
+      '  worker.kill("SIGTERM");',
+      '});',
+      'worker.once("message", () => process.stdout.write(JSON.stringify({kind:"ready",native:process.pid,worker:worker.pid}) + "\\n"));',
+      'worker.once("close", (code) => process.stdout.write(JSON.stringify({kind:"native-cleaned"}) + "\\n", () => process.exit(code || 0)));',
+    ].join("\n"));
+    fs.writeFileSync(launcherPath, [
+      `const { runNative } = require(${JSON.stringify(path.join(__dirname, "moondesk.js"))});`,
+      'runNative(process.execPath, process.argv.slice(2)).then(result => {',
+      '  process.stdout.write(JSON.stringify({kind:"launcher-cleaned",result}) + "\\n");',
+      '  process.exitCode = result.code;',
+      '}).catch(error => { console.error(error); process.exitCode = 1; });',
+    ].join("\n"));
+
+    // This new group contains only this disposable fixture family. All normal
+    // signals go to the launcher PID; failure cleanup targets only its own group.
+    const launcher = spawn(process.execPath, [launcherPath, nativePath, workerPath, gate], {
+      detached: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let output = "", buffered = "", closed = false;
+    const records = [];
+    const seen = new Map();
+    const waiting = new Map();
+    const observe = (kind) => seen.has(kind) ? Promise.resolve(seen.get(kind)) :
+      new Promise((resolve, reject) => { waiting.set(kind, {resolve, reject}); });
+    const rejectWaiting = (error) => {
+      for (const pending of waiting.values()) pending.reject(error);
+      waiting.clear();
+    };
+    launcher.stdout.on("data", (chunk) => {
+      output += chunk;
+      buffered += chunk;
+      let newline;
+      while ((newline = buffered.indexOf("\n")) >= 0) {
+        const line = buffered.slice(0, newline);
+        buffered = buffered.slice(newline + 1);
+        let message;
+        try { message = JSON.parse(line); } catch { continue; }
+        records.push(message);
+        seen.set(message.kind, message);
+        waiting.get(message.kind)?.resolve(message);
+        waiting.delete(message.kind);
+      }
+    });
+    launcher.stderr.on("data", (chunk) => { output += chunk; });
+    const completed = new Promise((resolve, reject) => {
+      launcher.once("error", (error) => { rejectWaiting(error); reject(error); });
+      launcher.once("close", (code, childSignal) => {
+        closed = true;
+        rejectWaiting(new Error(`fixture closed before its expected event: ${output}`));
+        resolve({code, signal:childSignal});
+      });
+    });
+    completed.catch(() => {});
+    const bounded = async (promise, label, timeout = 15_000) => {
+      let timer;
+      try {
+        return await Promise.race([promise, new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`${label}: ${output}`)), timeout);
+        })]);
+      } finally { clearTimeout(timer); }
+    };
+    let bodyFailed = false;
+    try {
+      const ready = await bounded(observe("ready"), "fixture readiness timed out");
+      assert.ok(launcher.pid > 0);
+      process.kill(launcher.pid, signal);
+      await bounded(observe("cleanup-pending"), "termination did not reach owned worker");
+      assert.equal(launcher.exitCode, null, "wrapper exited before native cleanup completed");
+      assert.equal(launcher.signalCode, null);
+      fs.writeFileSync(gate, "finish");
+      assert.deepEqual(await bounded(completed, "fixture cleanup timed out"), {code:0, signal:null});
+      assert.deepEqual(records.filter(record => record.kind.endsWith("-cleaned")).map(record => record.kind),
+        ["worker-cleaned", "native-cleaned", "launcher-cleaned"]);
+      assert.equal(seen.get("native-signal").signal, signal);
+      assert.equal(seen.get("launcher-cleaned").result.terminationSignal, signal);
+      for (const pid of [ready.native, ready.worker]) {
+        assert.throws(() => process.kill(pid, 0), error => error.code === "ESRCH",
+          "owned descendant must be reaped before launcher completes");
+      }
+    } catch (error) {
+      bodyFailed = true;
+      throw error;
+    } finally {
+      const cleanupErrors = [];
+      try {
+        if (!closed && launcher.pid > 0) {
+          try { process.kill(-launcher.pid, "SIGKILL"); } catch (error) {
+            if (error.code !== "ESRCH") cleanupErrors.push(error);
+          }
+          await bounded(completed, "fixture emergency cleanup timed out", 2000);
+        }
+      } catch (error) {
+        cleanupErrors.push(error);
+      } finally {
+        try { fs.rmSync(dir, {recursive:true, force:true}); } catch (error) {
+          cleanupErrors.push(error);
+        }
+      }
+      for (const error of cleanupErrors) {
+        t.diagnostic(`Signal fixture cleanup (${signal}): ${error.stack || error.message || String(error)}`);
+      }
+      if (!bodyFailed && cleanupErrors.length) {
+        throw new AggregateError(cleanupErrors, "Signal fixture cleanup failed");
+      }
+    }
+  }
 });
 
 test("managed update environment variables never leak into npm or the restarted wrapper", () => {

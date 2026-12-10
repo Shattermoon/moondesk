@@ -500,6 +500,14 @@ Use read-only mode when mutation is unnecessary. For untrusted code, use a VM or
 > [!CAUTION]
 > Never share a workspace MCP URL. Treat it as a credential: anyone who can use it may be able to invoke the tools you exposed.
 
+## Connection status
+
+Each available workspace that is accepting requests shows **READY** after a successful connection handshake or tool exchange. Routine requests and a client's repeated initialization do not reopen the setup screen, and an idle ready workspace stays ready. An unfinished handshake shows **CONNECTING** for up to 15 seconds, then returns to **WAITING**; that timeout does not mean the connection succeeded. While viewing a single workspace, press **A** to return to All workspaces, including during connector setup.
+
+Restarting the host or tunnel, including a tunnel restart after changing the ngrok domain, clears connection readiness for every workspace. Rotating a workspace's MCP URL from the workspace manager clears only that workspace's readiness. Unavailable or draining workspaces do not count as ready; their stored handshake state is retained until a connection reset.
+
+MoonDesk keeps the `2025-11-25` MCP protocol with single JSON-RPC messages over stateless HTTP; JSON-RPC batches are not supported. Clients may probe discovery before falling back to the existing initialization exchange. A client's close request is acknowledged without disconnecting another client's work.
+
 ## Reference
 
 <details>
@@ -542,6 +550,7 @@ Workspace `AGENTS.md` instructions take priority.
 - When upgrading from older MoonDesk versions, a tab still using the legacy `MoonDesk` Terminal.app profile is restored to your Terminal default settings. This best-effort migration has a bounded timeout so an unresponsive Terminal or Automation prompt cannot indefinitely block startup.
 - Text clipping and expanded command wrapping preserve Unicode grapheme clusters and terminal-cell widths, including CJK text, emoji, and decomposed accents.
 - Set `MOONDESK_SKIP_MACOS_TERMINAL_PROFILE=1` only if you want to skip that legacy-profile migration.
+- On macOS and Linux, `SIGTERM` and `SIGHUP` trigger normal terminal restoration and cleanup of MoonDesk-owned processes. The npm launcher waits for that cleanup. Interactive Ctrl+C keeps its confirmation flow.
 
 </details>
 

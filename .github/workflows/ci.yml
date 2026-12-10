@@ -44,6 +44,12 @@ jobs:
         with:
           node-version: 24
 
+      - name: Install pinned MCP compatibility client
+        run: npm ci --prefix tests/mcp-client --ignore-scripts --no-audit --no-fund
+
+      - name: Verify legacy MCP clients and discovery fallback
+        run: cargo +stable test --locked official_mcp_sdk_legacy_clients -- --ignored --test-threads 1
+
       - name: Verify npm wrapper, installer, and package contents
         shell: bash
         run: |
@@ -126,6 +132,88 @@ jobs:
       - name: Run tests
         run: cargo +stable test --locked -- --test-threads 1
 
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+
+      - name: Verify native npm launcher and update lifecycle
+        run: node --test npm/install-binary.test.js npm/update-manager.test.js npm/moondesk.test.js
+
+      - name: Install pinned MCP compatibility client
+        run: npm ci --prefix tests/mcp-client --ignore-scripts --no-audit --no-fund
+
+      - name: Verify legacy MCP clients and discovery fallback
+        run: cargo +stable test --locked official_mcp_sdk_legacy_clients -- --ignored --test-threads 1
+
+      - name: Verify native clipboard round trip
+        timeout-minutes: 2
+        env:
+          MOONDESK_TEST_NATIVE_CLIPBOARD: '1'
+        run: cargo +stable test --locked clipboard::tests::native_clipboard_roundtrip_preserves_text -- --ignored --exact --test-threads 1
+
+      - name: Run owned browser lifecycle smoke
+        timeout-minutes: 10
+        run: cargo +stable test --locked owned_browser_runtime_is_lazy_and_recovers_after_child_exit -- --ignored --test-threads 1
+
+      - name: Run native browser input and screenshot smoke
+        timeout-minutes: 10
+        run: cargo +stable test --locked owned_browser_keyboard_input_and_native_shortcuts_work -- --ignored --test-threads 1
+
+      - name: Build and smoke-test release binary
+        run: |
+          cargo +stable build --release --locked
+          ./target/release/moondesk --version
+          ./target/release/moondesk clippymoon --help
+
+  macos-intel-rust:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.draft == false
+    name: macOS Intel Rust validation
+    runs-on: macos-15-intel
+
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --component clippy
+
+      - name: Run Clippy
+        run: cargo +stable clippy --all-targets --locked -- -D warnings
+
+      - name: Reject production panics and unchecked assumptions
+        run: cargo +stable clippy --bin moondesk --locked -- -D warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::unreachable
+
+      - name: Run tests
+        run: cargo +stable test --locked -- --test-threads 1
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+
+      - name: Verify native npm launcher and update lifecycle
+        run: node --test npm/install-binary.test.js npm/update-manager.test.js npm/moondesk.test.js
+
+      - name: Install pinned MCP compatibility client
+        run: npm ci --prefix tests/mcp-client --ignore-scripts --no-audit --no-fund
+
+      - name: Verify legacy MCP clients and discovery fallback
+        run: cargo +stable test --locked official_mcp_sdk_legacy_clients -- --ignored --test-threads 1
+
+      - name: Verify native clipboard round trip
+        timeout-minutes: 2
+        env:
+          MOONDESK_TEST_NATIVE_CLIPBOARD: '1'
+        run: cargo +stable test --locked clipboard::tests::native_clipboard_roundtrip_preserves_text -- --ignored --exact --test-threads 1
+
+      - name: Run owned browser lifecycle smoke
+        timeout-minutes: 10
+        run: cargo +stable test --locked owned_browser_runtime_is_lazy_and_recovers_after_child_exit -- --ignored --test-threads 1
+
+      - name: Run native browser input and screenshot smoke
+        timeout-minutes: 10
+        run: cargo +stable test --locked owned_browser_keyboard_input_and_native_shortcuts_work -- --ignored --test-threads 1
+
       - name: Build and smoke-test release binary
         run: |
           cargo +stable build --release --locked
@@ -180,9 +268,29 @@ jobs:
       - name: Run Windows developer toolchain smoke
         run: cargo +stable test --locked windows_developer_toolchain_smoke_uses_normal_host_environment -- --ignored
 
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+
+      - name: Install pinned MCP compatibility client
+        run: npm ci --prefix tests/mcp-client --ignore-scripts --no-audit --no-fund
+
+      - name: Verify legacy MCP clients and discovery fallback
+        run: cargo +stable test --locked official_mcp_sdk_legacy_clients -- --ignored --test-threads 1
+
+      - name: Verify native clipboard round trip
+        timeout-minutes: 2
+        env:
+          MOONDESK_TEST_NATIVE_CLIPBOARD: '1'
+        run: cargo +stable test --locked clipboard::tests::native_clipboard_roundtrip_preserves_text -- --ignored --exact --test-threads 1
+
+      - name: Run Windows native browser input and screenshot smoke
+        timeout-minutes: 10
+        run: cargo +stable test --locked owned_browser_keyboard_input_and_native_shortcuts_work -- --ignored --test-threads 1
+
       - name: Run Windows owned browser lifecycle smoke
         timeout-minutes: 10
-        run: cargo +stable test --locked windows_owned_browser_runtime_is_lazy_and_recovers_after_child_exit -- --ignored --test-threads 1
+        run: cargo +stable test --locked owned_browser_runtime_is_lazy_and_recovers_after_child_exit -- --ignored --test-threads 1
 
       - name: Run Windows browser presentation smoke
         timeout-minutes: 10

@@ -2,6 +2,7 @@ mod browser_cdp;
 mod browser_contract;
 mod browser_manager;
 mod browser_runtime;
+mod clipboard;
 mod clippymoon_gen;
 mod command;
 mod command_jobs;
@@ -15,9 +16,12 @@ mod mascot;
 mod mcp;
 mod ngrok;
 mod process_runner;
+#[cfg(all(test, unix))]
+mod process_test_support;
 mod server;
 mod state;
 mod terminal_compat;
+mod termination;
 mod theme;
 mod update;
 mod user_browser;
@@ -28,6 +32,7 @@ mod workspace_tools;
 mod workspaces;
 
 use browser_runtime::{BrowserPresentationChange, BrowserRuntime, DEFAULT_BROWSER_COMMAND_TIMEOUT};
+use clipboard::{copy as clipboard_copy, paste as clipboard_paste};
 use command_jobs::CommandJobManager;
 use crossterm::{
     ExecutableCommand,
@@ -239,6 +244,17 @@ impl Drop for TerminalRestoreGuard {
     }
 }
 
+async fn poll_ui_events() -> std::io::Result<bool> {
+    poll_ui_events_for(UI_POLL_INTERVAL).await
+}
+
+async fn poll_ui_events_for(interval: Duration) -> std::io::Result<bool> {
+    // The terminal poll is synchronous. Yield once per UI iteration so the
+    // outer termination select also runs while every state lock is ready.
+    tokio::task::yield_now().await;
+    event::poll(interval)
+}
+
 fn spawn_interrupt_listener(interrupts: InterruptState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
@@ -267,7 +283,35 @@ struct DashboardWorkspaceRow {
     id: WorkspaceId,
     name: String,
     availability: WorkspaceAvailability,
-    connected: bool,
+    accepting_requests: bool,
+    setup_in_progress: bool,
+    connection_ready: bool,
+}
+
+fn workspace_ready_for_display(
+    availability: WorkspaceAvailability,
+    accepting_requests: bool,
+    connection_ready: bool,
+) -> bool {
+    matches!(availability, WorkspaceAvailability::Available)
+        && accepting_requests
+        && connection_ready
+}
+
+impl DashboardWorkspaceRow {
+    fn is_ready(&self) -> bool {
+        workspace_ready_for_display(
+            self.availability,
+            self.accepting_requests,
+            self.connection_ready,
+        )
+    }
+
+    fn is_connecting(&self) -> bool {
+        workspace_ready_for_display(self.availability, self.accepting_requests, true)
+            && !self.connection_ready
+            && self.setup_in_progress
+    }
 }
 
 #[derive(Clone)]
@@ -287,7 +331,7 @@ struct UiSnapshot {
     browser_presentation: BrowserPresentation,
     port: u16,
     workspace_count: usize,
-    connected_workspace_count: usize,
+    ready_workspace_count: usize,
     workspaces: Vec<DashboardWorkspaceRow>,
     workspace_names: std::collections::HashMap<WorkspaceId, String>,
     mascot: mascot::MascotPack,
@@ -301,6 +345,29 @@ struct UiSnapshot {
 
 impl UiSnapshot {
     fn from_app(app: &AppState) -> Self {
+        let now_millis = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let workspaces: Vec<DashboardWorkspaceRow> = app
+            .workspaces
+            .iter()
+            .map(|workspace| DashboardWorkspaceRow {
+                id: workspace.id.clone(),
+                name: workspace.name.clone(),
+                availability: workspace_availability(&workspace.root),
+                accepting_requests: app
+                    .workspace_runtimes
+                    .get(&workspace.id)
+                    .is_some_and(|runtime| runtime.accepting_requests()),
+                setup_in_progress: workspace_setup_in_progress(
+                    &app.flows,
+                    &workspace.id,
+                    now_millis,
+                ),
+                connection_ready: app.workspace_connection_ready(&workspace.id),
+            })
+            .collect();
         Self {
             theme: app.theme.clone(),
             mode: app.mode,
@@ -317,24 +384,11 @@ impl UiSnapshot {
             browser_presentation: app.browser_presentation,
             port: app.port,
             workspace_count: app.workspaces.len(),
-            connected_workspace_count: app
-                .workspace_runtimes
-                .values()
-                .filter(|runtime| runtime.remote_connected())
-                .count(),
-            workspaces: app
-                .workspaces
+            ready_workspace_count: workspaces
                 .iter()
-                .map(|workspace| DashboardWorkspaceRow {
-                    id: workspace.id.clone(),
-                    name: workspace.name.clone(),
-                    availability: workspace_availability(&workspace.root),
-                    connected: app
-                        .workspace_runtimes
-                        .get(&workspace.id)
-                        .is_some_and(|runtime| runtime.remote_connected()),
-                })
-                .collect(),
+                .filter(|workspace| workspace.is_ready())
+                .count(),
+            workspaces,
             workspace_names: app
                 .workspaces
                 .iter()
@@ -348,6 +402,16 @@ impl UiSnapshot {
             usage_by_model: app.usage_by_model.clone(),
             session_usage_totals: app.session_usage_totals.clone(),
         }
+    }
+
+    fn has_ready_connection(&self, filter: &WorkspaceFilter) -> bool {
+        self.workspaces.iter().any(|workspace| {
+            workspace.is_ready()
+                && match filter {
+                    WorkspaceFilter::All => true,
+                    WorkspaceFilter::Workspace(id) => &workspace.id == id,
+                }
+        })
     }
 
     fn current_theme(&self) -> &'static theme::ThemeDef {
@@ -453,6 +517,22 @@ fn workspace_filter_from_index(
             .get(index - 1)
             .map(|workspace| WorkspaceFilter::Workspace(workspace.id.clone()))
             .unwrap_or(WorkspaceFilter::All)
+    }
+}
+
+fn clear_workspace_filter_on_key(
+    key: &crossterm::event::KeyEvent,
+    filter: &mut WorkspaceFilter,
+) -> bool {
+    if key.kind == KeyEventKind::Press
+        && key_has_plain_ui_modifiers(key)
+        && matches!(key.code, KeyCode::Char('a' | 'A'))
+        && *filter != WorkspaceFilter::All
+    {
+        *filter = WorkspaceFilter::All;
+        true
+    } else {
+        false
     }
 }
 
@@ -1333,13 +1413,29 @@ fn flow_bootstrap_complete(flow: &FlowLane) -> bool {
 
 fn flow_bootstrap_status_visible(flow: &FlowLane, now_millis: u128) -> bool {
     if !flow_bootstrap_complete(flow) {
-        return true;
+        return flow
+            .bootstrap_status_close_deadline_ms
+            .is_none_or(|deadline| now_millis < deadline);
     }
     if current_anim_segment(flow, now_millis).is_some() {
         return true;
     }
     flow.bootstrap_status_close_deadline_ms
         .is_some_and(|deadline| now_millis < deadline)
+}
+
+fn workspace_setup_in_progress(
+    flows: &[FlowLane],
+    workspace_id: &WorkspaceId,
+    now_millis: u128,
+) -> bool {
+    flows.iter().any(|flow| {
+        &flow.workspace_id == workspace_id
+            && flow.bootstrap_status_active
+            && flow.closing_started_ms.is_none()
+            && !flow_bootstrap_complete(flow)
+            && flow_bootstrap_status_visible(flow, now_millis)
+    })
 }
 
 fn flow_bootstrap_countdown_remaining_seconds(flow: &FlowLane, now_millis: u128) -> Option<u128> {
@@ -1350,9 +1446,21 @@ fn flow_bootstrap_countdown_remaining_seconds(flow: &FlowLane, now_millis: u128)
     Some(deadline.saturating_sub(now_millis).div_ceil(1000))
 }
 
-fn active_bootstrap_status_flow(app: &UiSnapshot, now_millis: u128) -> Option<&FlowLane> {
+fn active_bootstrap_status_flow<'a>(
+    app: &'a UiSnapshot,
+    workspace_filter: &WorkspaceFilter,
+    now_millis: u128,
+) -> Option<&'a FlowLane> {
+    if app.has_ready_connection(workspace_filter) {
+        return None;
+    }
     app.flows.iter().find(|flow| {
-        should_display_flow_row(flow)
+        let in_scope = match workspace_filter {
+            WorkspaceFilter::All => true,
+            WorkspaceFilter::Workspace(id) => &flow.workspace_id == id,
+        };
+        in_scope
+            && should_display_flow_row(flow)
             && flow.bootstrap_status_active
             && flow.closing_started_ms.is_none()
             && flow_bootstrap_status_visible(flow, now_millis)
@@ -1375,6 +1483,7 @@ fn should_show_connect_guide(app: &UiSnapshot, now_millis: u128) -> bool {
         && both_running
         && has_url
         && !app.remote_connected
+        && !app.has_ready_connection(&WorkspaceFilter::All)
         && visible_flow_count == 0
         && !within_connect_grace
 }
@@ -1388,9 +1497,9 @@ fn flow_bootstrap_status_lines(
     let action_label = latest_flow_action(flow);
     let bootstrap_complete = flow_bootstrap_complete(flow);
     let header_title = if bootstrap_complete {
-        "Initialize completed"
+        "Connection ready"
     } else {
-        "Initialize connector in progress"
+        "Connector setup in progress"
     };
     let call_text = trim_line(&format!("call {action_label}"), FLOW_ROW_CELLS);
     let call_offset = flow_call_offset(&call_text);
@@ -1454,12 +1563,18 @@ fn flow_bootstrap_status_lines(
             None => "Completed.".to_string(),
         }
     } else {
-        "Auto closes after initialize is completed.".to_string()
+        "Closes on readiness or after 15s.".to_string()
     };
     lines.push(Line::from(Span::styled(
         format!("  {footer_text}"),
         Style::default().fg(palette.muted_fg),
     )));
+    if !bootstrap_complete {
+        lines.push(Line::from(Span::styled(
+            "  Timeout does not mean connected.",
+            Style::default().fg(palette.muted_fg),
+        )));
+    }
     lines
 }
 
@@ -1495,139 +1610,6 @@ fn build_animation_snapshot(app: &UiSnapshot) -> Vec<String> {
         return Vec::new();
     }
     rows
-}
-
-#[cfg(target_os = "macos")]
-fn clipboard_copy(text: &str) -> bool {
-    let mut child = match std::process::Command::new("/usr/bin/pbcopy")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(_) => return false,
-    };
-
-    let Some(mut stdin) = child.stdin.take() else {
-        let _ = child.wait();
-        return false;
-    };
-
-    if stdin.write_all(text.as_bytes()).is_err() {
-        drop(stdin);
-        let _ = child.wait();
-        return false;
-    }
-
-    drop(stdin);
-
-    match child.wait() {
-        Ok(status) => status.success(),
-        Err(_) => false,
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn clipboard_copy(text: &str) -> bool {
-    let mut child = match std::process::Command::new("clip.exe")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(_) => return false,
-    };
-
-    let Some(mut stdin) = child.stdin.take() else {
-        let _ = child.wait();
-        return false;
-    };
-
-    if stdin.write_all(text.as_bytes()).is_err() {
-        drop(stdin);
-        let _ = child.wait();
-        return false;
-    }
-
-    drop(stdin);
-
-    match child.wait() {
-        Ok(status) => status.success(),
-        Err(_) => false,
-    }
-}
-
-#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-fn clipboard_copy(text: &str) -> bool {
-    use base64::Engine as _;
-
-    let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
-    let mut out = stdout();
-    write!(out, "\x1b]52;c;{encoded}\x07")
-        .and_then(|_| out.flush())
-        .is_ok()
-}
-
-#[cfg(target_os = "macos")]
-fn clipboard_paste() -> Option<String> {
-    let output = std::process::Command::new("/usr/bin/pbpaste")
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    String::from_utf8(output.stdout)
-        .ok()
-        .filter(|text| !text.is_empty())
-}
-
-#[cfg(target_os = "windows")]
-fn clipboard_paste() -> Option<String> {
-    let output = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-Command", "Get-Clipboard -Raw"])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    String::from_utf8(output.stdout)
-        .ok()
-        .filter(|text| !text.is_empty())
-}
-
-#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-fn clipboard_paste() -> Option<String> {
-    const CLIPBOARD_COMMANDS: &[(&str, &[&str])] = &[
-        ("wl-paste", &["-n"]),
-        ("xclip", &["-selection", "clipboard", "-o"]),
-        ("xsel", &["--clipboard", "--output"]),
-    ];
-
-    for (program, args) in CLIPBOARD_COMMANDS {
-        let output = match std::process::Command::new(program)
-            .args(*args)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .output()
-        {
-            Ok(output) if output.status.success() => output,
-            _ => continue,
-        };
-
-        if let Ok(text) = String::from_utf8(output.stdout)
-            && !text.is_empty()
-        {
-            return Some(text);
-        }
-    }
-
-    None
 }
 
 fn key_is_clipboard_paste(key: &crossterm::event::KeyEvent) -> bool {
@@ -2541,6 +2523,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(message) => return Err(std::io::Error::other(message).into()),
     }
 
+    let mut termination = termination::TerminationSignals::install()?;
     let port_value = std::env::var("PORT")
         .ok()
         .filter(|value| !value.trim().is_empty());
@@ -2557,7 +2540,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Attaching another project is a non-interactive client action, so do it
     // before any terminal-profile bootstrap. This keeps `cd project && moondesk`
     // fast on macOS as well as Windows/Linux when a host is already running.
-    if port_hosts_moondesk(port).await {
+    let host_running = tokio::select! {
+        biased;
+        _ = termination.recv() => return Ok(()),
+        running = port_hosts_moondesk(port) => running,
+    };
+    if host_running {
         let attach_root = match bootstrap_workspace_root(
             std::path::Path::new(&workspace_root),
             workspace_root_explicitly_configured,
@@ -2570,7 +2558,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
         };
-        match attach_workspace_to_running_host(port, &attach_root).await {
+        let attached = tokio::select! {
+            biased;
+            _ = termination.recv() => return Ok(()),
+            result = attach_workspace_to_running_host(port, &attach_root) => result,
+        };
+        match attached {
             Ok(result) => {
                 if result.already_registered {
                     println!(
@@ -2610,10 +2603,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 eprintln!("Choose the project folder MoonDesk should use instead.");
                 loop {
-                    let Some(selected) = pick_workspace_folder()
-                        .await
-                        .map_err(std::io::Error::other)?
-                    else {
+                    let selected = tokio::select! {
+                        _ = termination.recv() => return Ok(()),
+                        selected = pick_workspace_folder() => selected,
+                    };
+                    let Some(selected) = selected.map_err(std::io::Error::other)? else {
                         return Err(std::io::Error::other(
                             "MoonDesk needs a workspace folder before first launch; folder selection was cancelled",
                         )
@@ -2647,13 +2641,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let backend = ColorCompatBackend::for_environment(CrosstermBackend::new(stdout()));
     let mut terminal = Terminal::new(backend)?;
 
-    let result = run_app(
-        &mut terminal,
-        state.clone(),
-        interrupts.clone(),
-        &mut interrupt_listener,
-    )
-    .await;
+    let mut browser_runtime_on_exit = None;
+    let result = tokio::select! {
+        biased;
+        _ = termination.recv() => Ok(AppExit::Quit),
+        result = run_app(
+            &mut terminal,
+            state.clone(),
+            interrupts.clone(),
+            &mut interrupt_listener,
+            &mut browser_runtime_on_exit,
+        ) => result,
+    };
 
     interrupts.begin_shutdown();
     let terminal_restore_result = terminal_guard.restore();
@@ -2680,7 +2679,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = handle.await;
     }
     command_jobs.cancel_all().await;
+    if let Some(runtime) = browser_runtime_on_exit.take() {
+        runtime.stop().await;
+    }
     ngrok::stop(state.clone()).await;
+    if let Err(error) = flush_config(&state, false).await {
+        eprintln!("MoonDesk warning: could not persist settings on shutdown: {error}");
+    }
     state.lock().await.clear_remote_connection_state();
 
     if let Some(listener) = interrupt_listener.take() {
@@ -2715,6 +2720,7 @@ async fn run_app(
     state: SharedState,
     interrupts: InterruptState,
     interrupt_listener: &mut Option<tokio::task::JoinHandle<()>>,
+    browser_runtime_on_exit: &mut Option<Arc<BrowserRuntime>>,
 ) -> Result<AppExit, Box<dyn std::error::Error>> {
     // Draw mode selection screen
     loop {
@@ -2724,7 +2730,7 @@ async fn run_app(
         };
         terminal.draw(|f| draw_mode_select(f, current_theme, current_tool_mode))?;
 
-        if event::poll(UI_POLL_INTERVAL)?
+        if poll_ui_events().await?
             && let Event::Key(key) = event::read()?
         {
             if key.kind != KeyEventKind::Press {
@@ -2784,7 +2790,7 @@ async fn run_app(
 
     // Start services
     let (ui_event_tx, ui_event_rx) = ui_event_channel();
-    let mut services = start_services(state.clone(), ui_event_tx)
+    let mut services = start_services(state.clone(), ui_event_tx, browser_runtime_on_exit)
         .await
         .map_err(std::io::Error::other)?;
     while services
@@ -3019,7 +3025,7 @@ async fn run_ngrok_auth_setup(
             }
         })?;
 
-        if !event::poll(UI_POLL_INTERVAL)? {
+        if !poll_ui_events().await? {
             continue;
         }
         match event::read()? {
@@ -3070,7 +3076,7 @@ async fn run_ngrok_auth_setup(
                     }
                     KeyCode::Char(c) => {
                         if key_is_clipboard_paste(&key) {
-                            if let Some(text) = clipboard_paste() {
+                            if let Some(text) = clipboard_paste().await {
                                 input.push_str(&normalize_ngrok_authtoken_input(&text));
                                 error_message = None;
                             }
@@ -3080,7 +3086,7 @@ async fn run_ngrok_auth_setup(
                         }
                     }
                     KeyCode::Insert if key_is_clipboard_paste(&key) => {
-                        if let Some(text) = clipboard_paste() {
+                        if let Some(text) = clipboard_paste().await {
                             input.push_str(&normalize_ngrok_authtoken_input(&text));
                             error_message = None;
                         }
@@ -3096,7 +3102,7 @@ async fn run_ngrok_auth_setup(
                 if matches!(mouse.kind, MouseEventKind::Up(MouseButton::Left))
                     && rect_contains(ngrok_setup_copy_area, mouse.column, mouse.row) =>
             {
-                let message = if clipboard_copy(NGROK_SETUP_URL) {
+                let message = if clipboard_copy(NGROK_SETUP_URL).await {
                     "Copied!"
                 } else {
                     "Copy failed"
@@ -3144,7 +3150,7 @@ async fn run_ngrok_domain_setup(
             );
         })?;
 
-        if !event::poll(UI_POLL_INTERVAL)? {
+        if !poll_ui_events().await? {
             continue;
         }
         match event::read()? {
@@ -3198,7 +3204,7 @@ async fn run_ngrok_domain_setup(
                     }
                     KeyCode::Char(c) => {
                         if key_is_clipboard_paste(&key) {
-                            if let Some(text) = clipboard_paste() {
+                            if let Some(text) = clipboard_paste().await {
                                 input.push_str(&normalize_ngrok_domain_input(&text));
                                 error_message = None;
                             }
@@ -3208,7 +3214,7 @@ async fn run_ngrok_domain_setup(
                         }
                     }
                     KeyCode::Insert if key_is_clipboard_paste(&key) => {
-                        if let Some(text) = clipboard_paste() {
+                        if let Some(text) = clipboard_paste().await {
                             input.push_str(&normalize_ngrok_domain_input(&text));
                             error_message = None;
                         }
@@ -3600,7 +3606,7 @@ async fn run_prompt(
     loop {
         terminal.draw(|f| draw_prompt(f, palette, prompt_title, &input))?;
 
-        if crossterm::event::poll(std::time::Duration::from_millis(100))? {
+        if poll_ui_events_for(std::time::Duration::from_millis(100)).await? {
             let event = crossterm::event::read()?;
             match event {
                 crossterm::event::Event::Paste(text) => {
@@ -3617,13 +3623,13 @@ async fn run_prompt(
                             input.pop();
                         }
                         crossterm::event::KeyCode::Insert if key_is_clipboard_paste(&key) => {
-                            if let Some(text) = clipboard_paste() {
+                            if let Some(text) = clipboard_paste().await {
                                 input.push_str(&text);
                             }
                         }
                         crossterm::event::KeyCode::Char(c) => {
                             if key_is_clipboard_paste(&key) {
-                                if let Some(text) = clipboard_paste() {
+                                if let Some(text) = clipboard_paste().await {
                                     input.push_str(&text);
                                 }
                             } else if !key
@@ -3646,10 +3652,32 @@ async fn run_prompt(
 struct WorkspaceUiRow {
     config: WorkspaceConfig,
     availability: WorkspaceAvailability,
-    connected: bool,
+    setup_in_progress: bool,
+    connection_ready: bool,
     accepting_requests: bool,
     in_flight_requests: usize,
     request_count: u64,
+}
+
+impl WorkspaceUiRow {
+    fn is_ready(&self) -> bool {
+        workspace_ready_for_display(
+            self.availability,
+            self.accepting_requests,
+            self.connection_ready,
+        )
+    }
+
+    fn status_label(&self) -> &'static str {
+        match (self.availability, self.accepting_requests) {
+            (WorkspaceAvailability::Protected, _) => "BLOCKED",
+            (WorkspaceAvailability::Unavailable, _) => "UNAVAILABLE",
+            (_, false) => "DRAINING",
+            _ if self.connection_ready => "READY",
+            _ if self.setup_in_progress => "CONNECTING",
+            _ => "WAITING",
+        }
+    }
 }
 
 async fn workspace_ui_snapshot(
@@ -3660,6 +3688,10 @@ async fn workspace_ui_snapshot(
     Vec<WorkspaceUiRow>,
 ) {
     let app = state.lock().await;
+    let now_millis = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
     let public_base = app.ngrok_url.clone().or_else(|| {
         app.ngrok_domain
             .as_ref()
@@ -3673,7 +3705,12 @@ async fn workspace_ui_snapshot(
             WorkspaceUiRow {
                 config: workspace.clone(),
                 availability: workspace_availability(&workspace.root),
-                connected: runtime.is_some_and(|runtime| runtime.remote_connected()),
+                setup_in_progress: workspace_setup_in_progress(
+                    &app.flows,
+                    &workspace.id,
+                    now_millis,
+                ),
+                connection_ready: app.workspace_connection_ready(&workspace.id),
                 accepting_requests: runtime.is_some_and(|runtime| runtime.accepting_requests()),
                 in_flight_requests: runtime.map_or(0, |runtime| runtime.in_flight_requests()),
                 request_count: runtime.map_or(0, |runtime| runtime.request_count()),
@@ -3803,14 +3840,61 @@ fn macos_folder_picker_cancelled(stderr: &str) -> bool {
     stderr.contains("(-128)") || stderr.to_ascii_lowercase().contains("user canceled")
 }
 
+#[cfg(any(not(target_os = "windows"), test))]
+fn selected_folder_path(output: &[u8]) -> Result<Option<PathBuf>, String> {
+    let selected = std::str::from_utf8(output)
+        .map_err(|_| "folder picker returned a path that is not UTF-8".to_string())?;
+    // Native command-line pickers append one newline. Spaces, tabs and
+    // newlines that belong to the folder name must remain intact.
+    let selected = selected.strip_suffix('\n').unwrap_or(selected);
+    Ok((!selected.is_empty()).then(|| PathBuf::from(selected)))
+}
+
+#[cfg(not(target_os = "windows"))]
+async fn run_folder_picker_program(
+    command: tokio::process::Command,
+) -> std::io::Result<std::process::Output> {
+    use tokio::io::AsyncReadExt as _;
+    async fn read_output(reader: impl tokio::io::AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
+        const MAX_BYTES: u64 = 64 * 1024;
+        let mut output = Vec::new();
+        reader.take(MAX_BYTES + 1).read_to_end(&mut output).await?;
+        if output.len() as u64 > MAX_BYTES {
+            return Err(std::io::Error::other(
+                "folder picker output exceeded its limit",
+            ));
+        }
+        Ok(output)
+    }
+    // A folder dialog has no user-facing time limit. Its process and pipes
+    // still belong to this future, so TERM/HUP cancellation closes it promptly.
+    let mut child = process_runner::spawn_owned_program(command)?;
+    drop(child.take_stdin());
+    let stdout = child
+        .take_stdout()
+        .ok_or_else(|| std::io::Error::other("folder picker stdout unavailable"))?;
+    let stderr = child
+        .take_stderr()
+        .ok_or_else(|| std::io::Error::other("folder picker stderr unavailable"))?;
+    let (stdout, stderr, status) =
+        tokio::try_join!(read_output(stdout), read_output(stderr), child.wait(),)?;
+    child.disarm().await;
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 #[cfg(target_os = "macos")]
-fn pick_workspace_folder_blocking() -> Result<Option<PathBuf>, String> {
-    let output = std::process::Command::new("/usr/bin/osascript")
-        .args([
-            "-e",
-            "POSIX path of (choose folder with prompt \"Choose a MoonDesk workspace\")",
-        ])
-        .output()
+async fn pick_workspace_folder() -> Result<Option<PathBuf>, String> {
+    let mut command = tokio::process::Command::new("/usr/bin/osascript");
+    command.args([
+        "-e",
+        "POSIX path of (choose folder with prompt \"Choose a MoonDesk workspace\")",
+    ]);
+    let output = run_folder_picker_program(command)
+        .await
         .map_err(|error| format!("failed to open the macOS folder picker: {error}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -3823,16 +3907,11 @@ fn pick_workspace_folder_blocking() -> Result<Option<PathBuf>, String> {
             format!("macOS folder picker failed: {stderr}")
         });
     }
-    let selected = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if selected.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(PathBuf::from(selected)))
-    }
+    selected_folder_path(&output.stdout)
 }
 
 #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-fn pick_workspace_folder_blocking() -> Result<Option<PathBuf>, String> {
+async fn pick_workspace_folder() -> Result<Option<PathBuf>, String> {
     const PICKERS: &[(&str, &[&str])] = &[
         (
             "zenity",
@@ -3845,7 +3924,9 @@ fn pick_workspace_folder_blocking() -> Result<Option<PathBuf>, String> {
         ("kdialog", &["--getexistingdirectory"]),
     ];
     for (program, args) in PICKERS {
-        let output = match std::process::Command::new(program).args(*args).output() {
+        let mut command = tokio::process::Command::new(program);
+        command.args(*args);
+        let output = match run_folder_picker_program(command).await {
             Ok(output) => output,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(format!("failed to open {program}: {error}")),
@@ -3853,12 +3934,7 @@ fn pick_workspace_folder_blocking() -> Result<Option<PathBuf>, String> {
         if !output.status.success() {
             return Ok(None);
         }
-        let selected = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        return if selected.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(PathBuf::from(selected)))
-        };
+        return selected_folder_path(&output.stdout);
     }
     Err("no supported graphical folder picker was found (install zenity or kdialog)".into())
 }
@@ -3876,13 +3952,6 @@ async fn pick_workspace_folder() -> Result<Option<PathBuf>, String> {
     receiver
         .await
         .map_err(|_| "Windows Explorer picker thread exited unexpectedly".to_string())?
-}
-
-#[cfg(not(target_os = "windows"))]
-async fn pick_workspace_folder() -> Result<Option<PathBuf>, String> {
-    tokio::task::spawn_blocking(pick_workspace_folder_blocking)
-        .await
-        .map_err(|error| format!("folder picker task failed: {error}"))?
 }
 
 #[derive(Default)]
@@ -4035,7 +4104,7 @@ async fn run_workspaces(
             )
         })?;
 
-        if !event::poll(UI_POLL_INTERVAL)? {
+        if !poll_ui_events().await? {
             continue;
         }
         let Some(action) = workspace_action_from_event(event::read()?, &hit_areas) else {
@@ -4241,7 +4310,7 @@ async fn run_workspaces(
                 confirm_remove = None;
                 match selected_url.as_deref() {
                     Some(url) => {
-                        message = Some(if clipboard_copy(url) {
+                        message = Some(if clipboard_copy(url).await {
                             "MCP URL copied".into()
                         } else {
                             "Copy failed".into()
@@ -4291,11 +4360,11 @@ fn draw_workspaces(f: &mut Frame, view: WorkspacesView<'_>, hit_areas: &mut Work
         ])
         .split(area);
 
-    let connected = rows.iter().filter(|row| row.connected).count();
+    let ready = rows.iter().filter(|row| row.is_ready()).count();
     let header = Paragraph::new(format!(
-        "  Workspaces  {} registered · {} connected",
+        "  Workspaces  {} registered · {} ready",
         rows.len(),
-        connected
+        ready
     ))
     .style(
         Style::default()
@@ -4335,13 +4404,7 @@ fn draw_workspaces(f: &mut Frame, view: WorkspacesView<'_>, hit_areas: &mut Work
         .enumerate()
         .map(|(offset, row)| {
             let index = list_start + offset;
-            let status = match (row.availability, row.connected, row.accepting_requests) {
-                (WorkspaceAvailability::Protected, _, _) => "BLOCKED",
-                (WorkspaceAvailability::Unavailable, _, _) => "UNAVAILABLE",
-                (_, _, false) => "DRAINING",
-                (_, true, true) => "CONNECTED",
-                _ => "READY",
-            };
+            let status = row.status_label();
             let marker = if index == selected { ">" } else { " " };
             let style = if index == selected {
                 Style::default()
@@ -4410,13 +4473,7 @@ fn draw_workspaces(f: &mut Frame, view: WorkspacesView<'_>, hit_areas: &mut Work
         WorkspaceAvailability::Protected => "Blocked (protected system directory)",
         WorkspaceAvailability::Unavailable => "Unavailable",
     };
-    let connection = if row.availability == WorkspaceAvailability::Protected {
-        "Blocked"
-    } else if row.connected {
-        "Connected"
-    } else {
-        "Ready"
-    };
+    let connection = row.status_label();
     let url = match (selected_url, reveal_url) {
         (Some(url), true) => url.to_string(),
         (Some(_), false) => MCP_URL_MASK.to_string(),
@@ -4723,7 +4780,7 @@ async fn run_settings(
             )
         })?;
 
-        if event::poll(UI_POLL_INTERVAL)?
+        if poll_ui_events().await?
             && let Event::Key(key) = event::read()?
         {
             if key.kind != KeyEventKind::Press {
@@ -4740,7 +4797,7 @@ async fn run_settings(
             {
                 confirm_reset_token_billing = false;
                 companion_action_notice = Some(
-                    if clipboard_copy(code) {
+                    if clipboard_copy(code).await {
                         "Repair code copied."
                     } else {
                         "Could not copy repair code."
@@ -4948,7 +5005,7 @@ async fn run_settings(
                             let worker_url = app.worker_public_mcp_url();
                             drop(app);
                             worker_connector_notice = Some(match worker_url {
-                                Some(url) if clipboard_copy(&url) => {
+                                Some(url) if clipboard_copy(&url).await => {
                                     "Generalized Worker connector URL copied. Configure it once in the fixed Worker ChatGPT account with Authentication: None."
                                         .into()
                                 }
@@ -5750,6 +5807,7 @@ async fn start_companion_bridge(
 async fn start_services(
     state: SharedState,
     ui_events: UiEventSender,
+    browser_runtime_on_exit: &mut Option<Arc<BrowserRuntime>>,
 ) -> Result<StartedServices, String> {
     let (port, mode, workspace_ids, worker_broker, managed_chat_broker) = {
         let app = state.lock().await;
@@ -5811,6 +5869,9 @@ async fn start_services(
     let browser_runtime = mode
         .browser_enabled()
         .then(|| Arc::new(BrowserRuntime::new(state.clone())));
+    // Preserve ownership before publishing services. Cancellation during startup
+    // or a nested UI dialog still reaches the common runtime shutdown path.
+    *browser_runtime_on_exit = browser_runtime.clone();
 
     let host_control_token: Arc<str> = Arc::from(format!("{}{}", Uuid::new_v4(), Uuid::new_v4()));
     let host_runtime = write_host_runtime_registration(port, &host_control_token)
@@ -6168,7 +6229,7 @@ async fn run_tui(
             Duration::from_millis(250)
         };
 
-        if event::poll(poll_interval)? {
+        if poll_ui_events_for(poll_interval).await? {
             match event::read()? {
                 Event::Key(key) => {
                     if key.kind != KeyEventKind::Press {
@@ -6182,6 +6243,16 @@ async fn run_tui(
                         continue;
                     }
                     if matches!(key.code, KeyCode::Char(_)) && !key_has_plain_ui_modifiers(&key) {
+                        continue;
+                    }
+                    if clear_workspace_filter_on_key(&key, &mut workspace_filter) {
+                        workspace_scroll = 0;
+                        reset_filtered_navigation(
+                            (&mut log_scroll, &mut log_follow_tail),
+                            (&mut command_scroll, &mut command_follow_tail),
+                            (&mut selected_log, &mut selected_command),
+                            (&mut expanded_log, &mut expanded_command),
+                        );
                         continue;
                     }
                     match key.code {
@@ -6687,7 +6758,7 @@ async fn run_tui(
                             if start != end {
                                 let text = extract_from_screen(&screen_lines, start, end);
                                 if !text.is_empty() {
-                                    let message = if clipboard_copy(&text) {
+                                    let message = if clipboard_copy(&text).await {
                                         "Copied!"
                                     } else {
                                         "Copy failed"
@@ -6770,7 +6841,7 @@ async fn run_tui(
                                         }
                                     });
                                     if let Some(text) = copy_value {
-                                        let message = if clipboard_copy(&text) {
+                                        let message = if clipboard_copy(&text).await {
                                             "Copied!"
                                         } else {
                                             "Copy failed"
@@ -6951,7 +7022,7 @@ async fn run_browser_presentation_confirm(
     loop {
         let theme = { state.lock().await.current_theme() };
         terminal.draw(|f| draw_browser_presentation_confirm(f, theme, presentation))?;
-        if !event::poll(UI_POLL_INTERVAL)? {
+        if !poll_ui_events().await? {
             continue;
         }
         if let Event::Key(key) = event::read()? {
@@ -7113,7 +7184,7 @@ async fn run_quit_confirm(
             draw_quit_confirm(f, theme, registered, connected, in_flight, active_commands)
         })?;
         let _ = interrupts.take_pending();
-        if !event::poll(UI_POLL_INTERVAL)? {
+        if !poll_ui_events().await? {
             continue;
         }
         if let Event::Key(key) = event::read()? {
@@ -7319,7 +7390,7 @@ async fn run_update_confirm(
         };
 
         terminal.draw(|f| draw_update_confirm(f, theme, update_info, active_commands))?;
-        if !event::poll(UI_POLL_INTERVAL)? {
+        if !poll_ui_events().await? {
             continue;
         }
         if let Event::Key(key) = event::read()? {
@@ -7522,7 +7593,7 @@ async fn run_changelog_notice(
     loop {
         let theme = { state.lock().await.current_theme() };
         terminal.draw(|f| draw_changelog_notice(f, theme, notice))?;
-        if !event::poll(UI_POLL_INTERVAL)? {
+        if !poll_ui_events().await? {
             continue;
         }
         if let Event::Key(key) = event::read()? {
@@ -7722,11 +7793,17 @@ fn draw_inline_workspaces(
                 WorkspaceAvailability::Unavailable => {
                     ("○", " unavailable", Style::default().fg(palette.muted_fg))
                 }
-                WorkspaceAvailability::Available if workspace.connected => {
-                    ("●", " connected", Style::default().fg(palette.success_fg))
+                WorkspaceAvailability::Available if !workspace.accepting_requests => {
+                    ("○", " DRAINING", Style::default().fg(palette.warning_fg))
+                }
+                WorkspaceAvailability::Available if workspace.is_ready() => {
+                    ("●", " READY", Style::default().fg(palette.success_fg))
+                }
+                WorkspaceAvailability::Available if workspace.is_connecting() => {
+                    ("○", " CONNECTING", Style::default().fg(palette.warning_fg))
                 }
                 WorkspaceAvailability::Available => {
-                    ("○", " idle", Style::default().fg(palette.muted_fg))
+                    ("○", " WAITING", Style::default().fg(palette.muted_fg))
                 }
             };
             let available_width = row_width.saturating_sub(4 + status.chars().count());
@@ -7843,7 +7920,7 @@ fn draw_ui(f: &mut Frame, context: UiRenderContext<'_>) {
         .filter(|flow| should_display_flow_row(flow))
         .count() as u16;
     let show_guide = should_show_connect_guide(app, now_millis);
-    let bootstrap_status_flow = active_bootstrap_status_flow(app, now_millis);
+    let bootstrap_status_flow = active_bootstrap_status_flow(app, workspace_filter, now_millis);
     let show_workspace_pane = !show_guide
         && bootstrap_status_flow.is_none()
         && area.width >= DASHBOARD_THREE_COLUMN_MIN_WIDTH;
@@ -7872,7 +7949,15 @@ fn draw_ui(f: &mut Frame, context: UiRenderContext<'_>) {
         .split(area);
 
     // ── Header ──
-    let header = Paragraph::new(if area.width >= 90 {
+    let header = Paragraph::new(if *workspace_filter != WorkspaceFilter::All {
+        if area.width >= 60 {
+            "  MoonDesk  [a] All workspaces"
+        } else if area.width >= 36 {
+            "  [a] All workspaces"
+        } else {
+            "  [a] All"
+        }
+    } else if area.width >= 90 {
         "  MoonDesk - Turns ChatGPT Web into a coding agent"
     } else {
         "  MoonDesk"
@@ -8166,23 +8251,24 @@ fn draw_ui(f: &mut Frame, context: UiRenderContext<'_>) {
             Line::from(spans)
         },
         {
-            let mut spans = vec![status_label("Remote")];
-            if app.remote_connected {
-                spans.push(Span::styled(
-                    "V",
-                    Style::default()
-                        .fg(palette.success_fg)
-                        .add_modifier(Modifier::BOLD),
-                ));
+            let (label, color) = if app.has_ready_connection(&WorkspaceFilter::All) {
+                ("READY", palette.success_fg)
+            } else if app
+                .workspaces
+                .iter()
+                .any(DashboardWorkspaceRow::is_connecting)
+            {
+                ("CONNECTING", palette.warning_fg)
             } else {
-                spans.push(Span::styled(
-                    "X",
-                    Style::default()
-                        .fg(palette.danger_fg)
-                        .add_modifier(Modifier::BOLD),
-                ));
-            }
-            Line::from(spans)
+                ("WAITING", palette.muted_fg)
+            };
+            Line::from(vec![
+                status_label("Remote"),
+                Span::styled(
+                    label,
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
+                ),
+            ])
         },
         usage_line(
             &app.session_usage_totals,
@@ -8207,8 +8293,8 @@ fn draw_ui(f: &mut Frame, context: UiRenderContext<'_>) {
                 status_label("Workspaces"),
                 Span::styled(
                     format!(
-                        "{} registered · {} connected · [w] manage",
-                        app.workspace_count, app.connected_workspace_count
+                        "{} registered · {} ready · [w] manage",
+                        app.workspace_count, app.ready_workspace_count
                     ),
                     Style::default().fg(palette.secondary_fg),
                 ),
@@ -8236,7 +8322,7 @@ fn draw_ui(f: &mut Frame, context: UiRenderContext<'_>) {
     if show_flow_panel && visible_flow_slots > 0 {
         status_lines.push(Line::from(""));
         if visible_flow_count == 0 {
-            let call_text = if app.remote_connected {
+            let call_text = if app.has_ready_connection(&WorkspaceFilter::All) {
                 "awaiting request"
             } else {
                 "awaiting connection"
@@ -9138,7 +9224,9 @@ mod tests {
                 id: id.clone(),
                 name: (*name).to_string(),
                 availability: WorkspaceAvailability::Available,
-                connected: *connected,
+                accepting_requests: true,
+                setup_in_progress: false,
+                connection_ready: *connected,
             })
             .collect();
         snapshot.workspace_names = rows
@@ -9146,9 +9234,8 @@ mod tests {
             .map(|(id, name, _)| (id.clone(), (*name).to_string()))
             .collect();
         snapshot.workspace_count = rows.len();
-        snapshot.connected_workspace_count =
-            rows.iter().filter(|(_, _, connected)| *connected).count();
-        snapshot.remote_connected = snapshot.connected_workspace_count > 0;
+        snapshot.ready_workspace_count = rows.iter().filter(|(_, _, connected)| *connected).count();
+        snapshot.remote_connected = snapshot.ready_workspace_count > 0;
     }
 
     fn test_log(sequence: u64, workspace_id: Option<WorkspaceId>, message: &str) -> LogEntry {
@@ -10050,6 +10137,38 @@ mod tests {
     }
 
     #[test]
+    fn folder_picker_preserves_filename_whitespace_and_unicode() {
+        let expected = std::path::PathBuf::from("/tmp/café e\u{301} 界  ");
+        assert_eq!(
+            super::selected_folder_path("/tmp/café e\u{301} 界  \n".as_bytes()).unwrap(),
+            Some(expected)
+        );
+        assert_eq!(
+            super::selected_folder_path(b"/tmp/name\n\n").unwrap(),
+            Some(std::path::PathBuf::from("/tmp/name\n"))
+        );
+        assert_eq!(super::selected_folder_path(b"\n").unwrap(), None);
+        assert!(super::selected_folder_path(&[0xff, b'\n']).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn folder_picker_cancellation_does_not_wait_for_dialog_exit() {
+        let fixture = crate::process_test_support::DescendantFixture::new("folder-picker");
+        let command = tokio::process::Command::from(fixture.command(false));
+        let operation = tokio::spawn(super::run_folder_picker_program(command));
+        let witness = fixture.wait_ready_async().await;
+        let started = std::time::Instant::now();
+        operation.abort();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), operation)
+            .await
+            .expect("picker cancellation must be bounded");
+        assert!(result.unwrap_err().is_cancelled());
+        fixture.assert_stopped_async(witness).await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
     fn interrupt_state_tracks_running_and_shutdown_phases() {
         let interrupts = InterruptState::default();
         assert!(!interrupts.shutdown_started());
@@ -10685,7 +10804,9 @@ mod tests {
             id: workspace,
             name: "SiteGPT".into(),
             availability: WorkspaceAvailability::Available,
-            connected: true,
+            accepting_requests: true,
+            setup_in_progress: false,
+            connection_ready: true,
         }];
         assert!(!reconcile_workspace_filter(&mut filter, &present));
         assert!(reconcile_workspace_filter(&mut filter, &[]));
@@ -10824,8 +10945,8 @@ mod tests {
         assert!(rendered.text.contains("Status"));
         assert!(rendered.text.contains("Workspaces [focused]"));
         assert!(rendered.text.contains("ClippyMoon"));
-        assert!(rendered.text.contains("● SiteGPT connected"));
-        assert!(rendered.text.contains("○ KUBA idle"));
+        assert!(rendered.text.contains("● SiteGPT READY"));
+        assert!(rendered.text.contains("○ KUBA WAITING"));
         assert!(rendered.dashboard_hits.workspaces.is_some());
         assert_eq!(rendered.dashboard_hits.workspace_rows.len(), 3);
         assert!(rendered.bottom_areas.shell_commands.is_some());
@@ -10907,7 +11028,7 @@ mod tests {
         assert!(
             rendered
                 .text
-                .contains("2 registered · 1 connected · [w] manage")
+                .contains("2 registered · 1 ready · [w] manage")
         );
         assert!(!rendered.text.contains("Workspaces [focused]"));
         assert!(rendered.bottom_areas.shell_commands.is_some());
@@ -10932,7 +11053,9 @@ mod tests {
                 id: id.clone(),
                 name: name.clone(),
                 availability: WorkspaceAvailability::Available,
-                connected: *connected,
+                accepting_requests: true,
+                setup_in_progress: false,
+                connection_ready: *connected,
             })
             .collect();
         snapshot.workspace_names = rows
@@ -10940,8 +11063,7 @@ mod tests {
             .map(|(id, name, _)| (id.clone(), name.clone()))
             .collect();
         snapshot.workspace_count = rows.len();
-        snapshot.connected_workspace_count =
-            rows.iter().filter(|(_, _, connected)| *connected).count();
+        snapshot.ready_workspace_count = rows.iter().filter(|(_, _, connected)| *connected).count();
         let last_id = rows.last().expect("last workspace").0.clone();
         let filter = WorkspaceFilter::Workspace(last_id.clone());
         let rendered = render_dashboard(
@@ -11402,6 +11524,617 @@ mod tests {
         let rendered = settings_fixture_text(&buffer);
         assert!(rendered.contains("Reconnect or refresh"));
         assert!(rendered.contains("MoonDesk connector"));
+    }
+
+    fn assert_settings_entry_is_visible(rendered: &RenderedDashboard, width: u16) {
+        let hit = rendered
+            .dashboard_hits
+            .settings
+            .expect("settings stays clickable");
+        assert!(
+            hit.right() < width,
+            "settings stays inside the header border"
+        );
+        assert_eq!(hit.y, 1);
+        let label: String = rendered
+            .text
+            .lines()
+            .nth(hit.y as usize)
+            .expect("settings header line")
+            .chars()
+            .skip(hit.x as usize)
+            .take(hit.width as usize)
+            .collect();
+        assert_eq!(label, "[s] Settings", "button and hitbox stay aligned");
+    }
+
+    #[test]
+    fn connection_setup_deadline_bounds_incomplete_overlay_visibility() {
+        let mut flow = test_flow(test_workspace_id(1), "pending", "initialize", false);
+        flow.bootstrap_status_active = true;
+        flow.bootstrap_status_close_deadline_ms = Some(15_000);
+        assert!(super::flow_bootstrap_status_visible(&flow, 14_999));
+        assert!(!super::flow_bootstrap_status_visible(&flow, 15_000));
+        assert!(!super::flow_bootstrap_status_visible(&flow, 30_000));
+        flow.bootstrap_status_close_deadline_ms = None;
+        assert!(super::flow_bootstrap_status_visible(&flow, 30_000));
+    }
+
+    #[test]
+    fn connection_setup_does_not_cover_ready_workspaces_or_cross_filters() {
+        let mut snapshot = test_dashboard_snapshot("moondesk-connection-scopes");
+        let ready_id = test_workspace_id(1);
+        let pending_id = test_workspace_id(2);
+        configure_dashboard_workspaces(
+            &mut snapshot,
+            &[
+                (ready_id.clone(), "Ready project", true),
+                (pending_id.clone(), "Connecting project", true),
+            ],
+        );
+        snapshot.server_running = true;
+        snapshot.workspaces[1].connection_ready = false;
+        snapshot.workspaces[1].setup_in_progress = true;
+        snapshot.ready_workspace_count = 1;
+        let mut flow = test_flow(pending_id.clone(), "pending", "initialize", false);
+        flow.bootstrap_status_active = true;
+        snapshot.flows = vec![flow];
+        assert!(super::active_bootstrap_status_flow(&snapshot, &WorkspaceFilter::All, 0).is_none());
+
+        let rendered = render_dashboard(
+            &snapshot,
+            160,
+            45,
+            DashboardFocus::Logs,
+            &WorkspaceFilter::All,
+            None,
+            None,
+        );
+        assert!(!rendered.text.contains("Connector setup in progress"));
+        assert!(rendered.dashboard_hits.workspaces.is_some());
+        assert_settings_entry_is_visible(&rendered, 160);
+
+        for (workspace_id, expect_setup) in [(ready_id, false), (pending_id, true)] {
+            let filter = WorkspaceFilter::Workspace(workspace_id);
+            let mut filtered = snapshot.clone();
+            super::apply_workspace_observability_filter(&mut filtered, &filter, &HashMap::new());
+            assert_eq!(
+                super::active_bootstrap_status_flow(&filtered, &filter, 0).is_some(),
+                expect_setup
+            );
+            let rendered = render_dashboard(
+                &filtered,
+                160,
+                45,
+                DashboardFocus::Logs,
+                &filter,
+                None,
+                None,
+            );
+            assert_eq!(
+                rendered.text.contains("Connector setup in progress"),
+                expect_setup
+            );
+            assert_settings_entry_is_visible(&rendered, 160);
+        }
+    }
+
+    #[test]
+    fn filtered_connection_setup_can_return_to_all_from_every_layout() {
+        let mut snapshot = test_dashboard_snapshot("moondesk-connection-filter-exit");
+        let ready_id = test_workspace_id(1);
+        let pending_id = test_workspace_id(2);
+        configure_dashboard_workspaces(
+            &mut snapshot,
+            &[
+                (ready_id, "Ready project", true),
+                (pending_id.clone(), "Pending project", false),
+            ],
+        );
+        snapshot.server_running = true;
+        snapshot.workspaces[1].setup_in_progress = true;
+        let mut flow = test_flow(pending_id.clone(), "pending", "initialize", false);
+        flow.bootstrap_status_active = true;
+        flow.bootstrap_status_close_deadline_ms = Some(u128::MAX);
+        snapshot.flows = vec![flow];
+
+        for (width, height) in [(160, 45), (80, 24), (60, 20), (40, 15)] {
+            let mut filter = WorkspaceFilter::Workspace(pending_id.clone());
+            let mut filtered = snapshot.clone();
+            apply_workspace_observability_filter(&mut filtered, &filter, &HashMap::new());
+            let pending = render_dashboard(
+                &filtered,
+                width,
+                height,
+                DashboardFocus::Logs,
+                &filter,
+                None,
+                None,
+            );
+            assert!(
+                pending
+                    .text
+                    .lines()
+                    .nth(1)
+                    .expect("header")
+                    .contains("[a] All workspaces")
+            );
+            assert_settings_entry_is_visible(&pending, width);
+            if width == 160 {
+                assert!(pending.text.contains("Connector setup in progress"));
+                assert!(pending.text.contains("Closes on readiness or after 15s."));
+                assert!(pending.text.contains("Timeout does not mean connected."));
+                assert!(pending.dashboard_hits.workspaces.is_none());
+            }
+
+            for modifiers in [
+                KeyModifiers::CONTROL,
+                KeyModifiers::ALT,
+                KeyModifiers::SUPER,
+            ] {
+                assert!(!super::clear_workspace_filter_on_key(
+                    &KeyEvent::new(KeyCode::Char('a'), modifiers),
+                    &mut filter
+                ));
+                assert_eq!(filter, WorkspaceFilter::Workspace(pending_id.clone()));
+            }
+            assert!(super::clear_workspace_filter_on_key(
+                &KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT),
+                &mut filter
+            ));
+            assert_eq!(filter, WorkspaceFilter::All);
+            let all = render_dashboard(
+                &snapshot,
+                width,
+                height,
+                DashboardFocus::Logs,
+                &filter,
+                None,
+                None,
+            );
+            assert!(!all.text.contains("Connector setup in progress"));
+            assert_settings_entry_is_visible(&all, width);
+            if width == 160 {
+                assert!(all.dashboard_hits.workspaces.is_some());
+                assert!(all.text.contains("Ready project READY"));
+            }
+        }
+    }
+
+    #[test]
+    fn connection_setup_keeps_settings_accessible_in_every_mode_and_compact_size() {
+        let mut snapshot = test_dashboard_snapshot("moondesk-pending-connection-settings");
+        snapshot.server_running = true;
+        let workspace_id = snapshot.workspaces[0].id.clone();
+        let mut flow = test_flow(workspace_id, "pending", "initialize", false);
+        flow.bootstrap_status_active = true;
+        snapshot.flows = vec![flow];
+        assert!(super::active_bootstrap_status_flow(&snapshot, &WorkspaceFilter::All, 0).is_some());
+        for mode in [
+            super::Mode::Computer,
+            super::Mode::Browser,
+            super::Mode::Both,
+        ] {
+            snapshot.mode = mode;
+            for (width, height) in [(80, 24), (60, 20), (40, 15)] {
+                let rendered = render_dashboard(
+                    &snapshot,
+                    width,
+                    height,
+                    DashboardFocus::Logs,
+                    &WorkspaceFilter::All,
+                    None,
+                    None,
+                );
+                assert_settings_entry_is_visible(&rendered, width);
+            }
+        }
+    }
+
+    async fn render_workspace_manager(state: &super::SharedState) -> String {
+        let (current_theme, _, rows) = super::workspace_ui_snapshot(state).await;
+        let backend = TestBackend::new(160, 40);
+        let mut terminal = Terminal::new(backend).expect("create manage workspaces terminal");
+        let mut hits = WorkspaceHitAreas::default();
+        terminal
+            .draw(|frame| {
+                super::draw_workspaces(
+                    frame,
+                    super::WorkspacesView {
+                        current_theme,
+                        rows: &rows,
+                        selected: 0,
+                        selected_url: None,
+                        reveal_url: false,
+                        message: None,
+                        confirm_rotate: false,
+                        confirm_remove: false,
+                    },
+                    &mut hits,
+                );
+            })
+            .expect("render manage workspaces");
+        settings_fixture_text(terminal.backend().buffer())
+    }
+
+    #[tokio::test]
+    async fn workspace_status_views_distinguish_contact_expiry_and_legacy_readiness() {
+        use super::state::ServerUiEvent;
+        let workspace = std::env::temp_dir().join(format!(
+            "moondesk-workspace-status-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&workspace).expect("create status fixture");
+        let mut app = AppState::new_for_test(
+            3200,
+            workspace.to_string_lossy().into_owned(),
+            workspace.join("config.toml"),
+        )
+        .expect("create status app");
+        app.mode = super::Mode::Computer;
+        app.server_running = true;
+        app.ngrok_running = true;
+        app.is_returning_user = true;
+        app.workspaces[0].name = "Fixture".into();
+        let workspace_id = app.workspaces[0].id.clone();
+        let state = std::sync::Arc::new(tokio::sync::Mutex::new(app));
+
+        for (method, expire_setup, status, ready_count) in [
+            (None, false, "WAITING", 0),
+            (Some("initialize"), false, "CONNECTING", 0),
+            (None, true, "WAITING", 0),
+            (Some("notifications/initialized"), false, "READY", 1),
+        ] {
+            if let Some(method) = method {
+                let mut app = state.lock().await;
+                app.apply_server_ui_event(ServerUiEvent::SetRemoteConnected {
+                    workspace_id: workspace_id.clone(),
+                    connected: true,
+                });
+                app.apply_server_ui_event(ServerUiEvent::RecordFlow {
+                    workspace_id: workspace_id.clone(),
+                    flow_id: "stateless".into(),
+                    events: vec![method.into()],
+                    direction: super::FlowDirection::Forward,
+                });
+                if method == "initialize" {
+                    app.apply_server_ui_event(ServerUiEvent::RecordFlow {
+                        workspace_id: workspace_id.clone(),
+                        flow_id: "stateless".into(),
+                        events: vec![method.into()],
+                        direction: super::FlowDirection::Backward,
+                    });
+                }
+                app.apply_server_ui_event(ServerUiEvent::McpRequestCompleted {
+                    workspace_id: workspace_id.clone(),
+                    method: method.into(),
+                    successful: true,
+                });
+            }
+            if expire_setup {
+                let mut app = state.lock().await;
+                for flow in &mut app.flows {
+                    flow.bootstrap_status_close_deadline_ms = Some(0);
+                }
+                assert!(
+                    app.remote_connected,
+                    "observed contact remains separate from readiness"
+                );
+            }
+            let snapshot = {
+                let app = state.lock().await;
+                UiSnapshot::from_app(&app)
+            };
+            assert_eq!(snapshot.ready_workspace_count, ready_count);
+
+            // The selector uses the same view model even while the setup panel covers it.
+            let mut terminal =
+                Terminal::new(TestBackend::new(55, 10)).expect("create inline workspaces terminal");
+            let mut hits = DashboardHitAreas::default();
+            let mut scroll = 0;
+            let mut visible = 0;
+            terminal
+                .draw(|frame| {
+                    let area = frame.area();
+                    super::draw_inline_workspaces(
+                        frame,
+                        &snapshot,
+                        area,
+                        &WorkspaceFilter::All,
+                        true,
+                        (&mut scroll, &mut visible),
+                        &mut hits,
+                    );
+                })
+                .expect("render inline workspaces");
+            let inline = settings_fixture_text(terminal.backend().buffer());
+            assert!(inline.contains(&format!("Fixture {status}")));
+
+            let dashboard = render_dashboard(
+                &snapshot,
+                160,
+                45,
+                DashboardFocus::Workspaces,
+                &WorkspaceFilter::All,
+                None,
+                None,
+            );
+            assert_eq!(
+                dashboard.text.contains("Connector setup in progress"),
+                status == "CONNECTING"
+            );
+            assert_settings_entry_is_visible(&dashboard, 160);
+            if status != "CONNECTING" {
+                assert!(dashboard.text.contains(&format!("Fixture {status}")));
+                let compact = render_dashboard(
+                    &snapshot,
+                    100,
+                    40,
+                    DashboardFocus::Logs,
+                    &WorkspaceFilter::All,
+                    None,
+                    None,
+                );
+                assert!(
+                    compact
+                        .text
+                        .contains(&format!("1 registered · {ready_count} ready · [w] manage"))
+                );
+                assert!(
+                    compact
+                        .text
+                        .lines()
+                        .any(|line| line.contains("Remote") && line.contains(status))
+                );
+            }
+
+            let text = render_workspace_manager(&state).await;
+            assert!(text.contains(&format!("1 registered · {ready_count} ready")));
+            assert!(text.contains(&format!("[{status}]")));
+            assert!(
+                text.lines()
+                    .any(|line| line.contains("Connector") && line.contains(status))
+            );
+        }
+        let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    #[tokio::test]
+    async fn workspace_ready_counts_exclude_draining_and_unavailable_roots() {
+        use super::state::ServerUiEvent;
+        let workspace = std::env::temp_dir().join(format!(
+            "moondesk-workspace-ready-count-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&workspace).expect("create readiness fixture");
+        let mut app = AppState::new_for_test(
+            3200,
+            workspace.to_string_lossy().into_owned(),
+            workspace.join("config.toml"),
+        )
+        .expect("create readiness app");
+        app.mode = super::Mode::Computer;
+        app.server_running = true;
+        app.is_returning_user = true;
+        app.workspaces[0].name = "Fixture".into();
+        let workspace_id = app.workspaces[0].id.clone();
+        app.apply_server_ui_event(ServerUiEvent::McpRequestCompleted {
+            workspace_id: workspace_id.clone(),
+            method: "tools/list".into(),
+            successful: true,
+        });
+        let state = std::sync::Arc::new(tokio::sync::Mutex::new(app));
+
+        for (stage, status, ready_count) in [
+            (0, "READY", 1),
+            (1, "DRAINING", 0),
+            (2, "READY", 1),
+            (3, "UNAVAILABLE", 0),
+        ] {
+            {
+                let app = state.lock().await;
+                let runtime = app
+                    .workspace_runtimes
+                    .get(&workspace_id)
+                    .expect("workspace runtime");
+                if stage == 1 {
+                    runtime.revoke();
+                }
+                if stage == 2 {
+                    runtime.enable();
+                }
+                assert!(
+                    app.workspace_connection_ready(&workspace_id),
+                    "display eligibility must not erase RPC readiness"
+                );
+            }
+            if stage == 3 {
+                std::fs::remove_dir_all(&workspace).expect("make fixture root unavailable");
+            }
+            let snapshot = {
+                let app = state.lock().await;
+                UiSnapshot::from_app(&app)
+            };
+            assert_eq!(snapshot.ready_workspace_count, ready_count);
+            assert_eq!(
+                snapshot.has_ready_connection(&WorkspaceFilter::All),
+                ready_count == 1
+            );
+            let dashboard = render_dashboard(
+                &snapshot,
+                160,
+                45,
+                DashboardFocus::Workspaces,
+                &WorkspaceFilter::All,
+                None,
+                None,
+            );
+            let row_status = if status == "UNAVAILABLE" {
+                "unavailable"
+            } else {
+                status
+            };
+            assert!(dashboard.text.contains(&format!("Fixture {row_status}")));
+            let compact = render_dashboard(
+                &snapshot,
+                100,
+                40,
+                DashboardFocus::Logs,
+                &WorkspaceFilter::All,
+                None,
+                None,
+            );
+            assert!(
+                compact
+                    .text
+                    .contains(&format!("1 registered · {ready_count} ready · [w] manage"))
+            );
+            let remote = if ready_count == 1 { "READY" } else { "WAITING" };
+            assert!(
+                compact
+                    .text
+                    .lines()
+                    .any(|line| line.contains("Remote") && line.contains(remote))
+            );
+            let manager = render_workspace_manager(&state).await;
+            assert!(manager.contains(&format!("1 registered · {ready_count} ready")));
+            assert!(manager.contains(&format!("[{status}]")));
+            assert!(
+                manager
+                    .lines()
+                    .any(|line| line.contains("Connector") && line.contains(status))
+            );
+        }
+        assert!(!super::workspace_ready_for_display(
+            WorkspaceAvailability::Protected,
+            true,
+            true
+        ));
+        let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn connection_readiness_survives_stateless_handshakes_and_idle_rendering() {
+        use super::state::ServerUiEvent;
+        for ready_method in ["notifications/initialized", "tools/list", "tools/call"] {
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let workspace =
+                std::env::temp_dir().join(format!("moondesk-connection-ready-{unique}"));
+            std::fs::create_dir_all(&workspace).expect("create test workspace");
+            let mut app = AppState::new_for_test(
+                3200,
+                workspace.to_string_lossy().into_owned(),
+                workspace.join("config.toml"),
+            )
+            .expect("create test app");
+            app.server_running = true;
+            app.ngrok_running = true;
+            app.ngrok_url = Some("https://synthetic.example.test".into());
+            let workspace_id = app.workspaces[0].id.clone();
+            app.apply_server_ui_event(ServerUiEvent::RecordFlow {
+                workspace_id: workspace_id.clone(),
+                flow_id: "stateless-first".into(),
+                events: vec!["initialize".into()],
+                direction: super::FlowDirection::Forward,
+            });
+            app.apply_server_ui_event(ServerUiEvent::McpRequestCompleted {
+                workspace_id: workspace_id.clone(),
+                method: "initialize".into(),
+                successful: true,
+            });
+            let pending = UiSnapshot::from_app(&app);
+            assert!(
+                super::active_bootstrap_status_flow(&pending, &WorkspaceFilter::All, 0).is_some()
+            );
+            app.apply_server_ui_event(ServerUiEvent::McpRequestCompleted {
+                workspace_id: workspace_id.clone(),
+                method: ready_method.into(),
+                successful: false,
+            });
+            assert!(
+                !app.workspace_connection_ready(&workspace_id),
+                "failed {ready_method} cannot establish readiness"
+            );
+            app.apply_server_ui_event(ServerUiEvent::McpRequestCompleted {
+                workspace_id: workspace_id.clone(),
+                method: ready_method.into(),
+                successful: true,
+            });
+            assert!(
+                app.workspace_connection_ready(&workspace_id),
+                "{ready_method} establishes readiness"
+            );
+
+            // A later stateless request uses a different flow ID and repeats initialization.
+            app.apply_server_ui_event(ServerUiEvent::RecordFlow {
+                workspace_id: workspace_id.clone(),
+                flow_id: "stateless-next".into(),
+                events: vec!["initialize".into()],
+                direction: super::FlowDirection::Forward,
+            });
+            app.apply_server_ui_event(ServerUiEvent::McpRequestCompleted {
+                workspace_id: workspace_id.clone(),
+                method: "initialize".into(),
+                successful: true,
+            });
+            let mut ready = UiSnapshot::from_app(&app);
+            assert!(ready.workspaces[0].connection_ready);
+            assert!(
+                super::active_bootstrap_status_flow(&ready, &WorkspaceFilter::All, u128::MAX)
+                    .is_none()
+            );
+            for (width, height) in [(80, 24), (60, 20), (40, 15)] {
+                let rendered = render_dashboard(
+                    &ready,
+                    width,
+                    height,
+                    DashboardFocus::Logs,
+                    &WorkspaceFilter::All,
+                    None,
+                    None,
+                );
+                assert!(!rendered.text.contains("Connector setup in progress"));
+                assert_settings_entry_is_visible(&rendered, width);
+            }
+
+            // Transport activity is allowed to go idle without losing established readiness.
+            ready.remote_connected = false;
+            ready.last_remote_activity_ms = Some(0);
+            ready.is_returning_user = false;
+            ready.flows.clear();
+            assert!(!super::should_show_connect_guide(&ready, u128::MAX));
+            let rendered = render_dashboard(
+                &ready,
+                80,
+                24,
+                DashboardFocus::Logs,
+                &WorkspaceFilter::All,
+                None,
+                None,
+            );
+            assert!(
+                rendered
+                    .text
+                    .lines()
+                    .any(|line| line.contains("Remote") && line.contains("READY"))
+            );
+            assert_settings_entry_is_visible(&rendered, 80);
+            let idle = render_dashboard(
+                &ready,
+                160,
+                45,
+                DashboardFocus::Logs,
+                &WorkspaceFilter::All,
+                None,
+                None,
+            );
+            assert!(idle.text.contains("awaiting request"));
+            assert!(!idle.text.contains("awaiting connection"));
+            let _ = std::fs::remove_dir_all(workspace);
+        }
     }
 
     #[test]

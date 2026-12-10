@@ -1337,21 +1337,36 @@ impl BrowserRuntime {
         }
     }
 
+    // Callers hold the operation lock. Keep ownership registered across the await so a
+    // cancelled teardown can be completed by the next stop or browser operation.
+    async fn shutdown_registered_transport(&self, transport: &Arc<BrowserCdpTransport>) {
+        transport.shutdown().await;
+        let mut runtime = self.runtime.lock().await;
+        if runtime
+            .transport
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, transport))
+        {
+            runtime.transport = None;
+            runtime.routing.clear();
+        }
+    }
+
     async fn ensure_transport(
         &self,
         deadline: tokio::time::Instant,
     ) -> Result<(Arc<BrowserCdpTransport>, bool), String> {
         let (stale, has_started) = {
-            let mut runtime = self.runtime.lock().await;
+            let runtime = self.runtime.lock().await;
             if let Some(transport) = runtime.transport.as_ref()
                 && transport.is_alive()
             {
                 return Ok((transport.clone(), false));
             }
-            (runtime.transport.take(), runtime.has_started)
+            (runtime.transport.clone(), runtime.has_started)
         };
         if let Some(stale) = stale {
-            stale.shutdown().await;
+            self.shutdown_registered_transport(&stale).await;
         }
 
         let presentation = if let Some(state) = &self.state {
@@ -1398,14 +1413,14 @@ impl BrowserRuntime {
                 .transport
                 .as_ref()
                 .is_some_and(|current| Arc::ptr_eq(current, expected));
-            let transport = matches.then(|| runtime.transport.take()).flatten();
+            let transport = matches.then(|| runtime.transport.clone()).flatten();
             if transport.is_some() {
                 runtime.routing.clear();
             }
             transport
         };
         if let Some(transport) = transport {
-            transport.shutdown().await;
+            self.shutdown_registered_transport(&transport).await;
         }
         if let Some(state) = &self.state {
             let mut app = state.lock().await;
@@ -1454,14 +1469,14 @@ impl BrowserRuntime {
 
         let transport = {
             let mut runtime = self.runtime.lock().await;
-            let transport = runtime.transport.take();
+            let transport = runtime.transport.clone();
             if transport.is_some() {
                 runtime.routing.clear();
             }
             transport
         };
         if let Some(transport) = transport {
-            transport.shutdown().await;
+            self.shutdown_registered_transport(&transport).await;
         }
 
         let mut app = state.lock().await;
@@ -1666,12 +1681,12 @@ impl BrowserRuntime {
         let _operation = self.operation.lock().await;
         let transport = {
             let mut runtime = self.runtime.lock().await;
-            let transport = runtime.transport.take();
+            let transport = runtime.transport.clone();
             runtime.routing.clear();
             transport
         };
         if let Some(transport) = transport {
-            transport.shutdown().await;
+            self.shutdown_registered_transport(&transport).await;
         }
         if let Some(state) = &self.state {
             state.lock().await.browser_runtime_running = false;
@@ -4437,10 +4452,187 @@ mod tests {
         let _ = std::fs::remove_dir_all(root_b);
     }
 
-    #[cfg(windows)]
     #[tokio::test]
-    #[ignore = "serialized Windows owned browser lifecycle smoke"]
-    async fn windows_owned_browser_runtime_is_lazy_and_recovers_after_child_exit() {
+    #[ignore = "serialized native browser keyboard and rendered-pixel smoke"]
+    async fn owned_browser_keyboard_input_and_native_shortcuts_work() {
+        async fn invoke(
+            runtime: &BrowserRuntime,
+            workspace: &str,
+            command: &str,
+            arguments: Value,
+        ) -> BrowserCommandOutput {
+            let args =
+                crate::browser_contract::browser_structured_arguments_to_cli(command, &arguments)
+                    .expect("valid browser smoke arguments");
+            let output = runtime
+                .run(workspace, command, &args, DEFAULT_BROWSER_COMMAND_TIMEOUT)
+                .await
+                .unwrap_or_else(|error| panic!("{command} failed: {error}"));
+            assert!(output.success(), "{command} failed: {output:?}");
+            output
+        }
+
+        let workspace = std::env::temp_dir().join(format!(
+            "moondesk-browser-input-日本語-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&workspace).expect("create Unicode browser workspace");
+        let workspace_str = workspace.to_string_lossy().into_owned();
+        let runtime = BrowserRuntime::standalone();
+        let fixture = "<!doctype html><meta charset=utf-8><title>Keyboard parity</title><textarea id=editor>seed</textarea><script>const editor=document.getElementById('editor');editor.focus();editor.setSelectionRange(4,4);window.inputEvents=[];editor.addEventListener('input',()=>inputEvents.push(editor.value));</script>";
+        let url = format!(
+            "data:text/html;base64,{}",
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, fixture)
+        );
+        invoke(
+            &runtime,
+            &workspace_str,
+            "new_page",
+            serde_json::json!({ "url": url }),
+        )
+        .await;
+        for key in ["a", "B", "Shift+a", "Enter"] {
+            invoke(
+                &runtime,
+                &workspace_str,
+                "press_key",
+                serde_json::json!({ "key": key }),
+            )
+            .await;
+        }
+        let typed = invoke(
+            &runtime,
+            &workspace_str,
+            "evaluate_script",
+            serde_json::json!({ "function": "() => document.getElementById('editor').value === 'seedaBA\\n' && inputEvents.length === 4 ? 'INPUT_OK' : JSON.stringify({value:editor.value,events:inputEvents})" }),
+        ).await;
+        assert!(
+            typed.stdout.contains("INPUT_OK"),
+            "text or Enter input was lost: {typed:?}"
+        );
+
+        invoke(
+            &runtime,
+            &workspace_str,
+            "type_text",
+            serde_json::json!({ "text": "λ🙂" }),
+        )
+        .await;
+        let select_all = if cfg!(target_os = "macos") {
+            "Meta+a"
+        } else {
+            "Control+a"
+        };
+        invoke(
+            &runtime,
+            &workspace_str,
+            "press_key",
+            serde_json::json!({ "key": select_all }),
+        )
+        .await;
+        let selected = invoke(
+            &runtime,
+            &workspace_str,
+            "evaluate_script",
+            serde_json::json!({ "function": "() => editor.selectionStart === 0 && editor.selectionEnd === editor.value.length ? 'SELECTION_OK' : JSON.stringify({start:editor.selectionStart,end:editor.selectionEnd,value:editor.value})" }),
+        ).await;
+        assert!(
+            selected.stdout.contains("SELECTION_OK"),
+            "native select-all failed: {selected:?}"
+        );
+        invoke(
+            &runtime,
+            &workspace_str,
+            "press_key",
+            serde_json::json!({ "key": "Backspace" }),
+        )
+        .await;
+        invoke(
+            &runtime,
+            &workspace_str,
+            "type_text",
+            serde_json::json!({ "text": "cross platform", "submitKey": "Enter" }),
+        )
+        .await;
+        let submitted = invoke(
+            &runtime,
+            &workspace_str,
+            "evaluate_script",
+            serde_json::json!({ "function": "() => editor.value === 'cross platform\\n' ? 'SUBMIT_OK' : JSON.stringify(editor.value)" }),
+        ).await;
+        assert!(
+            submitted.stdout.contains("SUBMIT_OK"),
+            "type_text submit lost Enter: {submitted:?}"
+        );
+        invoke(
+            &runtime,
+            &workspace_str,
+            "resize_page",
+            serde_json::json!({ "width": 640, "height": 480 }),
+        )
+        .await;
+        invoke(
+            &runtime,
+            &workspace_str,
+            "take_screenshot",
+            serde_json::json!({ "format": "png", "filePath": "keyboard-parity.png" }),
+        )
+        .await;
+        let png =
+            std::fs::read(workspace.join("keyboard-parity.png")).expect("read rendered screenshot");
+        assert!(png.len() > 24, "screenshot must contain a PNG header");
+        assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        assert_eq!(
+            u32::from_be_bytes(png[16..20].try_into().expect("PNG width")),
+            640
+        );
+        assert_eq!(
+            u32::from_be_bytes(png[20..24].try_into().expect("PNG height")),
+            480
+        );
+        runtime.stop().await;
+        let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    #[tokio::test]
+    #[ignore = "serialized native owned browser lifecycle smoke"]
+    async fn owned_browser_runtime_is_lazy_and_recovers_after_child_exit() {
+        async fn cancel_stop_while_process_is_owned(
+            runtime: &BrowserRuntime,
+            transport: &Arc<BrowserCdpTransport>,
+        ) -> PathBuf {
+            let directory = transport.runtime_directory_for_test().to_path_buf();
+            assert!(transport.is_alive());
+            assert!(directory.exists());
+            transport
+                .with_shutdown_blocked(async {
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        tokio::select! {
+                            biased;
+                            _ = runtime.stop() => panic!("stop completed while process teardown was blocked"),
+                            _ = async {
+                                while transport.is_alive() {
+                                    tokio::task::yield_now().await;
+                                }
+                            } => {}
+                        }
+                    })
+                    .await
+                    .expect("stop must begin before the cancellation watchdog");
+                    let retained = runtime
+                        .runtime
+                        .lock()
+                        .await
+                        .transport
+                        .clone()
+                        .expect("cancelled stop must retain transport ownership");
+                    assert!(Arc::ptr_eq(&retained, transport));
+                    assert!(directory.exists(), "a live owned browser must retain its profile");
+                })
+                .await;
+            directory
+        }
+
         let workspace = std::env::temp_dir().join(format!(
             "moondesk-owned-browser-lifecycle-{}",
             uuid::Uuid::new_v4()
@@ -4574,7 +4766,14 @@ mod tests {
         let second_pid = second_transport.pid().await.expect("second transport pid");
         assert_ne!(first_pid, second_pid);
 
+        let cancelled_directory =
+            cancel_stop_while_process_is_owned(&second_runtime, &second_transport).await;
         second_runtime.stop().await;
+        assert!(second_runtime.runtime.lock().await.transport.is_none());
+        assert!(
+            !cancelled_directory.exists(),
+            "final stop must remove the cancelled profile"
+        );
         assert!(!second_transport.is_alive());
         assert!(
             first_transport.is_alive(),
@@ -4613,7 +4812,37 @@ mod tests {
         let replacement_pid = replacement.pid().await.expect("replacement pid");
         assert_ne!(replacement_pid, first_pid);
 
+        let cancelled_directory = cancel_stop_while_process_is_owned(&runtime, &replacement).await;
+        let after_cancel = runtime
+            .run(
+                &workspace_str,
+                "list_pages",
+                &[],
+                DEFAULT_BROWSER_COMMAND_TIMEOUT,
+            )
+            .await
+            .expect("a browser operation must finish retained teardown before restarting");
+        assert!(
+            after_cancel.success(),
+            "restart after cancelled stop failed: {after_cancel:?}"
+        );
+        assert!(after_cancel.restarted);
+        assert!(
+            !cancelled_directory.exists(),
+            "restart must remove the retained old profile"
+        );
+        let final_transport = runtime
+            .runtime
+            .lock()
+            .await
+            .transport
+            .clone()
+            .expect("final transport");
+        assert!(!Arc::ptr_eq(&replacement, &final_transport));
+        let final_directory = final_transport.runtime_directory_for_test().to_path_buf();
         runtime.stop().await;
+        assert!(!final_transport.is_alive());
+        assert!(!final_directory.exists());
         assert!(!replacement.is_alive());
         let _ = std::fs::remove_dir_all(workspace);
     }

@@ -539,8 +539,11 @@ impl BrowserCdpTransport {
         // isolated BrowserContext can fail with "Failed to open a new tab". The default-context
         // target is never admitted to MoonDesk's managed page registry, so retaining it in visible
         // mode does not grant any caller tab authority.
-        if presentation.is_headless() {
-            transport.close_unowned_startup_pages(deadline).await?;
+        if presentation.is_headless()
+            && let Err(error) = transport.close_unowned_startup_pages(deadline).await
+        {
+            transport.shutdown().await;
+            return Err(error);
         }
         Ok(transport)
     }
@@ -634,9 +637,23 @@ impl BrowserCdpTransport {
         }
     }
 
-    #[cfg(all(test, windows))]
+    #[cfg(test)]
     pub async fn pid(&self) -> Option<u32> {
         self.process.lock().await.pid()
+    }
+
+    #[cfg(test)]
+    pub async fn with_shutdown_blocked<T>(
+        &self,
+        future: impl std::future::Future<Output = T>,
+    ) -> T {
+        let _process = self.process.lock().await;
+        future.await
+    }
+
+    #[cfg(test)]
+    pub fn runtime_directory_for_test(&self) -> &Path {
+        &self.runtime_cwd
     }
 
     pub async fn shutdown(&self) {
@@ -2550,35 +2567,12 @@ impl BrowserCdpTransport {
         deadline: tokio::time::Instant,
     ) -> Result<bool, BrowserTransportError> {
         let parsed = ParsedKey::parse(raw_key)?;
-        let mut down = json!({
-            "type": "rawKeyDown",
-            "key": parsed.key,
-            "code": parsed.code,
-            "modifiers": parsed.modifiers,
-        });
-        if let Some(code) = parsed.windows_virtual_key_code {
-            down["windowsVirtualKeyCode"] = Value::from(code);
-            down["nativeVirtualKeyCode"] = Value::from(code);
-        }
-        if let Some(text) = parsed.text {
-            down["text"] = Value::String(text.clone());
-            down["unmodifiedText"] = Value::String(text);
-        }
+        let [down, up] = parsed.events(cfg!(target_os = "macos"));
         self.dispatch_input_sequence(
             session_id,
             vec![
                 ("Input.dispatchKeyEvent", down),
-                (
-                    "Input.dispatchKeyEvent",
-                    json!({
-                        "type": "keyUp",
-                        "key": parsed.key,
-                        "code": parsed.code,
-                        "modifiers": parsed.modifiers,
-                        "windowsVirtualKeyCode": parsed.windows_virtual_key_code.unwrap_or(0),
-                        "nativeVirtualKeyCode": parsed.windows_virtual_key_code.unwrap_or(0),
-                    }),
-                ),
+                ("Input.dispatchKeyEvent", up),
             ],
             deadline,
         )
@@ -4445,6 +4439,58 @@ struct ParsedKey {
 }
 
 impl ParsedKey {
+    fn events(&self, macos: bool) -> [Value; 2] {
+        // CDP's Windows key code is portable; its optional native key code is not.
+        // Text-bearing keyDown events generate the char/input phase that rawKeyDown omits.
+        let mut down = json!({
+            "type": if self.text.is_some() { "keyDown" } else { "rawKeyDown" },
+            "key": self.key,
+            "code": self.code,
+            "modifiers": self.modifiers,
+        });
+        let mut up = json!({
+            "type": "keyUp",
+            "key": self.key,
+            "code": self.code,
+            "modifiers": self.modifiers,
+        });
+        if let Some(code) = self.windows_virtual_key_code {
+            down["windowsVirtualKeyCode"] = Value::from(code);
+            up["windowsVirtualKeyCode"] = Value::from(code);
+        }
+        if let Some(text) = &self.text {
+            down["text"] = Value::String(text.clone());
+            down["unmodifiedText"] = Value::String(text.clone());
+        }
+        // Synthesized CDP input bypasses AppKit's editing-command translation.
+        // Keep these commands on key-down and scoped to the same owned page.
+        if macos {
+            let command = match (self.modifiers, self.code.as_str()) {
+                (4, "KeyA") => Some("selectAll"),
+                (4, "KeyC") => Some("copy"),
+                (4, "KeyX") => Some("cut"),
+                (4, "KeyV") => Some("paste"),
+                (13, "KeyV") => Some("pasteAndMatchStyle"),
+                (4, "KeyZ") => Some("undo"),
+                (12, "KeyZ") => Some("redo"),
+                (4, "ArrowLeft") => Some("moveToBeginningOfLine"),
+                (4, "ArrowRight") => Some("moveToEndOfLine"),
+                (4, "ArrowUp") => Some("moveToBeginningOfDocument"),
+                (4, "ArrowDown") => Some("moveToEndOfDocument"),
+                (12, "ArrowLeft") => Some("moveToBeginningOfLineAndModifySelection"),
+                (12, "ArrowRight") => Some("moveToEndOfLineAndModifySelection"),
+                (12, "ArrowUp") => Some("moveToBeginningOfDocumentAndModifySelection"),
+                (12, "ArrowDown") => Some("moveToEndOfDocumentAndModifySelection"),
+                (4, "Backspace") => Some("deleteToBeginningOfLine"),
+                _ => None,
+            };
+            if let Some(command) = command {
+                down["commands"] = json!([command]);
+            }
+        }
+        [down, up]
+    }
+
     fn parse(raw: &str) -> Result<Self, BrowserTransportError> {
         let parts = raw
             .split('+')
@@ -4472,7 +4518,7 @@ impl ParsedKey {
         }
 
         let normalized = match last.to_ascii_lowercase().as_str() {
-            "enter" | "return" => ("Enter", "Enter", Some(13), None),
+            "enter" | "return" => ("Enter", "Enter", Some(13), Some("\r".to_string())),
             "tab" => ("Tab", "Tab", Some(9), None),
             "escape" | "esc" => ("Escape", "Escape", Some(27), None),
             "backspace" => ("Backspace", "Backspace", Some(8), None),
@@ -4487,7 +4533,12 @@ impl ParsedKey {
             "pagedown" => ("PageDown", "PageDown", Some(34), None),
             "space" => (" ", "Space", Some(32), Some(" ".to_string())),
             value if value.chars().count() == 1 => {
-                let text = last.to_string();
+                // Shift changes ASCII letter case; other characters stay literal.
+                let text = if modifiers & 8 != 0 {
+                    last.to_ascii_uppercase()
+                } else {
+                    last.to_string()
+                };
                 let code = last
                     .chars()
                     .next()
@@ -4501,7 +4552,7 @@ impl ParsedKey {
                         }
                     })
                     .unwrap_or_else(|| last.to_string());
-                let key = last.to_string();
+                let key = text.clone();
                 let vk = last
                     .chars()
                     .next()
@@ -4522,7 +4573,7 @@ impl ParsedKey {
             code: normalized.1.to_string(),
             modifiers,
             windows_virtual_key_code: normalized.2,
-            text: normalized.3,
+            text: normalized.3.filter(|_| modifiers & 7 == 0),
         })
     }
 }
@@ -4530,6 +4581,53 @@ impl ParsedKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyboard_events_preserve_text_input_and_platform_shortcuts() {
+        for (key, expected_text) in [
+            ("a", "a"),
+            ("é", "é"),
+            ("Enter", "\r"),
+            ("Space", " "),
+            ("Shift+a", "A"),
+            ("Shift+Z", "Z"),
+            ("Shift+é", "é"),
+            ("Shift+1", "1"),
+            ("Shift+!", "!"),
+        ] {
+            let parsed = ParsedKey::parse(key).expect("parse printable key");
+            for macos in [false, true] {
+                let [down, up] = parsed.events(macos);
+                assert_eq!(down["type"], "keyDown");
+                assert_eq!(down["text"], expected_text);
+                if key.starts_with("Shift+") {
+                    assert_eq!(down["key"], expected_text);
+                    assert_eq!(up["key"], expected_text);
+                    assert_eq!(down["modifiers"], 8);
+                }
+                assert_eq!(up["type"], "keyUp");
+                assert!(up.get("text").is_none());
+                assert!(down.get("nativeVirtualKeyCode").is_none());
+                assert!(up.get("nativeVirtualKeyCode").is_none());
+            }
+        }
+        let command_a = ParsedKey::parse("Meta+a").expect("parse macOS selection");
+        let [down, up] = command_a.events(true);
+        assert_eq!(down["type"], "rawKeyDown");
+        assert_eq!(down["commands"], json!(["selectAll"]));
+        assert!(down.get("text").is_none());
+        assert!(up.get("commands").is_none());
+        assert!(command_a.events(false)[0].get("commands").is_none());
+        let control_a = ParsedKey::parse("Control+a").expect("parse control selection");
+        assert!(control_a.events(true)[0].get("commands").is_none());
+        let redo = ParsedKey::parse("Command+Shift+z").expect("parse macOS redo");
+        assert_eq!(redo.events(true)[0]["commands"], json!(["redo"]));
+        let shifted_shortcut = ParsedKey::parse("Control+Shift+a").expect("parse shifted shortcut");
+        assert_eq!(shifted_shortcut.events(false)[0]["key"], "A");
+        assert!(shifted_shortcut.events(false)[0].get("text").is_none());
+        let control_space = ParsedKey::parse("Control+Space").expect("parse shortcut");
+        assert!(control_space.events(false)[0].get("text").is_none());
+    }
 
     #[test]
     fn viewport_parser_keeps_agent_emulation_flags() {

@@ -54,7 +54,6 @@ fn canonicalize(path: &Path) -> Result<PathBuf, String> {
 /// Resolve a local image path. Relative paths stay contained in the workspace;
 /// an explicit absolute path may point anywhere readable by the MoonDesk user.
 pub fn resolve_image_path(workspace_root: &str, requested: &str) -> Result<PathBuf, String> {
-    let requested = requested.trim();
     if requested.is_empty() {
         return Err("Image path must not be empty".to_string());
     }
@@ -325,6 +324,55 @@ mod tests {
         let root = std::env::temp_dir().join(format!("moondesk-vision-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&root).expect("create temp workspace");
         root
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn literal_image_filenames_preserve_whitespace_and_decode_by_content() {
+        let root = temp_workspace();
+        let ordinary = RgbaImage::from_pixel(3, 2, Rgba([255, 0, 0, 255]));
+        ordinary
+            .save_with_format(root.join("image.png"), ImageFormat::Png)
+            .expect("write ordinary filename collision");
+        for (index, name) in ["image.png ", " image.png", " "].into_iter().enumerate() {
+            let expected_pixel = Rgba([0, 40 + index as u8, 200, 255]);
+            let literal = root.join(name);
+            RgbaImage::from_pixel(3, 2, expected_pixel)
+                .save_with_format(&literal, ImageFormat::Png)
+                .expect("write literal filename fixture");
+            let expected = canonicalize(&literal).expect("canonical literal path");
+            for request in [name.to_string(), literal.to_string_lossy().into_owned()] {
+                assert_eq!(
+                    resolve_image_path(&root.to_string_lossy(), &request)
+                        .expect("resolve literal path"),
+                    expected
+                );
+                let prepared = prepare_image(
+                    &root.to_string_lossy(),
+                    &request,
+                    DEFAULT_MAX_DIMENSION,
+                    DEFAULT_JPEG_QUALITY,
+                    MAX_SINGLE_ENCODED_BYTES,
+                )
+                .expect("prepare PNG using its contents despite the filename");
+                assert_eq!(prepared.metadata.path, expected.to_string_lossy());
+                assert_eq!(prepared.metadata.mime_type, "image/png");
+                let bytes = BASE64_STANDARD
+                    .decode(&prepared.base64_data)
+                    .expect("decode attached image");
+                let decoded = image::load_from_memory(&bytes)
+                    .expect("decode attached PNG")
+                    .to_rgba8();
+                assert_eq!(decoded.dimensions(), (3, 2));
+                assert_eq!(
+                    *decoded.get_pixel(0, 0),
+                    expected_pixel,
+                    "literal filename must not select the trimmed-name collision"
+                );
+            }
+        }
+        assert!(resolve_image_path(&root.to_string_lossy(), "").is_err());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

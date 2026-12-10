@@ -779,15 +779,17 @@ pub enum ServerUiEvent {
         workspace_id: WorkspaceId,
         connected: bool,
     },
+    /// A validated request finished; connection readiness is independent of flow animation.
+    McpRequestCompleted {
+        workspace_id: WorkspaceId,
+        method: String,
+        successful: bool,
+    },
     RecordFlow {
         workspace_id: WorkspaceId,
         flow_id: String,
         events: Vec<String>,
         direction: FlowDirection,
-    },
-    BeginFlowClose {
-        workspace_id: WorkspaceId,
-        flow_id: String,
     },
     CommandStarted {
         workspace_id: WorkspaceId,
@@ -848,24 +850,16 @@ pub struct FlowBootstrapPhase {
 const FLOW_BOOTSTRAP_PHASE_1_STEPS: &[FlowBootstrapStep] = &[
     FlowBootstrapStep {
         event: "initialize",
-        label: "initialize#1",
-    },
-    FlowBootstrapStep {
-        event: "initialize",
-        label: "initialize#2",
+        label: "Handshake",
     },
     FlowBootstrapStep {
         event: "notifications/initialized",
-        label: "initialized",
-    },
-    FlowBootstrapStep {
-        event: "tools/list",
-        label: "tools/list",
+        label: "Ready",
     },
 ];
 
 pub const FLOW_BOOTSTRAP_PHASES: &[FlowBootstrapPhase] = &[FlowBootstrapPhase {
-    title: "Checking tools",
+    title: "Connecting",
     steps: FLOW_BOOTSTRAP_PHASE_1_STEPS,
 }];
 
@@ -985,6 +979,12 @@ impl ToolMode {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkspaceConnectionProgress {
+    Initialized,
+    Ready,
+}
+
 /// Shared application state across server, ngrok, and TUI.
 pub struct AppState {
     pub theme: String,
@@ -995,6 +995,8 @@ pub struct AppState {
     pub worker_mcp_slug: String,
     pub workspaces: Vec<WorkspaceConfig>,
     pub workspace_runtimes: HashMap<WorkspaceId, Arc<WorkspaceRuntime>>,
+    connection_progress: HashMap<WorkspaceId, WorkspaceConnectionProgress>,
+    connection_generations: HashMap<WorkspaceId, uuid::Uuid>,
     workspace_mutation_lock: Arc<Mutex<()>>,
     pub ngrok_domain: Option<String>,
     ngrok_authtoken: Option<String>,
@@ -1047,6 +1049,7 @@ const FLOW_STEP_FIXED_MS: u64 = FLOW_FORWARD_ANIMATION_DURATION_MS.div_ceil(FLOW
 const FLOW_TURN_TRANSITION_MS: u64 = 24;
 const FLOW_CLOSE_PRUNE_MULTIPLIER: u64 = 3;
 const FLOW_BOOTSTRAP_STATUS_CLOSE_DELAY_MS: u128 = 3_000;
+const FLOW_BOOTSTRAP_STATUS_TIMEOUT_MS: u128 = 15_000;
 
 fn short_flow_id(flow_id: &str) -> String {
     flow_id[..flow_id.len().min(8)].to_string()
@@ -1504,10 +1507,11 @@ fn events_start_bootstrap_status(events: &[String]) -> bool {
 }
 
 fn is_bootstrap_status_event(event: &str) -> bool {
-    FLOW_BOOTSTRAP_PHASES
-        .iter()
-        .flat_map(|phase| phase.steps)
-        .any(|step| step.event == event)
+    event == "tools/list"
+        || FLOW_BOOTSTRAP_PHASES
+            .iter()
+            .flat_map(|phase| phase.steps)
+            .any(|step| step.event == event)
 }
 
 fn events_are_bootstrap_status_events(events: &[String]) -> bool {
@@ -1640,6 +1644,8 @@ impl AppState {
             worker_mcp_slug,
             workspaces: config.workspaces,
             workspace_runtimes,
+            connection_progress: HashMap::new(),
+            connection_generations: HashMap::new(),
             workspace_mutation_lock: Arc::new(Mutex::new(())),
             ngrok_domain: config.ngrok_domain.clone(),
             ngrok_authtoken,
@@ -1761,7 +1767,112 @@ impl AppState {
             .map(u128::from);
     }
 
+    /// Readiness lasts for this workspace's connection, not one HTTP request.
+    pub fn workspace_connection_ready(&self, workspace_id: &WorkspaceId) -> bool {
+        self.connection_progress.get(workspace_id) == Some(&WorkspaceConnectionProgress::Ready)
+    }
+
+    /// Admission tokens prevent requests from an old URL/tunnel generation
+    /// from recreating readiness after a reset. A new token is allocated lazily.
+    pub fn workspace_connection_generation(
+        &mut self,
+        workspace_id: &WorkspaceId,
+    ) -> Option<uuid::Uuid> {
+        if !self.workspace_runtimes.contains_key(workspace_id) {
+            return None;
+        }
+        Some(
+            *self
+                .connection_generations
+                .entry(workspace_id.clone())
+                .or_insert_with(uuid::Uuid::new_v4),
+        )
+    }
+
+    pub fn workspace_connection_is_current(
+        &self,
+        workspace_id: &WorkspaceId,
+        generation: uuid::Uuid,
+    ) -> bool {
+        self.workspace_runtimes.contains_key(workspace_id)
+            && self.connection_generations.get(workspace_id) == Some(&generation)
+    }
+
+    fn dismiss_workspace_bootstrap(&mut self, workspace_id: &WorkspaceId) {
+        for flow in &mut self.flows {
+            if &flow.workspace_id == workspace_id {
+                flow.bootstrap_status_active = false;
+                flow.bootstrap_status_close_deadline_ms = None;
+            }
+        }
+    }
+
+    fn record_mcp_request_completed(
+        &mut self,
+        workspace_id: WorkspaceId,
+        method: &str,
+        successful: bool,
+    ) {
+        if !successful {
+            // A failed handshake must not leave an endless setup overlay.
+            if method == "initialize" {
+                self.dismiss_workspace_bootstrap(&workspace_id);
+            }
+            return;
+        }
+        match method {
+            "initialize" => {
+                self.connection_progress
+                    .entry(workspace_id.clone())
+                    .or_insert(WorkspaceConnectionProgress::Initialized);
+            }
+            "notifications/initialized" => {
+                if let Some(progress) = self.connection_progress.get_mut(&workspace_id) {
+                    *progress = WorkspaceConnectionProgress::Ready;
+                }
+            }
+            // Clients may reuse a connection or cache the tool catalog.
+            "tools/list" | "tools/call" | "ping" => {
+                self.connection_progress
+                    .insert(workspace_id.clone(), WorkspaceConnectionProgress::Ready);
+            }
+            _ => {}
+        }
+        if self.workspace_connection_ready(&workspace_id) {
+            if let Some(runtime) = self.workspace_runtimes.get(&workspace_id) {
+                runtime.set_remote_connected(true);
+            }
+            self.recompute_remote_connection_state();
+            self.dismiss_workspace_bootstrap(&workspace_id);
+        }
+    }
+
+    fn reset_workspace_connection_progress(&mut self, workspace_id: &WorkspaceId) {
+        self.connection_generations.remove(workspace_id);
+        self.connection_progress.remove(workspace_id);
+        let flow_ids = self
+            .flows
+            .iter()
+            .filter(|flow| &flow.workspace_id == workspace_id)
+            .map(|flow| flow.flow_id.clone())
+            .collect::<Vec<_>>();
+        for flow_id in flow_ids {
+            self.begin_flow_close(&flow_id);
+        }
+    }
+
     pub fn clear_remote_connection_state(&mut self) {
+        self.connection_generations.clear();
+        self.connection_progress.clear();
+        self.flow_bootstrap_progress.clear();
+        let flow_ids = self
+            .flows
+            .iter()
+            .map(|flow| flow.flow_id.clone())
+            .collect::<Vec<_>>();
+        for flow_id in flow_ids {
+            self.begin_flow_close(&flow_id);
+        }
         for runtime in self.workspace_runtimes.values() {
             runtime.set_remote_connected(false);
         }
@@ -1769,6 +1880,8 @@ impl AppState {
     }
 
     fn purge_workspace_observability(&mut self, workspace_id: &WorkspaceId) {
+        self.connection_generations.remove(workspace_id);
+        self.connection_progress.remove(workspace_id);
         self.logs
             .retain(|entry| entry.workspace_id.as_ref() != Some(workspace_id));
         self.command_activities
@@ -2012,8 +2125,8 @@ impl AppState {
         let event_workspace_id = match &event {
             ServerUiEvent::IncrementRequestCount { workspace_id }
             | ServerUiEvent::SetRemoteConnected { workspace_id, .. }
+            | ServerUiEvent::McpRequestCompleted { workspace_id, .. }
             | ServerUiEvent::RecordFlow { workspace_id, .. }
-            | ServerUiEvent::BeginFlowClose { workspace_id, .. }
             | ServerUiEvent::CommandStarted { workspace_id, .. }
             | ServerUiEvent::CommandBoundToJob { workspace_id, .. }
             | ServerUiEvent::CommandUpdated { workspace_id, .. } => Some(workspace_id),
@@ -2039,8 +2152,16 @@ impl AppState {
                 if let Some(runtime) = self.workspace_runtimes.get(&workspace_id) {
                     runtime.set_remote_connected(connected);
                 }
+                if !connected {
+                    self.reset_workspace_connection_progress(&workspace_id);
+                }
                 self.recompute_remote_connection_state();
             }
+            ServerUiEvent::McpRequestCompleted {
+                workspace_id,
+                method,
+                successful,
+            } => self.record_mcp_request_completed(workspace_id, &method, successful),
             ServerUiEvent::RecordFlow {
                 workspace_id,
                 flow_id,
@@ -2049,13 +2170,6 @@ impl AppState {
             } => {
                 let flow_id = format!("{}:{flow_id}", workspace_id.as_str());
                 self.record_flow_scoped(workspace_id, &flow_id, &events, direction);
-            }
-            ServerUiEvent::BeginFlowClose {
-                workspace_id,
-                flow_id,
-            } => {
-                let flow_id = format!("{}:{flow_id}", workspace_id.as_str());
-                self.begin_flow_close(&flow_id);
             }
             ServerUiEvent::CommandStarted {
                 workspace_id,
@@ -2125,14 +2239,16 @@ impl AppState {
             .get(flow_id)
             .cloned()
             .unwrap_or_default();
-        let starts_bootstrap_status = events_start_bootstrap_status(events);
+        let ready = self.workspace_connection_ready(&workspace_id);
+        let starts_bootstrap_status =
+            !ready && direction == FlowDirection::Forward && events_start_bootstrap_status(events);
         let only_bootstrap_status_events = events_are_bootstrap_status_events(events);
 
         if let Some(idx) = self.flows.iter().position(|flow| flow.flow_id == flow_id) {
             let mut flow = self.flows.remove(idx);
             if starts_bootstrap_status {
                 flow.bootstrap_status_active = true;
-            } else if flow.bootstrap_status_active && !only_bootstrap_status_events {
+            } else if flow.bootstrap_status_active && (ready || !only_bootstrap_status_events) {
                 flow.bootstrap_status_active = false;
                 flow.bootstrap_status_close_deadline_ms = None;
             }
@@ -2155,7 +2271,15 @@ impl AppState {
                 .insert(flow_id.to_string(), bootstrap);
             flow.closing_started_ms = None;
             flow.closing_step_ms = 0;
-            flow.bootstrap_status_close_deadline_ms = None;
+            let bootstrap_incomplete = flow.bootstrap_completed_steps
+                < flow_bootstrap_steps_total()
+                || !flow.bootstrap_pending_steps.is_empty();
+            if flow.bootstrap_status_active && bootstrap_incomplete {
+                flow.bootstrap_status_close_deadline_ms
+                    .get_or_insert(now_ms + FLOW_BOOTSTRAP_STATUS_TIMEOUT_MS);
+            } else {
+                flow.bootstrap_status_close_deadline_ms = None;
+            }
             flow.last_direction = direction;
             enqueue_flow_segment(&mut flow.anim_queue, direction, now_ms, step_ms);
             self.flows.insert(0, flow);
@@ -2176,7 +2300,8 @@ impl AppState {
                 bootstrap_status_active: starts_bootstrap_status,
                 bootstrap_completed_steps: bootstrap.completed_steps,
                 bootstrap_pending_steps: bootstrap.pending_steps.clone(),
-                bootstrap_status_close_deadline_ms: None,
+                bootstrap_status_close_deadline_ms: starts_bootstrap_status
+                    .then_some(now_ms + FLOW_BOOTSTRAP_STATUS_TIMEOUT_MS),
                 anim_queue: VecDeque::new(),
                 last_direction: direction,
                 closing_started_ms: None,
@@ -2211,6 +2336,8 @@ impl AppState {
                 .map(|seg| seg.step_ms.max(1))
                 .unwrap_or_else(derive_flow_step_ms);
             flow.anim_queue.clear();
+            flow.bootstrap_completed_steps = 0;
+            flow.bootstrap_pending_steps.clear();
             flow.bootstrap_status_active = false;
             flow.bootstrap_status_close_deadline_ms = None;
         }
@@ -2245,7 +2372,13 @@ impl AppState {
                     flow.bootstrap_status_close_deadline_ms = None;
                 }
             } else {
-                flow.bootstrap_status_close_deadline_ms = None;
+                let deadline = flow
+                    .bootstrap_status_close_deadline_ms
+                    .get_or_insert(now_ms + FLOW_BOOTSTRAP_STATUS_TIMEOUT_MS);
+                if now_ms >= *deadline {
+                    flow.bootstrap_status_active = false;
+                    flow.bootstrap_status_close_deadline_ms = None;
+                }
             }
         }
         self.flows.retain(|flow| {
@@ -2259,8 +2392,45 @@ impl AppState {
     }
 }
 
+async fn owned_config_operation<T, F, Fut>(
+    state: &SharedState,
+    operation: F,
+) -> Result<T, tokio::task::JoinError>
+where
+    T: Send + 'static,
+    F: FnOnce(SharedState) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = T> + Send + 'static,
+{
+    let mutation_lock = { state.lock().await.workspace_mutation_lock.clone() };
+    // Acquire ownership before spawning: a final flush cannot overtake a
+    // cancelled caller whose transaction has already started.
+    let guard = mutation_lock.lock_owned().await;
+    let state = state.clone();
+    tokio::spawn(async move {
+        let _guard = guard;
+        operation(state).await
+    })
+    .await
+}
+
 async fn persist_workspace_registry(config: AppConfig, path: PathBuf) -> Result<(), String> {
-    match tokio::task::spawn_blocking(move || config.save_to_path(&path)).await {
+    persist_workspace_registry_with_commit_hook(config, path, || {}).await
+}
+
+async fn persist_workspace_registry_with_commit_hook<F>(
+    config: AppConfig,
+    path: PathBuf,
+    before_commit: F,
+) -> Result<(), String>
+where
+    F: FnOnce() + Send + 'static,
+{
+    match tokio::task::spawn_blocking(move || {
+        before_commit();
+        config.save_to_path(&path)
+    })
+    .await
+    {
         Ok(result) => {
             result.map_err(|error| format!("failed to persist workspace registry: {error}"))
         }
@@ -2325,8 +2495,20 @@ pub async fn add_workspace(
     name: String,
     root: PathBuf,
 ) -> Result<WorkspaceConfig, AddWorkspaceError> {
-    let mutation_lock = { state.lock().await.workspace_mutation_lock.clone() };
-    let _mutation_guard = mutation_lock.lock().await;
+    owned_config_operation(state, move |state| async move {
+        add_workspace_owned(&state, name, root).await
+    })
+    .await
+    .map_err(|error| {
+        AddWorkspaceError::Persistence(format!("workspace mutation task failed: {error}"))
+    })?
+}
+
+async fn add_workspace_owned(
+    state: &SharedState,
+    name: String,
+    root: PathBuf,
+) -> Result<WorkspaceConfig, AddWorkspaceError> {
     let (slug, mut proposed) = {
         let app = state.lock().await;
         (
@@ -2367,8 +2549,19 @@ pub async fn rename_workspace(
     workspace_id: &WorkspaceId,
     name: String,
 ) -> Result<(), String> {
-    let mutation_lock = { state.lock().await.workspace_mutation_lock.clone() };
-    let _mutation_guard = mutation_lock.lock().await;
+    let workspace_id = workspace_id.clone();
+    owned_config_operation(state, move |state| async move {
+        rename_workspace_owned(&state, &workspace_id, name).await
+    })
+    .await
+    .map_err(|error| format!("workspace mutation task failed: {error}"))?
+}
+
+async fn rename_workspace_owned(
+    state: &SharedState,
+    workspace_id: &WorkspaceId,
+    name: String,
+) -> Result<(), String> {
     let normalized = workspaces::normalize_workspace_name(&name)?;
     let mut proposed = { state.lock().await.workspaces.clone() };
     let workspace = proposed
@@ -2395,8 +2588,33 @@ pub async fn rotate_workspace_secret(
     state: &SharedState,
     workspace_id: &WorkspaceId,
 ) -> Result<String, String> {
-    let mutation_lock = { state.lock().await.workspace_mutation_lock.clone() };
-    let _mutation_guard = mutation_lock.lock().await;
+    rotate_workspace_secret_with_commit_hook(state, workspace_id, || {}).await
+}
+
+async fn rotate_workspace_secret_with_commit_hook<F>(
+    state: &SharedState,
+    workspace_id: &WorkspaceId,
+    before_commit: F,
+) -> Result<String, String>
+where
+    F: FnOnce() + Send + 'static,
+{
+    let workspace_id = workspace_id.clone();
+    owned_config_operation(state, move |state| async move {
+        rotate_workspace_secret_owned(&state, &workspace_id, before_commit).await
+    })
+    .await
+    .map_err(|error| format!("workspace rotation task failed: {error}"))?
+}
+
+async fn rotate_workspace_secret_owned<F>(
+    state: &SharedState,
+    workspace_id: &WorkspaceId,
+    before_commit: F,
+) -> Result<String, String>
+where
+    F: FnOnce() + Send + 'static,
+{
     let (slug, mut proposed) = {
         let app = state.lock().await;
         (
@@ -2415,10 +2633,14 @@ pub async fn rotate_workspace_secret(
         app.workspace_registry_snapshot(proposed.clone())
     };
 
-    persist_workspace_registry(config, path).await?;
+    persist_workspace_registry_with_commit_hook(config, path, before_commit).await?;
 
     let mut app = state.lock().await;
     app.workspaces = proposed;
+    app.apply_server_ui_event(ServerUiEvent::SetRemoteConnected {
+        workspace_id: workspace_id.clone(),
+        connected: false,
+    });
     app.sync_primary_workspace_compatibility_fields();
     app.config_dirty = true;
     Ok(slug)
@@ -2428,8 +2650,38 @@ pub async fn remove_workspace(
     state: &SharedState,
     workspace_id: &WorkspaceId,
 ) -> Result<(), String> {
-    let mutation_lock = { state.lock().await.workspace_mutation_lock.clone() };
-    let _mutation_guard = mutation_lock.lock().await;
+    remove_workspace_with_commit_hook(state, workspace_id, || {}).await
+}
+
+async fn remove_workspace_with_commit_hook<F>(
+    state: &SharedState,
+    workspace_id: &WorkspaceId,
+    before_commit: F,
+) -> Result<(), String>
+where
+    F: FnOnce() + Send + 'static,
+{
+    let workspace_id = workspace_id.clone();
+    // The caller retains this sender while awaiting the owned operation. Dropping
+    // that caller (including TERM/HUP shutdown) cancels only reversible draining.
+    let (caller_lifetime, caller_cancelled) = tokio::sync::oneshot::channel::<()>();
+    let result = owned_config_operation(state, move |state| async move {
+        remove_workspace_owned(&state, &workspace_id, caller_cancelled, before_commit).await
+    })
+    .await;
+    drop(caller_lifetime);
+    result.map_err(|error| format!("workspace removal task failed: {error}"))?
+}
+
+async fn remove_workspace_owned<F>(
+    state: &SharedState,
+    workspace_id: &WorkspaceId,
+    mut caller_cancelled: tokio::sync::oneshot::Receiver<()>,
+    before_commit: F,
+) -> Result<(), String>
+where
+    F: FnOnce() + Send + 'static,
+{
     let (runtime, command_jobs, worker_broker, managed_chat_broker, proposed) = {
         let app = state.lock().await;
         if app.workspaces.len() <= 1 {
@@ -2472,22 +2724,40 @@ pub async fn remove_workspace(
     // and are allowed to finish without killing already-running background jobs.
     command_jobs.begin_workspace_removal(workspace_id).await?;
     runtime.revoke();
-    if tokio::time::timeout(WORKSPACE_DRAIN_TIMEOUT, runtime.wait_for_drain())
-        .await
-        .is_err()
-    {
+    let cancellation_error =
+        "workspace removal was cancelled before persistence and the workspace was re-enabled";
+    let drain_error = tokio::select! {
+        biased;
+        _ = &mut caller_cancelled => Some(cancellation_error.to_string()),
+        result = tokio::time::timeout(WORKSPACE_DRAIN_TIMEOUT, runtime.wait_for_drain()) => {
+            result.err().map(|_| format!(
+                "timed out after {} seconds waiting for in-flight workspace requests to finish; workspace removal was aborted and the workspace was re-enabled",
+                WORKSPACE_DRAIN_TIMEOUT.as_secs()
+            ))
+        }
+    };
+    // Cancellation can race the last request releasing its lease. Check once
+    // more before entering persistence, with no intervening await on success.
+    let drain_error = drain_error.or_else(|| match caller_cancelled.try_recv() {
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty) => None,
+        _ => Some(cancellation_error.to_string()),
+    });
+    if let Some(error) = drain_error {
+        // Rollback remains owned until both admission gates are restored, so a
+        // shutdown flush cannot overtake an abandoned removal's cleanup.
         command_jobs.abort_workspace_removal(workspace_id).await;
         runtime.enable();
-        return Err(format!(
-            "timed out after {} seconds waiting for in-flight workspace requests to finish; workspace removal was aborted and the workspace was re-enabled",
-            WORKSPACE_DRAIN_TIMEOUT.as_secs()
-        ));
+        return Err(error);
     }
 
+    // Once persistence is entered, ignore caller cancellation and retain the
+    // mutation guard through commit, cleanup, and in-memory publication.
     // No irreversible job cancellation happens until the registry removal is
     // durable. A persistence failure therefore restores normal request/job
     // admission without changing the workspace's running commands.
-    if let Err(error) = persist_workspace_registry(config, path).await {
+    if let Err(error) =
+        persist_workspace_registry_with_commit_hook(config, path, before_commit).await
+    {
         command_jobs.abort_workspace_removal(workspace_id).await;
         runtime.enable();
         return Err(format!(
@@ -2615,11 +2885,24 @@ async fn flush_config_with_commit_hook<F>(
 where
     F: FnOnce() + Send + 'static,
 {
+    owned_config_operation(state, move |state| async move {
+        flush_config_owned(&state, force, before_commit).await
+    })
+    .await
+    .map_err(|error| std::io::Error::other(format!("config operation task failed: {error}")))?
+}
+
+async fn flush_config_owned<F>(
+    state: &SharedState,
+    force: bool,
+    before_commit: F,
+) -> std::io::Result<bool>
+where
+    F: FnOnce() + Send + 'static,
+{
     // Serialize generic settings/usage flushes with workspace registry mutations.
     // Otherwise an older snapshot could finish after a secret/root update and
     // overwrite the newly persisted workspace registry.
-    let mutation_lock = { state.lock().await.workspace_mutation_lock.clone() };
-    let _mutation_guard = mutation_lock.lock().await;
     let config_missing = if force {
         false
     } else {
@@ -3069,6 +3352,290 @@ mod tests {
 
         let _ = std::fs::remove_file(config_path);
         let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    fn controlled_config_commit() -> (
+        impl FnOnce() + Send + 'static,
+        tokio::sync::oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let hook = move || {
+            let _ = started_tx.send(());
+            release_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("release controlled writer");
+        };
+        (hook, started_rx, release_tx)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_rotation_finishes_publication_before_final_flush() {
+        let (app, workspace, config_path) = test_app("cancelled-rotation");
+        let workspace_id = app.workspaces[0].id.clone();
+        let old_slug = app.workspaces[0].mcp_slug.clone();
+        let state = Arc::new(Mutex::new(app));
+        let (hook, started, release) = controlled_config_commit();
+        let task_state = state.clone();
+        let rotation = tokio::spawn(async move {
+            rotate_workspace_secret_with_commit_hook(&task_state, &workspace_id, hook).await
+        });
+        tokio::time::timeout(Duration::from_secs(5), started)
+            .await
+            .unwrap()
+            .unwrap();
+        rotation.abort();
+        assert!(rotation.await.unwrap_err().is_cancelled());
+        let final_state = state.clone();
+        let mut final_flush = tokio::spawn(async move { flush_config(&final_state, false).await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut final_flush)
+                .await
+                .is_err()
+        );
+        release.send(()).unwrap();
+        assert!(final_flush.await.unwrap().unwrap());
+        let slug = state.lock().await.workspaces[0].mcp_slug.clone();
+        assert_ne!(slug, old_slug);
+        assert_eq!(
+            AppConfig::load_from_path(&config_path).unwrap().workspaces[0].mcp_slug,
+            slug
+        );
+        let _ = fs::remove_file(config_path);
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_removal_drain_rolls_back_before_final_flush() {
+        let (app, primary_root, config_path) = test_app("cancelled-removal-drain");
+        let state = Arc::new(Mutex::new(app));
+        let secondary_root = std::env::temp_dir().join(format!(
+            "moondesk-cancelled-removal-drain-secondary-{}",
+            Uuid::new_v4()
+        ));
+        fs::create_dir_all(&secondary_root).unwrap();
+        let added = add_workspace(&state, "Secondary".into(), secondary_root.clone())
+            .await
+            .unwrap();
+        let (runtime, manager) = {
+            let mut app = state.lock().await;
+            app.theme = "paper".into();
+            app.mark_config_dirty();
+            (
+                app.workspace_runtimes.get(&added.id).unwrap().clone(),
+                app.command_jobs.clone(),
+            )
+        };
+        // Keep a foreground request leased throughout cancellation and the final
+        // flush, reproducing a long Worker collect without waiting for its timer.
+        let lease = runtime
+            .try_acquire()
+            .expect("hold a foreground request lease");
+        let task_state = state.clone();
+        let workspace_id = added.id.clone();
+        let removal =
+            tokio::spawn(async move { remove_workspace(&task_state, &workspace_id).await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while runtime.accepting_requests() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("removal should enter its reversible drain");
+        assert_eq!(runtime.in_flight_requests(), 1);
+
+        removal.abort();
+        assert!(removal.await.unwrap_err().is_cancelled());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), flush_config(&state, false))
+                .await
+                .expect("cancelled drain must release final flush while the lease remains held")
+                .unwrap()
+        );
+        assert_eq!(runtime.in_flight_requests(), 1);
+        assert!(runtime.accepting_requests());
+        let additional_lease = runtime
+            .try_acquire()
+            .expect("request admission was restored");
+        drop(additional_lease);
+        manager
+            .begin_workspace_removal(&added.id)
+            .await
+            .expect("cancelled removal must clear the command admission marker");
+        manager.abort_workspace_removal(&added.id).await;
+
+        let saved = AppConfig::load_from_path(&config_path).unwrap();
+        assert_eq!(saved.theme, "paper");
+        assert!(
+            saved
+                .workspaces
+                .iter()
+                .any(|workspace| workspace.id == added.id)
+        );
+        assert!(
+            state
+                .lock()
+                .await
+                .workspaces
+                .iter()
+                .any(|workspace| workspace.id == added.id)
+        );
+        drop(lease);
+        let _ = fs::remove_file(config_path);
+        let _ = fs::remove_dir_all(secondary_root);
+        let _ = fs::remove_dir_all(primary_root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_removal_commit_finishes_before_final_flush() {
+        let (app, primary_root, config_path) = test_app("cancelled-removal-commit");
+        let state = Arc::new(Mutex::new(app));
+        let secondary_root = std::env::temp_dir().join(format!(
+            "moondesk-cancelled-removal-commit-secondary-{}",
+            Uuid::new_v4()
+        ));
+        fs::create_dir_all(&secondary_root).unwrap();
+        let added = add_workspace(&state, "Secondary".into(), secondary_root.clone())
+            .await
+            .unwrap();
+        let runtime = state
+            .lock()
+            .await
+            .workspace_runtimes
+            .get(&added.id)
+            .unwrap()
+            .clone();
+        let (hook, started, release) = controlled_config_commit();
+        let task_state = state.clone();
+        let workspace_id = added.id.clone();
+        let removal = tokio::spawn(async move {
+            remove_workspace_with_commit_hook(&task_state, &workspace_id, hook).await
+        });
+        tokio::time::timeout(Duration::from_secs(5), started)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!runtime.accepting_requests());
+        removal.abort();
+        assert!(removal.await.unwrap_err().is_cancelled());
+
+        let final_state = state.clone();
+        let mut final_flush = tokio::spawn(async move { flush_config(&final_state, false).await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut final_flush)
+                .await
+                .is_err(),
+            "entered persistence retains ownership until commit and publication finish"
+        );
+        release.send(()).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), final_flush)
+                .await
+                .expect("final flush should finish after removal publication")
+                .unwrap()
+                .unwrap()
+        );
+        {
+            let app = state.lock().await;
+            assert!(
+                !app.workspaces
+                    .iter()
+                    .any(|workspace| workspace.id == added.id)
+            );
+            assert!(!app.workspace_runtimes.contains_key(&added.id));
+        }
+        let saved = AppConfig::load_from_path(&config_path).unwrap();
+        assert!(
+            !saved
+                .workspaces
+                .iter()
+                .any(|workspace| workspace.id == added.id)
+        );
+        assert_eq!(saved.workspaces.len(), 1);
+        assert!(
+            !runtime.accepting_requests(),
+            "committed removal must stay revoked"
+        );
+        let _ = fs::remove_file(config_path);
+        let _ = fs::remove_dir_all(secondary_root);
+        let _ = fs::remove_dir_all(primary_root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_flush_cannot_overwrite_the_newer_final_snapshot() {
+        let (mut app, workspace, config_path) = test_app("cancelled-config-flush");
+        app.theme = "paper".into();
+        app.mark_config_dirty();
+        let state = Arc::new(Mutex::new(app));
+        let (hook, started, release) = controlled_config_commit();
+        let task_state = state.clone();
+        let flush =
+            tokio::spawn(
+                async move { flush_config_with_commit_hook(&task_state, false, hook).await },
+            );
+        tokio::time::timeout(Duration::from_secs(5), started)
+            .await
+            .unwrap()
+            .unwrap();
+        flush.abort();
+        assert!(flush.await.unwrap_err().is_cancelled());
+        {
+            let mut app = state.lock().await;
+            app.theme = "neon".into();
+            app.mark_config_dirty();
+        }
+        let final_state = state.clone();
+        let mut final_flush = tokio::spawn(async move { flush_config(&final_state, false).await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut final_flush)
+                .await
+                .is_err()
+        );
+        release.send(()).unwrap();
+        assert!(final_flush.await.unwrap().unwrap());
+        assert_eq!(
+            AppConfig::load_from_path(&config_path).unwrap().theme,
+            "neon"
+        );
+        assert!(!state.lock().await.config_dirty);
+        let _ = fs::remove_file(config_path);
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_failed_flush_restores_dirty_state_for_retry() {
+        let (mut app, workspace, config_path) = test_app("cancelled-config-write-failure");
+        app.theme = "paper".into();
+        app.mark_config_dirty();
+        let state = Arc::new(Mutex::new(app));
+        let (hook, started, release) = controlled_config_commit();
+        let task_state = state.clone();
+        let flush = tokio::spawn(async move {
+            flush_config_with_commit_hook(&task_state, false, move || {
+                hook();
+                panic!("controlled blocking writer failure");
+            })
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), started)
+            .await
+            .unwrap()
+            .unwrap();
+        flush.abort();
+        assert!(flush.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
+        let mutation_lock = { state.lock().await.workspace_mutation_lock.clone() };
+        let guard = mutation_lock.lock().await;
+        assert!(state.lock().await.config_dirty);
+        drop(guard);
+        assert!(flush_config(&state, false).await.unwrap());
+        assert_eq!(
+            AppConfig::load_from_path(&config_path).unwrap().theme,
+            "paper"
+        );
+        let _ = fs::remove_file(config_path);
+        let _ = fs::remove_dir_all(workspace);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3951,70 +4518,159 @@ toolMode = "multiTools"
         let _ = std::fs::remove_dir_all(workspace);
     }
 
-    #[test]
-    fn record_flow_bootstrap_tracks_tool_discovery_sequence() {
-        let (mut app, workspace, config_path) = test_app("moondesk-flow-bootstrap-tools");
-
-        let sequence = [
-            // Phase 1: Checking tools
-            ("initialize", FlowDirection::Forward),
-            ("initialize", FlowDirection::Backward),
-            ("initialize", FlowDirection::Forward),
-            ("initialize", FlowDirection::Backward),
-            ("notifications/initialized", FlowDirection::Forward),
-            ("tools/list", FlowDirection::Forward),
-            ("tools/list", FlowDirection::Backward),
-        ];
-
-        for (event, direction) in sequence {
-            app.record_flow("stateless", &[event.to_string()], direction);
+    fn complete_mcp_request(
+        app: &mut AppState,
+        workspace_id: &WorkspaceId,
+        method: &str,
+        successful: bool,
+    ) {
+        app.apply_server_ui_event(ServerUiEvent::RecordFlow {
+            workspace_id: workspace_id.clone(),
+            flow_id: "stateless".into(),
+            events: vec![method.into()],
+            direction: FlowDirection::Forward,
+        });
+        if !method.starts_with("notifications/") {
+            app.apply_server_ui_event(ServerUiEvent::RecordFlow {
+                workspace_id: workspace_id.clone(),
+                flow_id: "stateless".into(),
+                events: vec![method.into()],
+                direction: FlowDirection::Backward,
+            });
         }
+        app.apply_server_ui_event(ServerUiEvent::McpRequestCompleted {
+            workspace_id: workspace_id.clone(),
+            method: method.into(),
+            successful,
+        });
+    }
 
-        let flow = app.flows.first().expect("missing flow");
-        assert!(flow.bootstrap_status_active);
-        let phase_step_counts: Vec<usize> = FLOW_BOOTSTRAP_PHASES
-            .iter()
-            .map(|phase| phase.steps.len())
-            .collect();
-        assert_eq!(phase_step_counts, vec![4]);
-        assert_eq!(flow_bootstrap_steps_total(), 4);
-        assert_eq!(flow.bootstrap_completed_steps, flow_bootstrap_steps_total());
-        assert!(flow.bootstrap_pending_steps.is_empty());
-
+    #[test]
+    fn one_legacy_handshake_establishes_readiness_without_a_tool_list() {
+        let (mut app, workspace, config_path) = test_app("moondesk-single-handshake");
+        let id = app.workspaces[0].id.clone();
+        complete_mcp_request(&mut app, &id, "initialize", true);
+        assert!(!app.workspace_connection_ready(&id));
+        assert!(app.flows[0].bootstrap_status_active);
+        assert_eq!(app.flows[0].bootstrap_completed_steps, 1);
+        complete_mcp_request(&mut app, &id, "notifications/initialized", true);
+        assert!(app.workspace_connection_ready(&id));
+        assert!(!app.flows[0].bootstrap_status_active);
+        assert_eq!(
+            app.flows[0].bootstrap_completed_steps,
+            flow_bootstrap_steps_total()
+        );
+        // A new HTTP request is not a new user connection, even when the client
+        // repeats its handshake before every tool invocation.
+        for _ in 0..5 {
+            app.apply_server_ui_event(ServerUiEvent::RecordFlow {
+                workspace_id: id.clone(),
+                flow_id: "stateless".into(),
+                events: vec!["initialize".into()],
+                direction: FlowDirection::Forward,
+            });
+            assert!(!app.flows[0].bootstrap_status_active);
+            complete_mcp_request(&mut app, &id, "initialize", true);
+            assert!(
+                app.workspace_connection_ready(&id),
+                "repeated initialize must preserve READY before the notification"
+            );
+            complete_mcp_request(&mut app, &id, "notifications/initialized", true);
+            assert!(app.workspace_connection_ready(&id));
+            assert!(!app.flows[0].bootstrap_status_active);
+        }
         let _ = std::fs::remove_file(config_path);
         let _ = std::fs::remove_dir_all(workspace);
     }
 
     #[test]
-    fn record_flow_bootstrap_ignores_optional_reinitialize_after_tool_discovery() {
-        let (mut app, workspace, config_path) = test_app("moondesk-flow-bootstrap-reinitialize");
-
-        let sequence = [
-            ("initialize", FlowDirection::Forward),
-            ("initialize", FlowDirection::Backward),
-            ("initialize", FlowDirection::Forward),
-            ("initialize", FlowDirection::Backward),
-            ("notifications/initialized", FlowDirection::Forward),
-            ("tools/list", FlowDirection::Forward),
-            ("tools/list", FlowDirection::Backward),
-            ("server/discover", FlowDirection::Forward),
-            ("server/discover", FlowDirection::Backward),
-            ("initialize", FlowDirection::Forward),
-            ("initialize", FlowDirection::Backward),
-            ("initialize", FlowDirection::Forward),
-            ("initialize", FlowDirection::Backward),
-            ("notifications/initialized", FlowDirection::Forward),
-        ];
-
-        for (event, direction) in sequence {
-            app.record_flow("stateless", &[event.to_string()], direction);
+    fn successful_cached_requests_establish_readiness() {
+        for method in ["tools/list", "tools/call", "ping"] {
+            let (mut app, workspace, config_path) = test_app("moondesk-request-ready");
+            let id = app.workspaces[0].id.clone();
+            complete_mcp_request(&mut app, &id, "initialize", false);
+            assert!(!app.workspace_connection_ready(&id));
+            assert!(!app.flows[0].bootstrap_status_active);
+            complete_mcp_request(&mut app, &id, method, false);
+            assert!(!app.workspace_connection_ready(&id));
+            complete_mcp_request(&mut app, &id, method, true);
+            assert!(app.workspace_connection_ready(&id));
+            assert!(!app.flows[0].bootstrap_status_active);
+            complete_mcp_request(&mut app, &id, "initialize", false);
+            assert!(
+                app.workspace_connection_ready(&id),
+                "later errors do not erase an established connection"
+            );
+            assert!(!app.flows[0].bootstrap_status_active);
+            let _ = std::fs::remove_file(config_path);
+            let _ = std::fs::remove_dir_all(workspace);
         }
+    }
 
-        let flow = app.flows.first().expect("missing flow");
-        assert!(flow.bootstrap_status_active);
-        assert_eq!(flow.bootstrap_completed_steps, 4);
-        assert!(flow.bootstrap_pending_steps.is_empty());
+    #[test]
+    fn connection_readiness_and_resets_are_workspace_scoped() {
+        let (mut app, workspace, config_path) = test_app("moondesk-readiness-a");
+        let (other, other_workspace, other_config_path) = test_app("moondesk-readiness-b");
+        let first = app.workspaces[0].id.clone();
+        let second = other.workspaces[0].id.clone();
+        app.workspaces.push(other.workspaces[0].clone());
+        app.workspace_runtimes
+            .insert(second.clone(), Arc::new(WorkspaceRuntime::default()));
+        complete_mcp_request(&mut app, &first, "initialize", true);
+        complete_mcp_request(&mut app, &second, "tools/call", true);
+        assert!(!app.workspace_connection_ready(&first));
+        assert!(app.workspace_connection_ready(&second));
+        assert!(
+            app.flows
+                .iter()
+                .any(|flow| flow.workspace_id == first && flow.bootstrap_status_active)
+        );
+        complete_mcp_request(&mut app, &first, "notifications/initialized", true);
+        app.apply_server_ui_event(ServerUiEvent::SetRemoteConnected {
+            workspace_id: first.clone(),
+            connected: false,
+        });
+        assert!(!app.workspace_connection_ready(&first));
+        assert!(app.workspace_connection_ready(&second));
+        complete_mcp_request(&mut app, &first, "initialize", true);
+        assert_eq!(
+            app.flows[0].bootstrap_completed_steps, 1,
+            "a real disconnect clears the old handshake transcript"
+        );
+        assert!(!app.workspace_connection_ready(&first));
+        complete_mcp_request(&mut app, &first, "notifications/initialized", true);
+        assert!(app.workspace_connection_ready(&first));
+        app.purge_workspace_observability(&second);
+        assert!(!app.workspace_connection_ready(&second));
+        complete_mcp_request(&mut app, &first, "tools/list", true);
+        complete_mcp_request(&mut app, &second, "tools/list", true);
+        app.clear_remote_connection_state();
+        assert!(!app.workspace_connection_ready(&first));
+        assert!(!app.workspace_connection_ready(&second));
+        assert!(app.flows.iter().all(|flow| !flow.bootstrap_status_active));
+        for path in [config_path, other_config_path] {
+            let _ = std::fs::remove_file(path);
+        }
+        for path in [workspace, other_workspace] {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
 
+    #[test]
+    fn abandoned_setup_overlay_expires_without_timing_out_connection_readiness() {
+        let (mut app, workspace, config_path) = test_app("moondesk-setup-timeout");
+        let id = app.workspaces[0].id.clone();
+        complete_mcp_request(&mut app, &id, "initialize", true);
+        assert!(app.flows[0].bootstrap_status_close_deadline_ms.is_some());
+        app.flows[0].bootstrap_status_close_deadline_ms = Some(now_unix_millis().saturating_sub(1));
+        app.prune_closed_flows();
+        assert!(!app.flows[0].bootstrap_status_active);
+        assert!(!app.workspace_connection_ready(&id));
+        complete_mcp_request(&mut app, &id, "tools/call", true);
+        app.last_remote_activity_ms = Some(0);
+        app.prune_closed_flows();
+        assert!(app.workspace_connection_ready(&id));
+        assert!(!app.flows[0].bootstrap_status_active);
         let _ = std::fs::remove_file(config_path);
         let _ = std::fs::remove_dir_all(workspace);
     }

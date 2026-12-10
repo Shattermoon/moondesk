@@ -67,7 +67,7 @@ pub const COMPANION_USER_BROWSER_ROUTE: &str = "/__moondesk/companion/v1/browser
 pub const COMPANION_TOKEN_HEADER: &str = "x-moondesk-companion-token";
 // Bump with any shipped companion runtime change that requires Chromium to load new bytes. Keep
 // this aligned with COMPANION_RUNTIME_REVISION in background.js.
-pub const COMPANION_RUNTIME_REVISION: u32 = 27;
+pub const COMPANION_RUNTIME_REVISION: u32 = 28;
 const MAX_COMPANION_BODY_BYTES: usize = 16 * 1024;
 const MAX_COMPANION_USER_BROWSER_BODY_BYTES: usize = 2 * 1024 * 1024;
 
@@ -1569,18 +1569,20 @@ async fn resolve_workspace(
     WorkspaceRequestContext,
     Arc<WorkspaceRuntime>,
     WorkspaceRequestLease,
+    uuid::Uuid,
 )> {
-    let (workspace, runtime) = {
-        let app = state.app.lock().await;
+    let (workspace, runtime, generation) = {
+        let mut app = state.app.lock().await;
         let workspace = workspaces::resolve_workspace_by_slug(&app.workspaces, slug)?;
         let runtime = app.workspace_runtimes.get(&workspace.workspace_id)?.clone();
-        (workspace, runtime)
+        let generation = app.workspace_connection_generation(&workspace.workspace_id)?;
+        (workspace, runtime, generation)
     };
     if workspaces::workspace_availability(&workspace.root) == WorkspaceAvailability::Protected {
         return None;
     }
     let lease = runtime.try_acquire()?;
-    Some((workspace, runtime, lease))
+    Some((workspace, runtime, lease, generation))
 }
 
 async fn resolve_workspace_for_cwd(
@@ -2446,6 +2448,58 @@ async fn post_mcp(
     post_mcp_with_request_id(AxumPath(slug), State(s), body_bytes, None, false, false).await
 }
 
+fn record_connection_request_start(
+    app: &mut crate::state::AppState,
+    workspace_id: &WorkspaceId,
+    generation: uuid::Uuid,
+    request_flow_event: &str,
+) -> bool {
+    if !app.workspace_connection_is_current(workspace_id, generation) {
+        return false;
+    }
+    app.apply_server_ui_event(ServerUiEvent::IncrementRequestCount {
+        workspace_id: workspace_id.clone(),
+    });
+    app.apply_server_ui_event(ServerUiEvent::SetRemoteConnected {
+        workspace_id: workspace_id.clone(),
+        connected: true,
+    });
+    app.apply_server_ui_event(ServerUiEvent::RecordFlow {
+        workspace_id: workspace_id.clone(),
+        flow_id: STATELESS_FLOW_ID.to_string(),
+        events: vec![request_flow_event.to_owned()],
+        direction: FlowDirection::Forward,
+    });
+    true
+}
+
+fn record_connection_request_completed(
+    app: &mut crate::state::AppState,
+    workspace_id: &WorkspaceId,
+    generation: uuid::Uuid,
+    req: &JsonRpcRequest,
+    request_flow_event: &str,
+    successful: bool,
+) -> bool {
+    if !app.workspace_connection_is_current(workspace_id, generation) {
+        return false;
+    }
+    if req.id.is_some() {
+        app.apply_server_ui_event(ServerUiEvent::RecordFlow {
+            workspace_id: workspace_id.clone(),
+            flow_id: STATELESS_FLOW_ID.to_string(),
+            events: vec![request_flow_event.to_owned()],
+            direction: FlowDirection::Backward,
+        });
+    }
+    app.apply_server_ui_event(ServerUiEvent::McpRequestCompleted {
+        workspace_id: workspace_id.clone(),
+        method: req.method.clone(),
+        successful,
+    });
+    true
+}
+
 async fn post_mcp_with_request_id(
     AxumPath(slug): AxumPath<String>,
     State(s): State<ServerState>,
@@ -2454,17 +2508,18 @@ async fn post_mcp_with_request_id(
     local_ide_core: bool,
     worker_gateway: bool,
 ) -> Response<Body> {
-    let Some((workspace, runtime, _request_lease)) = resolve_workspace(&s, &slug).await else {
+    let Some((workspace, runtime, _request_lease, connection_generation)) =
+        resolve_workspace(&s, &slug).await
+    else {
         return not_found_response();
     };
-
     let mut body: Value = match serde_json::from_slice(&body_bytes) {
-        Ok(v) => v,
-        Err(e) => {
+        Ok(body) => body,
+        Err(error) => {
             return jsonrpc_error_response(
                 StatusCode::BAD_REQUEST,
                 -32700,
-                &format!("Parse error: {e}"),
+                &format!("Parse error: {error}"),
             );
         }
     };
@@ -2475,28 +2530,9 @@ async fn post_mcp_with_request_id(
             "Invalid request: expected a single JSON-RPC message object",
         );
     }
-    apply_local_ide_core_marker(&mut body, local_ide_core);
-    apply_worker_gateway_marker(&mut body, worker_gateway);
-
-    if body.get("method").and_then(Value::as_str) == Some("tools/call")
-        && let Err(retry_after) = runtime.check_tool_invocation()
-    {
-        return tool_rate_limit_response(retry_after);
-    }
-
-    {
-        let mut app = s.app.lock().await;
-        app.apply_server_ui_event(ServerUiEvent::IncrementRequestCount {
-            workspace_id: workspace.workspace_id.clone(),
-        });
-        app.apply_server_ui_event(ServerUiEvent::SetRemoteConnected {
-            workspace_id: workspace.workspace_id.clone(),
-            connected: true,
-        });
-    }
-
-    let has_method = body.get("method").and_then(Value::as_str).is_some();
-    if !has_method {
+    // Preserve the legacy acknowledgement for non-request messages without
+    // treating transport traffic as a completed workspace connection.
+    if body.get("method").and_then(Value::as_str).is_none() {
         let _ = s.ui_events.send(ServerUiEvent::Log {
             workspace_id: Some(workspace.workspace_id.clone()),
             level: "INFO",
@@ -2507,32 +2543,50 @@ async fn post_mcp_with_request_id(
         });
         return response_with_body(StatusCode::ACCEPTED, "application/json", Body::empty());
     }
-
-    let request_summary = summarize_request(&body);
-    let request_flow_event = request_flow_label(&body);
-
-    s.app
-        .lock()
-        .await
-        .apply_server_ui_event(ServerUiEvent::RecordFlow {
-            workspace_id: workspace.workspace_id.clone(),
-            flow_id: STATELESS_FLOW_ID.to_string(),
-            events: vec![request_flow_event.clone()],
-            direction: FlowDirection::Forward,
-        });
-
+    apply_local_ide_core_marker(&mut body, local_ide_core);
+    apply_worker_gateway_marker(&mut body, worker_gateway);
     let req: JsonRpcRequest = match serde_json::from_value(body.clone()) {
-        Ok(r) => r,
-        Err(e) => {
+        Ok(request) => request,
+        Err(error) => {
             return jsonrpc_error_response(
                 StatusCode::BAD_REQUEST,
                 -32600,
-                &format!("Invalid request: {e}"),
+                &format!("Invalid request: {error}"),
             );
         }
     };
-    // TUI-only observability stays local to MoonDesk. Apply state transitions
-    // directly so a full best-effort log queue cannot lose command lifecycle state.
+    // Notifications have no id member; an explicit null is still a request.
+    // Reject it before it can advance setup state, retaining the legacy error.
+    if req.method == "notifications/initialized" && body.get("id").is_some() {
+        return jsonrpc_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            -32603,
+            "Internal error: request did not produce a JSON-RPC response",
+        );
+    }
+    if req.method == "tools/call"
+        && let Err(retry_after) = runtime.check_tool_invocation()
+    {
+        return tool_rate_limit_response(retry_after);
+    }
+
+    // Gateway setup uses a fallback workspace only to build the tool catalog.
+    // It must not mark that unrelated workspace connected before a Worker claims it.
+    let observe_workspace = !worker_gateway || req.method == "tools/call";
+    let request_summary = summarize_request(&body);
+    let request_flow_event = request_flow_label(&body);
+    if observe_workspace {
+        let mut app = s.app.lock().await;
+        record_connection_request_start(
+            &mut app,
+            &workspace.workspace_id,
+            connection_generation,
+            &request_flow_event,
+        );
+    }
+
+    // TUI lifecycle transitions are applied directly, so a full best-effort log
+    // queue cannot lose command completion or connection readiness.
     let (command_ui_request, command_start_event) =
         begin_command_ui_request(&body, &workspace.workspace_id);
     if let Some(event) = command_start_event {
@@ -2563,8 +2617,7 @@ async fn post_mcp_with_request_id(
         )
     };
 
-    let mut response_json: Option<Value> = None;
-    if let Some(resp) = mcp::handle_request(
+    let response = mcp::handle_request(
         &req,
         mcp::McpRequestContext {
             workspace_id: &workspace.workspace_id,
@@ -2585,17 +2638,26 @@ async fn post_mcp_with_request_id(
             inbound_request_id,
         },
     )
-    .await
-    {
+    .await;
+    // A tool-domain error is still a valid MCP result and proves communication.
+    // JSON-RPC errors, rather than result.isError, distinguish a failed exchange.
+    let successful = response
+        .as_ref()
+        .is_some_and(|response| response.result.is_some())
+        || req.method == "notifications/initialized";
+    let mut response_json: Option<Value> = None;
+    if let Some(response) = response {
         if req.method == "tools/call"
-            && let Some(result) = resp.result.as_ref()
+            && let Some(result) = response.result.as_ref()
         {
             let (tool_input_tokens, tool_output_tokens) =
                 mcp::estimate_turn_token_usage(&req, result);
-            let mut app = s.app.lock().await;
-            app.record_turn_usage(tool_input_tokens, tool_output_tokens);
+            s.app
+                .lock()
+                .await
+                .record_turn_usage(tool_input_tokens, tool_output_tokens);
         }
-        let response_value = match serde_json::to_value(resp) {
+        let response_value = match serde_json::to_value(response) {
             Ok(value) => value,
             Err(error) => {
                 return jsonrpc_error_response(
@@ -2619,43 +2681,42 @@ async fn post_mcp_with_request_id(
         response_json = Some(response_value);
     }
 
-    {
-        if req.id.is_some() {
-            s.app
-                .lock()
-                .await
-                .apply_server_ui_event(ServerUiEvent::RecordFlow {
-                    workspace_id: workspace.workspace_id.clone(),
-                    flow_id: STATELESS_FLOW_ID.to_string(),
-                    events: vec![request_flow_event.clone()],
-                    direction: FlowDirection::Backward,
-                });
-        }
+    if observe_workspace {
+        let mut app = s.app.lock().await;
+        record_connection_request_completed(
+            &mut app,
+            &workspace.workspace_id,
+            connection_generation,
+            &req,
+            &request_flow_event,
+            successful,
+        );
+    }
+    let log_workspace_id = observe_workspace.then(|| workspace.workspace_id.clone());
+    let log_context = if observe_workspace {
+        workspace.name.as_str()
+    } else {
+        "Worker gateway"
+    };
+    let _ = s.ui_events.send(ServerUiEvent::Log {
+        workspace_id: log_workspace_id.clone(),
+        level: "INFO",
+        message: format!(
+            "POST workspace={log_context} flow={STATELESS_FLOW_LABEL} [{request_summary}]"
+        ),
+    });
+    if let Some(ref response_json) = response_json {
+        let response_summary = summarize_response(response_json);
         let _ = s.ui_events.send(ServerUiEvent::Log {
-            workspace_id: Some(workspace.workspace_id.clone()),
+            workspace_id: log_workspace_id,
             level: "INFO",
-            message: format!(
-                "POST workspace={} flow={STATELESS_FLOW_LABEL} [{}]",
-                workspace.name, request_summary,
-            ),
+            message: format!("POST workspace={log_context} flow={STATELESS_FLOW_LABEL} response [{response_summary}]"),
         });
-        if let Some(ref resp_json) = response_json {
-            let response_summary = summarize_response(resp_json);
-            let _ = s.ui_events.send(ServerUiEvent::Log {
-                workspace_id: Some(workspace.workspace_id.clone()),
-                level: "INFO",
-                message: format!(
-                    "POST workspace={} flow={STATELESS_FLOW_LABEL} response [{response_summary}]",
-                    workspace.name
-                ),
-            });
-        }
     }
 
     if req.id.is_none() {
         return response_with_body(StatusCode::ACCEPTED, "application/json", Body::empty());
     }
-
     let Some(response_json) = response_json else {
         return jsonrpc_error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2663,18 +2724,17 @@ async fn post_mcp_with_request_id(
             "Internal error: request did not produce a JSON-RPC response",
         );
     };
-    let response_body = response_json.to_string();
     response_with_body(
         StatusCode::OK,
         "application/json",
-        Body::from(response_body),
+        Body::from(response_json.to_string()),
     )
 }
 
-// ── GET /<slug>/mcp — pure HTTP mode (no SSE) ───────────────
-
 async fn get_mcp(AxumPath(slug): AxumPath<String>, State(s): State<ServerState>) -> Response<Body> {
-    let Some((_workspace, _runtime, _request_lease)) = resolve_workspace(&s, &slug).await else {
+    let Some((_workspace, _runtime, _request_lease, _connection_generation)) =
+        resolve_workspace(&s, &slug).await
+    else {
         return not_found_response();
     };
     response_with_body(
@@ -2686,37 +2746,25 @@ async fn get_mcp(AxumPath(slug): AxumPath<String>, State(s): State<ServerState>)
     )
 }
 
-// ── DELETE /<slug>/mcp ──────────────────────────────────────
-
+// A stateless transport close cannot identify a workspace-wide disconnect.
 async fn delete_mcp(
     AxumPath(slug): AxumPath<String>,
     State(s): State<ServerState>,
 ) -> Response<Body> {
-    let Some((workspace, _runtime, _request_lease)) = resolve_workspace(&s, &slug).await else {
+    let Some((_workspace, _runtime, _request_lease, _connection_generation)) =
+        resolve_workspace(&s, &slug).await
+    else {
         return not_found_response();
     };
-    {
-        let mut app = s.app.lock().await;
-        app.apply_server_ui_event(ServerUiEvent::SetRemoteConnected {
-            workspace_id: workspace.workspace_id.clone(),
-            connected: false,
-        });
-        app.apply_server_ui_event(ServerUiEvent::BeginFlowClose {
-            workspace_id: workspace.workspace_id.clone(),
-            flow_id: STATELESS_FLOW_ID.to_string(),
-        });
-    }
-    let _ = s.ui_events.send(ServerUiEvent::Log {
-        workspace_id: Some(workspace.workspace_id.clone()),
-        level: "INFO",
-        message: "DELETE mcp endpoint: stateless reset".to_string(),
-    });
     response_with_body(
         StatusCode::OK,
         "application/json",
         Body::from(r#"{"status":"ok"}"#),
     )
 }
+
+#[cfg(test)]
+mod protocol_tests;
 
 #[cfg(test)]
 mod tests {
@@ -6881,7 +6929,7 @@ document.getElementById('hidden-upload').addEventListener('change',event=>{docum
     }
 
     #[tokio::test]
-    async fn deleting_one_workspace_endpoint_does_not_disconnect_another() {
+    async fn stateless_delete_does_not_disconnect_any_workspace() {
         let workspace_a_root = unique_temp_path("moondesk-delete-isolation-a");
         let workspace_b_root = unique_temp_path("moondesk-delete-isolation-b");
         let config_root = unique_temp_path("moondesk-delete-isolation-config");
@@ -6931,9 +6979,16 @@ document.getElementById('hidden-upload').addEventListener('change',event=>{docum
 
         let response = delete_mcp(AxumPath(slug_a), State(server_state)).await;
         assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .as_ref(),
+            br#"{"status":"ok"}"#
+        );
         let app = app_state.lock().await;
         assert!(app.remote_connected);
-        assert!(!app.workspace_runtimes[&workspace_a_id].remote_connected());
+        assert!(app.workspace_runtimes[&workspace_a_id].remote_connected());
         assert!(app.workspace_runtimes[&workspace_b_id].remote_connected());
         drop(app);
 

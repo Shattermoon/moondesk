@@ -660,23 +660,35 @@ struct SearchProgramOutput {
     stderr: Vec<u8>,
 }
 
+fn finish_search_before_deadline<T>(
+    deadline: std::time::Instant,
+    result: Result<T, SearchBackendError>,
+) -> Result<T, SearchBackendError> {
+    // Cleanup can finish after the deadline even when parsing failed before it.
+    // Only a successful operation may become a timeout at this final boundary.
+    if result.is_ok() && std::time::Instant::now() >= deadline {
+        Err(SearchBackendError::Failed(
+            "Search process timed out".into(),
+        ))
+    } else {
+        result
+    }
+}
+
 async fn search_before_deadline<T>(
     deadline: std::time::Instant,
     operation: impl std::future::Future<Output = Result<T, SearchBackendError>>,
 ) -> Result<T, SearchBackendError> {
-    let result = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), operation).await;
+    let result = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), operation)
+        .await
+        .unwrap_or_else(|_| {
+            Err(SearchBackendError::Failed(
+                "Search process timed out".into(),
+            ))
+        });
     // Tokio accepts an immediately ready future even after its deadline.
-    // A completed search still has to satisfy this operation's total budget.
-    if std::time::Instant::now() >= deadline {
-        return Err(SearchBackendError::Failed(
-            "Search process timed out".into(),
-        ));
-    }
-    result.unwrap_or_else(|_| {
-        Err(SearchBackendError::Failed(
-            "Search process timed out".into(),
-        ))
-    })
+    // Its successful result still has to satisfy this operation's total budget.
+    finish_search_before_deadline(deadline, result)
 }
 
 fn run_search_program(
@@ -769,12 +781,7 @@ fn run_search_program(
                     } else {
                         child.disarm().await;
                     }
-                    if std::time::Instant::now() >= deadline {
-                        return Err(SearchBackendError::Failed(
-                            "Search process timed out".into(),
-                        ));
-                    }
-                    result
+                    finish_search_before_deadline(deadline, result)
                 })
             })
             .join()
@@ -1449,6 +1456,31 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug)]
+struct RetainedMoveStageError {
+    message: String,
+    recovery_path: PathBuf,
+}
+
+impl std::fmt::Display for RetainedMoveStageError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{}. Inspect retained recovery staging at {}",
+            self.message,
+            self.recovery_path.display()
+        )
+    }
+}
+
+impl std::error::Error for RetainedMoveStageError {}
+
+fn is_retained_move_error(error: &std::io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<RetainedMoveStageError>())
+}
+
 struct MoveStagingDirectory {
     path: PathBuf,
     preserve: bool,
@@ -1461,7 +1493,15 @@ impl MoveStagingDirectory {
             .ok_or_else(|| "Destination has no parent directory".to_string())?;
         for _ in 0..8 {
             let path = parent.join(format!(".moondesk-move-{}", uuid::Uuid::new_v4()));
-            match fs::create_dir(&path) {
+            let builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            let builder = {
+                use std::os::unix::fs::DirBuilderExt as _;
+                let mut builder = builder;
+                builder.mode(0o700);
+                builder
+            };
+            match builder.create(&path) {
                 Ok(()) => {
                     return Ok(Self {
                         path,
@@ -1473,6 +1513,14 @@ impl MoveStagingDirectory {
             }
         }
         Err("Could not create a unique move staging directory".into())
+    }
+
+    fn preserve_recovery(&mut self, error: &std::io::Error) {
+        // A fallback may have captured an entry inside this stage into a nested
+        // recovery stage. Retain the outer owner before converting its error.
+        if is_retained_move_error(error) {
+            self.preserve = true;
+        }
     }
 }
 
@@ -1494,7 +1542,7 @@ impl Drop for MoveStagingDirectory {
     target_os = "macos",
     target_os = "ios"
 ))]
-fn rename_move_entry_noreplace(source: &Path, destination: &Path) -> std::io::Result<()> {
+fn rename_move_entry_noreplace_native(source: &Path, destination: &Path) -> std::io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
@@ -1529,6 +1577,142 @@ fn rename_move_entry_noreplace(source: &Path, destination: &Path) -> std::io::Re
     } else {
         Err(std::io::Error::last_os_error())
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn rename_move_entry_noreplace(source: &Path, destination: &Path) -> std::io::Result<()> {
+    rename_move_entry_noreplace_native(source, destination)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn rename_move_entry_noreplace(source: &Path, destination: &Path) -> std::io::Result<()> {
+    rename_move_entry_noreplace_with_native(source, destination, rename_move_entry_noreplace_native)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn rename_move_entry_noreplace_with_native(
+    source: &Path,
+    destination: &Path,
+    native: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    match native(source, destination) {
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)
+            ) =>
+        {
+            // Some writable filesystems (including NFS) reject RENAME_NOREPLACE.
+            // link() publishes without replacing an existing destination. Never
+            // approximate this guarantee with an existence check plus rename.
+            move_entry_with_exclusive_link(
+                source,
+                destination,
+                |from, to| fs::rename(from, to),
+                |from, to| fs::hard_link(from, to),
+                |entry| fs::remove_file(entry),
+            )
+        }
+        result => result,
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn retained_move_error(staging: &MoveStagingDirectory, message: String) -> std::io::Error {
+    // Retention is never retryable as EXDEV or an ordinary overwrite failure.
+    std::io::Error::other(RetainedMoveStageError {
+        message,
+        recovery_path: staging.path.clone(),
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn move_entry_with_exclusive_link(
+    source: &Path,
+    destination: &Path,
+    capture: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    mut link: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+    mut remove_private: impl FnMut(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let source_type = fs::symlink_metadata(source)?.file_type();
+    if !source_type.is_file() && !source_type.is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "atomic non-replacing fallback supports only regular files and final symlinks; directories and other entry types require filesystem rename-flag support",
+        ));
+    }
+    let mut staging = MoveStagingDirectory::create(source).map_err(std::io::Error::other)?;
+    let captured = staging.path.join("entry");
+    // Capture the public source before linking it: a later replacement at that
+    // name belongs to another operation and must never be unlinked by this one.
+    // An NFS error reply can follow a completed mutation, so preserve even when
+    // capture reports failure. Only confirmed publication/restoration permits
+    // cleanup of the private stage.
+    staging.preserve = true;
+    capture(source, &captured).map_err(|error| {
+        retained_move_error(
+            &staging,
+            format!("Could not capture source {}: {error}", source.display()),
+        )
+    })?;
+    let captured_type = fs::symlink_metadata(&captured).map_err(|error| {
+        retained_move_error(
+            &staging,
+            format!(
+                "Could not inspect captured source {}: {error}",
+                source.display()
+            ),
+        )
+    })?;
+    if !captured_type.file_type().is_file() && !captured_type.file_type().is_symlink() {
+        return Err(retained_move_error(
+            &staging,
+            format!(
+                "Source {} became an unsupported entry type during capture; exclusive link publication requires a regular file or final symlink",
+                source.display()
+            ),
+        ));
+    }
+
+    if let Err(error) = link(&captured, destination) {
+        // A failed link reply may still have published on NFS. Never delete the
+        // destination. Restore the original source exclusively or retain it for
+        // recovery when a concurrent operation now owns that name.
+        link(&captured, source).map_err(|restore_error| {
+            retained_move_error(
+                &staging,
+                format!(
+                    "Could not publish {} at {}: {error}; could not exclusively restore the source: {restore_error}",
+                    source.display(),
+                    destination.display()
+                ),
+            )
+        })?;
+        remove_private(&captured).map_err(|cleanup_error| {
+            retained_move_error(
+                &staging,
+                format!(
+                    "Publication at {} failed: {error}; restored source at {}, but private cleanup failed: {cleanup_error}",
+                    destination.display(),
+                    source.display()
+                ),
+            )
+        })?;
+        staging.preserve = false;
+        return Err(error);
+    }
+    remove_private(&captured).map_err(|error| {
+        retained_move_error(
+            &staging,
+            format!(
+                "Published destination at {} from {}, but private cleanup failed: {error}",
+                destination.display(),
+                source.display()
+            ),
+        )
+    })?;
+    staging.preserve = false;
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -1687,7 +1871,10 @@ fn publish_staged_move_with_rename(
     mut rename_noreplace: impl FnMut(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<(), String> {
     if !move_entry_exists(destination)? {
-        return rename_noreplace(candidate, destination).map_err(|error| error.to_string());
+        return rename_noreplace(candidate, destination).map_err(|error| {
+            staging.preserve_recovery(&error);
+            error.to_string()
+        });
     }
     if !overwrite {
         return Err(format!(
@@ -1699,14 +1886,19 @@ fn publish_staged_move_with_rename(
     // Keep the previous destination recoverable until the replacement has
     // actually been published, including Windows directory-overwrite failures.
     let backup = staging.path.join("previous");
-    rename_noreplace(destination, &backup).map_err(|error| error.to_string())?;
+    rename_noreplace(destination, &backup).map_err(|error| {
+        staging.preserve_recovery(&error);
+        error.to_string()
+    })?;
     if let Err(error) = rename_noreplace(candidate, destination) {
+        staging.preserve_recovery(&error);
         // Never restore over a concurrently created destination, even if it
         // appeared between publication failure and this rollback attempt.
         if let Err(rollback_error) = rename_noreplace(&backup, destination) {
             staging.preserve = true;
             return Err(format!(
-                "Move publication failed: {error}; could not restore the previous destination: {rollback_error}. The previous destination is preserved at {}",
+                "Move publication failed: {error}; could not restore the previous destination: {rollback_error}. Move recovery staging is preserved at {} (previous destination backup path: {})",
+                staging.path.display(),
                 backup.display()
             ));
         }
@@ -1763,18 +1955,13 @@ fn move_with_rename(
         return Err(same_file_error());
     }
     match rename(src, dst) {
-        Ok(()) => {
-            // Unix rename may return success without removing either hardlink.
-            // Check only the original identity: a different file concurrently
-            // created at the old source path must remain untouched and valid.
-            if original_identity.is_some()
-                && move_entry_identity(src).ok().flatten() == original_identity
-                && move_entry_identity(dst).ok().flatten() == original_identity
-            {
-                return Err(same_file_error());
-            }
-            Ok(())
-        }
+        // POSIX also returns success for a raced same-inode rename. Its final
+        // state is indistinguishable from a completed move followed by another
+        // process hard-linking the destination back at the source. Preserve the
+        // native outcome and both public entries; only the precheck can reject
+        // a same-file destination that we actually observed before the rename.
+        Ok(()) => Ok(()),
+        Err(error) if is_retained_move_error(&error) => Err(error.to_string()),
         Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
             move_across_filesystems_with_copy(src, dst, overwrite, |src, dst| {
                 if fs::symlink_metadata(src)
@@ -2055,6 +2242,33 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn search_failure_survives_a_deadline_reached_during_cleanup() {
+        let result = search_before_deadline(
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+            std::future::ready(Err::<(), _>(SearchBackendError::Failed(
+                "invalid search result".into(),
+            ))),
+        )
+        .await;
+        // Feed the already-failed operation through the same final boundary
+        // used after child cleanup, with an elapsed deadline and no timing race.
+        let error = finish_search_before_deadline(std::time::Instant::now(), result).unwrap_err();
+        assert!(
+            matches!(error, SearchBackendError::Failed(message) if message == "invalid search result")
+        );
+
+        let error = search_before_deadline(
+            std::time::Instant::now(),
+            std::future::ready(Err::<(), _>(SearchBackendError::Failed(
+                "reader failed".into(),
+            ))),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, SearchBackendError::Failed(message) if message == "reader failed"));
+    }
+
     #[test]
     fn expired_search_deadline_does_not_launch_a_program() {
         let marker = test_workspace("expired-search-marker");
@@ -2141,20 +2355,52 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn move_rejects_a_hardlink_noop_created_during_rename() {
+    fn move_preserves_native_success_when_a_hardlink_races_the_precheck() {
         let root = test_workspace("move-hardlink-race");
         fs::create_dir_all(&root).unwrap();
         let source = root.join("source");
         let destination = root.join("destination");
         fs::write(&source, b"original contents").unwrap();
-        let error = move_with_rename(&source, &destination, true, |from, to| {
+        let original_identity = move_entry_identity(&source).unwrap();
+        // POSIX defines this raced same-inode rename as successful. No postcheck
+        // can distinguish it from the completed move/relink case below, so both
+        // must preserve the native outcome and the two live directory entries.
+        move_with_rename(&source, &destination, true, |from, to| {
             fs::hard_link(from, to)?;
             fs::rename(from, to)
         })
-        .unwrap_err();
-        assert!(error.contains("same file"));
+        .unwrap();
         assert_eq!(fs::read(&source).unwrap(), b"original contents");
         assert_eq!(fs::read(&destination).unwrap(), b"original contents");
+        assert_eq!(move_entry_identity(&source).unwrap(), original_identity);
+        assert_eq!(
+            move_entry_identity(&destination).unwrap(),
+            original_identity
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn successful_move_preserves_a_hardlink_recreated_at_the_old_source() {
+        let root = test_workspace("move-hardlink-after-rename");
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("source");
+        let destination = root.join("destination");
+        fs::write(&source, b"original contents").unwrap();
+        let original_identity = move_entry_identity(&source).unwrap();
+        move_with_rename(&source, &destination, true, |from, to| {
+            fs::rename(from, to)?;
+            fs::hard_link(to, from)
+        })
+        .unwrap();
+        assert_eq!(fs::read(&source).unwrap(), b"original contents");
+        assert_eq!(fs::read(&destination).unwrap(), b"original contents");
+        assert_eq!(move_entry_identity(&source).unwrap(), original_identity);
+        assert_eq!(
+            move_entry_identity(&destination).unwrap(),
+            original_identity
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -2219,6 +2465,303 @@ mod tests {
             };
             assert_eq!(fs::read(payload).unwrap(), b"source contents");
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn exclusive_move_falls_back_for_unsupported_native_flags() {
+        let root = test_workspace("move-unsupported-flags");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("target"), b"target contents").unwrap();
+        for native_error in [libc::EINVAL, libc::ENOSYS, libc::EOPNOTSUPP] {
+            for symlink in [false, true] {
+                let source = root.join(format!("source-{native_error}-{symlink}"));
+                let destination = root.join(format!("destination-{native_error}-{symlink}"));
+                if symlink {
+                    std::os::unix::fs::symlink("target", &source).unwrap();
+                } else {
+                    fs::write(&source, b"source contents").unwrap();
+                }
+                let original_identity = move_entry_identity(&source).unwrap();
+                rename_move_entry_noreplace_with_native(&source, &destination, |_, _| {
+                    Err(std::io::Error::from_raw_os_error(native_error))
+                })
+                .unwrap();
+                assert!(source.symlink_metadata().is_err());
+                assert_eq!(
+                    move_entry_identity(&destination).unwrap(),
+                    original_identity
+                );
+                if symlink {
+                    assert_eq!(fs::read_link(&destination).unwrap(), Path::new("target"));
+                    assert_eq!(fs::read(&destination).unwrap(), b"target contents");
+                } else {
+                    assert_eq!(fs::read(&destination).unwrap(), b"source contents");
+                }
+            }
+        }
+        assert!(fs::read_dir(&root).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".moondesk-move-")
+        }));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn exclusive_move_does_not_fallback_for_other_errors_or_directories() {
+        let root = test_workspace("move-unsupported-scope");
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("source");
+        let destination = root.join("destination");
+        fs::write(&source, b"source contents").unwrap();
+        for native_error in [libc::EACCES, libc::EEXIST, libc::EXDEV] {
+            let error = rename_move_entry_noreplace_with_native(&source, &destination, |_, _| {
+                Err(std::io::Error::from_raw_os_error(native_error))
+            })
+            .unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(native_error));
+            assert_eq!(fs::read(&source).unwrap(), b"source contents");
+            assert!(!destination.exists());
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        }
+        let directory = root.join("directory");
+        fs::create_dir(&directory).unwrap();
+        fs::write(directory.join("payload"), b"directory contents").unwrap();
+        let error = rename_move_entry_noreplace_with_native(&directory, &destination, |_, _| {
+            Err(std::io::Error::from_raw_os_error(libc::EINVAL))
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+        assert!(error.to_string().contains("directories"));
+        assert_eq!(
+            fs::read(directory.join("payload")).unwrap(),
+            b"directory contents"
+        );
+        assert!(!destination.exists());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn exclusive_link_fallback_preserves_raced_destination_and_restores_source() {
+        let root = test_workspace("move-link-destination-race");
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("source");
+        let destination = root.join("destination");
+        fs::write(&source, b"source contents").unwrap();
+        let error = move_entry_with_exclusive_link(
+            &source,
+            &destination,
+            |from, to| fs::rename(from, to),
+            |from, to| {
+                if to == destination.as_path() {
+                    assert!(!source.exists());
+                    fs::write(to, b"concurrent destination")?;
+                }
+                fs::hard_link(from, to)
+            },
+            |entry| fs::remove_file(entry),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&source).unwrap(), b"source contents");
+        assert_eq!(fs::read(&destination).unwrap(), b"concurrent destination");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn exclusive_link_fallback_never_unlinks_a_recreated_public_source() {
+        let root = test_workspace("move-link-source-race");
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("source");
+        let destination = root.join("destination");
+        fs::write(&source, b"source contents").unwrap();
+        move_entry_with_exclusive_link(
+            &source,
+            &destination,
+            |from, to| fs::rename(from, to),
+            |from, to| {
+                fs::hard_link(from, to)?;
+                fs::write(&source, b"concurrent source")
+            },
+            |entry| {
+                assert_ne!(entry, source.as_path());
+                fs::remove_file(entry)
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::read(&source).unwrap(), b"concurrent source");
+        assert_eq!(fs::read(&destination).unwrap(), b"source contents");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn exclusive_link_fallback_retains_original_when_source_restore_is_blocked() {
+        let root = test_workspace("move-link-restore-race");
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("source");
+        let destination = root.join("destination");
+        fs::write(&source, b"source contents").unwrap();
+        let error = move_entry_with_exclusive_link(
+            &source,
+            &destination,
+            |from, to| fs::rename(from, to),
+            |from, to| {
+                if to == destination.as_path() {
+                    fs::write(&source, b"concurrent source")?;
+                    fs::write(&destination, b"concurrent destination")?;
+                }
+                fs::hard_link(from, to)
+            },
+            |_| panic!("blocked restoration must not unlink the captured source"),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Other);
+        let retained = error
+            .get_ref()
+            .unwrap()
+            .downcast_ref::<RetainedMoveStageError>()
+            .unwrap();
+        assert_eq!(
+            fs::read(retained.recovery_path.join("entry")).unwrap(),
+            b"source contents"
+        );
+        assert_eq!(fs::read(&source).unwrap(), b"concurrent source");
+        assert_eq!(fs::read(&destination).unwrap(), b"concurrent destination");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn exclusive_link_cleanup_errors_never_retry_or_remove_public_entries() {
+        for unlink_completed in [false, true] {
+            let root = test_workspace("move-link-cleanup-failure");
+            fs::create_dir_all(&root).unwrap();
+            let source = root.join("source");
+            let destination = root.join("destination");
+            fs::write(&source, b"source contents").unwrap();
+            let mut recovery_entry = None;
+            let error = move_with_rename(&source, &destination, true, |from, to| {
+                move_entry_with_exclusive_link(
+                    from,
+                    to,
+                    |from, to| fs::rename(from, to),
+                    |from, to| {
+                        fs::hard_link(from, to)?;
+                        fs::write(&source, b"concurrent source")
+                    },
+                    |entry| {
+                        recovery_entry = Some(entry.to_path_buf());
+                        if unlink_completed {
+                            fs::remove_file(entry)?;
+                        }
+                        Err(std::io::Error::other("private unlink reply failed"))
+                    },
+                )
+            })
+            .unwrap_err();
+            assert!(error.contains("Inspect retained recovery staging"));
+            let recovery_entry = recovery_entry.unwrap();
+            assert!(recovery_entry.parent().unwrap().exists());
+            if unlink_completed {
+                assert!(!recovery_entry.exists());
+            } else {
+                assert_eq!(fs::read(&recovery_entry).unwrap(), b"source contents");
+            }
+            assert_eq!(fs::read(&source).unwrap(), b"concurrent source");
+            assert_eq!(fs::read(&destination).unwrap(), b"source contents");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn ambiguous_capture_error_retains_nested_recovery_after_outer_stage_drop() {
+        let root = test_workspace("move-ambiguous-capture");
+        fs::create_dir_all(&root).unwrap();
+        let destination = root.join("destination");
+        let mut outer = MoveStagingDirectory::create(&destination).unwrap();
+        let outer_path = outer.path.clone();
+        let candidate = outer.path.join("candidate");
+        fs::write(&candidate, b"candidate contents").unwrap();
+        let mut recovery_entry = None;
+        let error = publish_staged_move_with_rename(
+            &mut outer,
+            &candidate,
+            &destination,
+            false,
+            |from, to| {
+                move_entry_with_exclusive_link(
+                    from,
+                    to,
+                    |from, captured| {
+                        fs::rename(from, captured)?;
+                        recovery_entry = Some(captured.to_path_buf());
+                        Err(std::io::Error::other("capture reply lost after rename"))
+                    },
+                    |_, _| panic!("ambiguous capture must stop before publication"),
+                    |_| panic!("ambiguous capture must retain the private entry"),
+                )
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("capture reply lost after rename"));
+        assert!(outer.preserve);
+        drop(outer);
+        let recovery_entry = recovery_entry.unwrap();
+        assert!(recovery_entry.starts_with(&outer_path));
+        assert!(outer_path.exists());
+        assert_eq!(fs::read(&recovery_entry).unwrap(), b"candidate contents");
+        assert!(!candidate.exists());
+        assert!(!destination.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn exclusive_link_fallback_retains_an_unsupported_type_raced_into_capture() {
+        let root = test_workspace("move-capture-type-race");
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("source");
+        let destination = root.join("destination");
+        let previous_source = root.join("previous-source");
+        fs::write(&source, b"original source").unwrap();
+        let error = move_entry_with_exclusive_link(
+            &source,
+            &destination,
+            |from, to| {
+                fs::rename(from, &previous_source)?;
+                fs::create_dir(from)?;
+                fs::write(from.join("payload"), b"concurrent directory")?;
+                fs::rename(from, to)
+            },
+            |_, _| panic!("a captured directory cannot use hard-link publication"),
+            |_| panic!("a captured directory must be retained"),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Other);
+        assert!(error.to_string().contains("unsupported entry type"));
+        let retained = error
+            .get_ref()
+            .unwrap()
+            .downcast_ref::<RetainedMoveStageError>()
+            .unwrap();
+        assert_eq!(
+            fs::read(retained.recovery_path.join("entry/payload")).unwrap(),
+            b"concurrent directory"
+        );
+        assert_eq!(fs::read(previous_source).unwrap(), b"original source");
+        assert!(!destination.exists());
         fs::remove_dir_all(root).unwrap();
     }
 

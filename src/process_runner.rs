@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
-use tokio::time::{Duration, timeout};
+use tokio::time::{Duration, Instant, timeout, timeout_at};
 
 const READ_CHUNK_BYTES: usize = 8 * 1024;
 pub const MAX_COMMAND_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
@@ -805,14 +805,38 @@ async fn write_program_input(
     stdin.shutdown().await
 }
 
-/// Capture a finite helper without detached pipe tasks. Errors never include
-/// input or output bytes, which can contain clipboard contents or other secrets.
+fn capture_timeout_error() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "native program timed out")
+}
+
+async fn capture_before_deadline<T>(
+    deadline: Instant,
+    operation: impl std::future::Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    let result = timeout_at(deadline, operation)
+        .await
+        .unwrap_or_else(|_| Err(capture_timeout_error()));
+    // Tokio can poll a ready operation before its expired timer. Only a
+    // successful capture needs this final check; retain a primary I/O error.
+    if result.is_ok() && Instant::now() >= deadline {
+        Err(capture_timeout_error())
+    } else {
+        result
+    }
+}
+
+/// Capture a finite helper under the caller's absolute deadline, including
+/// launch time. Errors never include input or output bytes, which can contain
+/// clipboard contents or other secrets.
 pub async fn capture_owned_program(
     command: Command,
     input: &[u8],
-    deadline: Duration,
+    deadline: Instant,
     limit: ProgramOutputLimit,
 ) -> io::Result<CapturedProgramOutput> {
+    if Instant::now() >= deadline {
+        return Err(capture_timeout_error());
+    }
     let mut child = spawn_owned_program(command)?;
     let stdin = child
         .take_stdin()
@@ -823,7 +847,7 @@ pub async fn capture_owned_program(
     let stderr = child
         .take_stderr()
         .ok_or_else(|| io::Error::other("native program stderr unavailable"))?;
-    let result = timeout(deadline, async {
+    let result = capture_before_deadline(deadline, async {
         let write_input = write_program_input(stdin, input);
         // Keep an exited leader unreaped while inherited pipes are still
         // open. Timeout cleanup can then signal its original owned group.
@@ -842,13 +866,8 @@ pub async fn capture_owned_program(
             stdout_truncated,
         })
     })
-    .await
-    .unwrap_or_else(|_| {
-        Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "native program timed out",
-        ))
-    });
+    .await;
+    // Cleanup keeps its separate bound and cannot grant more capture time.
     if result.is_err() {
         terminate_owned_program(&mut child).await?;
     } else {
@@ -858,12 +877,13 @@ pub async fn capture_owned_program(
 }
 
 /// Preserve synchronous tool callers without nesting a Tokio runtime in an
-/// existing runtime thread. Only bounded async capture runs in the worker.
+/// existing runtime thread. The budget includes worker and runtime setup.
 pub fn capture_owned_program_blocking(
     command: std::process::Command,
-    deadline: Duration,
+    budget: Duration,
     limit: ProgramOutputLimit,
 ) -> io::Result<CapturedProgramOutput> {
+    let deadline = Instant::now() + budget;
     std::thread::Builder::new()
         .name("moondesk-native-capture".into())
         .spawn(move || {
@@ -884,6 +904,55 @@ pub fn capture_owned_program_blocking(
 #[cfg(test)]
 mod bounded_program_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn capture_deadline_rejects_an_already_ready_success_after_expiry() {
+        let error = capture_before_deadline(
+            Instant::now() - Duration::from_secs(1),
+            std::future::ready(Ok(42)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(
+            capture_before_deadline(
+                Instant::now() + Duration::from_secs(60),
+                std::future::ready(Ok(42)),
+            )
+            .await
+            .unwrap(),
+            42
+        );
+    }
+
+    #[tokio::test]
+    async fn capture_deadline_preserves_a_primary_capture_error() {
+        let operation = std::future::ready(Err::<(), _>(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "synthetic capture failure",
+        )));
+        let error = capture_before_deadline(Instant::now(), operation)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "synthetic capture failure");
+    }
+
+    #[tokio::test]
+    async fn expired_capture_deadline_does_not_attempt_launch() {
+        let missing_program =
+            std::env::temp_dir().join(format!("moondesk-expired-capture-{}", uuid::Uuid::new_v4()));
+        let error = capture_owned_program(
+            Command::new(missing_program),
+            &[],
+            Instant::now() - Duration::from_secs(1),
+            ProgramOutputLimit::Reject(8),
+        )
+        .await
+        .unwrap_err();
+        // Attempting to spawn this nonexistent program would report NotFound.
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
 
     #[cfg(unix)]
     #[tokio::test]
@@ -1094,7 +1163,7 @@ mod bounded_program_tests {
         let result = capture_owned_program(
             command,
             &[],
-            Duration::from_secs(10),
+            Instant::now() + Duration::from_secs(10),
             ProgramOutputLimit::Truncate(1024),
         )
         .await

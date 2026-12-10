@@ -6,9 +6,9 @@
 use std::io;
 
 use tokio::process::Command;
-use tokio::time::Duration;
 #[cfg(test)]
 use tokio::time::timeout;
+use tokio::time::{Duration, Instant};
 
 const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CLIPBOARD_BYTES: usize = 8 * 1024 * 1024;
@@ -41,7 +41,7 @@ pub async fn copy(text: &str) -> bool {
     run_native_program(
         powershell_command(&script),
         text.as_bytes(),
-        CLIPBOARD_TIMEOUT,
+        Instant::now() + CLIPBOARD_TIMEOUT,
     )
     .await
     .is_ok()
@@ -53,9 +53,13 @@ pub async fn paste() -> Option<String> {
         "$ErrorActionPreference = 'Stop'; {POWERSHELL_UTF8_OUTPUT} $value = Get-Clipboard -Raw; if ($null -ne $value) {{ [Console]::Write([string]$value) }}"
     );
     decode_paste(
-        run_native_program(powershell_command(&script), &[], CLIPBOARD_TIMEOUT)
-            .await
-            .ok()?,
+        run_native_program(
+            powershell_command(&script),
+            &[],
+            Instant::now() + CLIPBOARD_TIMEOUT,
+        )
+        .await
+        .ok()?,
     )
 }
 
@@ -73,7 +77,7 @@ pub async fn copy(text: &str) -> bool {
     run_native_program(
         macos_command("/usr/bin/pbcopy"),
         text.as_bytes(),
-        CLIPBOARD_TIMEOUT,
+        Instant::now() + CLIPBOARD_TIMEOUT,
     )
     .await
     .is_ok()
@@ -82,9 +86,13 @@ pub async fn copy(text: &str) -> bool {
 #[cfg(target_os = "macos")]
 pub async fn paste() -> Option<String> {
     decode_paste(
-        run_native_program(macos_command("/usr/bin/pbpaste"), &[], CLIPBOARD_TIMEOUT)
-            .await
-            .ok()?,
+        run_native_program(
+            macos_command("/usr/bin/pbpaste"),
+            &[],
+            Instant::now() + CLIPBOARD_TIMEOUT,
+        )
+        .await
+        .ok()?,
     )
 }
 
@@ -120,13 +128,12 @@ pub async fn paste() -> Option<String> {
 
 #[cfg(any(test, all(not(target_os = "macos"), not(target_os = "windows"))))]
 async fn paste_from_commands(commands: impl IntoIterator<Item = Command>) -> Option<String> {
-    let deadline = tokio::time::Instant::now() + CLIPBOARD_TIMEOUT;
+    let deadline = Instant::now() + CLIPBOARD_TIMEOUT;
     for command in commands {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
+        if Instant::now() >= deadline {
             break;
         }
-        match run_native_program(command, &[], remaining).await {
+        match run_native_program(command, &[], deadline).await {
             // A successful backend owns the selection, even if its contents are
             // empty or not UTF-8. Never replace it with a different X11 selection.
             Ok(output) => return decode_paste(output),
@@ -154,7 +161,7 @@ fn decode_paste(bytes: Vec<u8>) -> Option<String> {
 async fn run_native_program(
     command: Command,
     input: &[u8],
-    deadline: Duration,
+    deadline: Instant,
 ) -> io::Result<Vec<u8>> {
     if input.len() > MAX_CLIPBOARD_BYTES {
         return Err(io::Error::other("clipboard input exceeded its limit"));
@@ -215,7 +222,7 @@ mod tests {
         let result = run_native_program(
             synthetic_command(&script),
             text.as_bytes(),
-            Duration::from_secs(10),
+            Instant::now() + Duration::from_secs(10),
         )
         .await
         .unwrap();
@@ -224,8 +231,12 @@ mod tests {
 
     #[tokio::test]
     async fn native_transport_rejects_unsuccessful_exit() {
-        let result =
-            run_native_program(synthetic_command("exit 7"), &[], Duration::from_secs(10)).await;
+        let result = run_native_program(
+            synthetic_command("exit 7"),
+            &[],
+            Instant::now() + Duration::from_secs(10),
+        )
+        .await;
         assert!(result.is_err());
     }
 
@@ -237,7 +248,11 @@ mod tests {
         let script = "sleep 30";
         let result = timeout(
             Duration::from_secs(5),
-            run_native_program(synthetic_command(script), &[], Duration::from_millis(100)),
+            run_native_program(
+                synthetic_command(script),
+                &[],
+                Instant::now() + Duration::from_millis(100),
+            ),
         )
         .await
         .expect("clipboard cleanup must also be bounded");
@@ -350,10 +365,9 @@ mod tests {
         let fixture = crate::process_test_support::DescendantFixture::new("clipboard-inherited");
         let command = Command::from(fixture.command(true));
         let started = std::time::Instant::now();
+        let deadline = Instant::now() + Duration::from_secs(4);
         let operation =
-            tokio::spawn(
-                async move { run_native_program(command, &[], Duration::from_secs(4)).await },
-            );
+            tokio::spawn(async move { run_native_program(command, &[], deadline).await });
         let witness = fixture.wait_ready_async().await;
         let result = timeout(Duration::from_secs(6), operation)
             .await

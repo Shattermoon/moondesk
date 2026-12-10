@@ -2567,7 +2567,8 @@ async fn post_mcp_request(
     // It must not mark that unrelated workspace connected before a Worker claims it.
     // A modern initialized notification is acknowledged for compatibility but
     // cannot advance the legacy setup flow or establish connection activity.
-    let observe_workspace = (!worker_gateway || req.method == "tools/call")
+    let workspace_scoped = !worker_gateway || req.method == "tools/call";
+    let observe_workspace = workspace_scoped
         && !(protocol == crate::mcp_protocol::Protocol::Modern
             && req.method == "notifications/initialized");
     let request_summary = summarize_request(&body);
@@ -2702,8 +2703,8 @@ async fn post_mcp_request(
             successful,
         );
     }
-    let log_workspace_id = observe_workspace.then(|| workspace.workspace_id.clone());
-    let log_context = if observe_workspace {
+    let log_workspace_id = workspace_scoped.then(|| workspace.workspace_id.clone());
+    let log_context = if workspace_scoped {
         workspace.name.as_str()
     } else {
         "Worker gateway"

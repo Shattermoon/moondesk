@@ -17,6 +17,7 @@ struct Fixture {
     root: PathBuf,
     workspace: PathBuf,
     server: tokio::task::JoinHandle<()>,
+    ui_receiver: crate::state::UiEventReceiver,
 }
 
 impl Fixture {
@@ -39,7 +40,7 @@ impl Fixture {
         let worker_slug = app.worker_mcp_slug.clone();
         let jobs = app.command_jobs.clone();
         let app = Arc::new(Mutex::new(app));
-        let (ui_events, _ui_receiver) = ui_event_channel();
+        let (ui_events, ui_receiver) = ui_event_channel();
         // No TUI consumer is needed: authoritative connection state must not
         // depend on draining the best-effort log/animation channel.
         let router = router(
@@ -64,7 +65,23 @@ impl Fixture {
             root,
             workspace,
             server,
+            ui_receiver,
         }
+    }
+
+    fn take_logs(&mut self) -> Vec<(Option<WorkspaceId>, String)> {
+        let mut logs = Vec::new();
+        while let Ok(event) = self.ui_receiver.try_recv() {
+            if let ServerUiEvent::Log {
+                workspace_id,
+                message,
+                ..
+            } = event
+            {
+                logs.push((workspace_id, message));
+            }
+        }
+        logs
     }
 
     async fn send(&self, url: &str, body: Value, headers: HeaderMap) -> reqwest::Response {
@@ -310,6 +327,53 @@ async fn modern_initialized_notification_does_not_complete_legacy_setup() {
         fixture.ready().await,
         "the legacy notification must still complete setup"
     );
+}
+
+#[tokio::test]
+async fn modern_workspace_notifications_keep_workspace_log_attribution() {
+    let mut fixture = Fixture::new().await;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "mcp-protocol-version",
+        HeaderValue::from_static(MODERN_PROTOCOL_VERSION),
+    );
+    let response = fixture
+        .send(
+            &fixture.workspace_url,
+            json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+            headers,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert!(response.bytes().await.unwrap().is_empty());
+    assert!(!fixture.ready().await);
+    let logs = fixture.take_logs();
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0].0.as_ref(), Some(&fixture.workspace_id));
+    assert!(logs[0].1.contains("notifications/initialized"));
+    assert!(!logs[0].1.contains("Worker gateway"));
+    {
+        let app = fixture.app.lock().await;
+        assert_eq!(app.request_count, 0);
+        assert!(app.flows.is_empty());
+    }
+
+    let response = fixture
+        .send(
+            &fixture.worker_url,
+            modern_body("server/discover", json!({})),
+            modern_headers("server/discover", None),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = body(response).await;
+    let logs = fixture.take_logs();
+    assert_eq!(logs.len(), 2);
+    for (workspace_id, message) in logs {
+        assert!(workspace_id.is_none());
+        assert!(message.starts_with("POST workspace=Worker gateway "));
+    }
+    assert!(!fixture.ready().await);
 }
 
 #[tokio::test]

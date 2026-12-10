@@ -2555,8 +2555,9 @@ async fn post_mcp_with_request_id(
             );
         }
     };
-    // Preserve the legacy error response before it can advance setup state.
-    if req.method == "notifications/initialized" && req.id.is_some() {
+    // Notifications have no id member; an explicit null is still a request.
+    // Reject it before it can advance setup state, retaining the legacy error.
+    if req.method == "notifications/initialized" && body.get("id").is_some() {
         return jsonrpc_error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             -32603,

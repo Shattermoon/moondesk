@@ -229,34 +229,42 @@ async fn rejected_initialized_request_cannot_establish_readiness() {
     assert!(!fixture.ready().await);
 
     for already_ready in [false, true] {
-        let rejected = fixture
-            .send(
-                &fixture.workspace_url,
-                request_body("notifications/initialized", json!({})),
-                HeaderMap::new(),
-            )
-            .await;
-        assert_eq!(rejected.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(body(rejected).await["error"]["code"], -32603);
-        assert_eq!(
-            fixture.ready().await,
-            already_ready,
-            "an initialized request rejected for having an id cannot establish readiness"
-        );
-        {
-            let app = fixture.app.lock().await;
-            if already_ready {
-                assert!(
-                    app.flows.iter().all(|flow| !flow.bootstrap_status_active),
-                    "a rejected initialized request cannot reopen setup"
-                );
-            } else {
-                assert!(
-                    app.flows.iter().all(|flow| {
-                        flow.bootstrap_completed_steps < crate::state::flow_bootstrap_steps_total()
+        for id in [json!(1), json!("initialized-request"), Value::Null] {
+            let rejected = fixture
+                .send(
+                    &fixture.workspace_url,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "method": "notifications/initialized",
+                        "params": {}
                     }),
-                    "a rejected initialized request cannot complete the setup display"
-                );
+                    HeaderMap::new(),
+                )
+                .await;
+            assert_eq!(rejected.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(body(rejected).await["error"]["code"], -32603);
+            assert_eq!(
+                fixture.ready().await,
+                already_ready,
+                "an initialized request rejected for having an id cannot establish readiness"
+            );
+            {
+                let app = fixture.app.lock().await;
+                if already_ready {
+                    assert!(
+                        app.flows.iter().all(|flow| !flow.bootstrap_status_active),
+                        "a rejected initialized request cannot reopen setup"
+                    );
+                } else {
+                    assert!(
+                        app.flows.iter().all(|flow| {
+                            flow.bootstrap_completed_steps
+                                < crate::state::flow_bootstrap_steps_total()
+                        }),
+                        "a rejected initialized request cannot complete the setup display"
+                    );
+                }
             }
         }
 

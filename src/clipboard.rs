@@ -34,12 +34,16 @@ const POWERSHELL_UTF8_OUTPUT: &str =
     "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false);";
 
 #[cfg(target_os = "windows")]
+fn windows_copy_script() -> String {
+    format!(
+        "$ErrorActionPreference = 'Stop'; {POWERSHELL_UTF8_INPUT} $value = [Console]::In.ReadToEnd(); if ($value.Length -eq 0) {{ Set-Clipboard }} else {{ Set-Clipboard -Value $value }}"
+    )
+}
+
+#[cfg(target_os = "windows")]
 pub async fn copy(text: &str) -> bool {
-    let script = format!(
-        "$ErrorActionPreference = 'Stop'; {POWERSHELL_UTF8_INPUT} Set-Clipboard -Value ([Console]::In.ReadToEnd())"
-    );
     run_native_program(
-        powershell_command(&script),
+        powershell_command(&windows_copy_script()),
         text.as_bytes(),
         Instant::now() + CLIPBOARD_TIMEOUT,
     )
@@ -242,6 +246,46 @@ mod tests {
                 actual.as_deref() == expected,
                 "native clipboard contents did not match the {name} fixture"
             );
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_copy_clears_empty_input_and_preserves_nonempty_text() {
+        // This local function replaces the cmdlet: the real clipboard is never accessed.
+        let stub = r#"
+function Set-Clipboard {
+    [CmdletBinding()]
+    param([AllowNull()][AllowEmptyCollection()][AllowEmptyString()][string[]] $Value)
+    if (-not $PSBoundParameters.ContainsKey('Value')) {
+        [Console]::Write('clear');
+        return;
+    }
+    if ($Value.Count -ne 1 -or [string]::IsNullOrEmpty($Value[0])) {
+        throw 'empty text must use the clear operation';
+    }
+    [Console]::Write('text:');
+    [Console]::Write($Value[0]);
+}
+if ((Get-Command Set-Clipboard).CommandType -ne 'Function') {
+    throw 'clipboard stub was not installed';
+}
+"#;
+        let script = format!("{POWERSHELL_UTF8_OUTPUT} {stub} {}", windows_copy_script());
+        for text in ["", " \r\n\t ", "café e\u{301} 界 👩🏽‍💻\r\nline two\n  "] {
+            let expected = if text.is_empty() {
+                "clear".to_owned()
+            } else {
+                format!("text:{text}")
+            };
+            let actual = run_native_program(
+                powershell_command(&script),
+                text.as_bytes(),
+                Instant::now() + Duration::from_secs(10),
+            )
+            .await
+            .expect("the production copy script must select the supported clipboard operation");
+            assert_eq!(actual, expected.as_bytes());
         }
     }
 

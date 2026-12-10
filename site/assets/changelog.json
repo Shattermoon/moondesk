@@ -1,5 +1,56 @@
 [
   {
+    "tag": "v0.16.4",
+    "date": "2026-12-10",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.16.4",
+    "headline": "Stabilize connections and improve native platform parity.",
+    "summary": "Keep workspace connections ready during normal requests, repeated initialization, idle periods, and stateless client closes; dismiss stale setup screens, reject malformed setup completion, and retain workspace.",
+    "added": [],
+    "improved": [
+      {
+        "t": "Keep workspace connections ready during normal requests, repeated initialization, idle periods, and stateless client closes; dismiss stale setup screens, reject malformed setup completion, and retain workspace navigation.",
+        "pr": 81
+      },
+      {
+        "t": "Preserve settings and workspace URL changes when shutdown interrupts a save, cancel reversible removal waits promptly, and reset only the affected connection after URL rotation.",
+        "pr": 81
+      },
+      {
+        "t": "Restore normal terminal and owned-process cleanup on Unix termination, with the npm launcher waiting for shutdown and Git/search output bounded by deadlines. Preserve the original failure when cleanup also fails.",
+        "pr": 81
+      },
+      {
+        "t": "Preserve Unicode clipboard text and literal image/folder names, clear empty clipboard text correctly on Windows, use available clipboard helpers, and stop rejected pastes or incomplete cleanup from falling back to a different clipboard.",
+        "pr": 81
+      },
+      {
+        "t": "Restore cross-volume moves on Windows, preserve the previous destination when a move fails, reject overlapping paths before mutation, and retain ordinary directory and symlink behavior.",
+        "pr": 81
+      },
+      {
+        "t": "Keep valid long-path moves working and remove empty recovery folders after a denied backup, while retaining any recovered data.",
+        "pr": 81
+      },
+      {
+        "t": "Keep a waiting move from blocking another workspace while retaining request ownership until the move finishes.",
+        "pr": 81
+      },
+      {
+        "t": "Reload updated npm helpers correctly through macOS filesystem aliases.",
+        "pr": 81
+      }
+    ],
+    "fixed": [
+      {
+        "t": "Fix native browser text entry and macOS editing shortcuts while keeping startup lazy and completing interrupted browser cleanup.",
+        "pr": 81
+      }
+    ],
+    "prs": [
+      81
+    ]
+  },
+  {
     "tag": "v0.16.3",
     "date": "2026-12-09",
     "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.16.3",

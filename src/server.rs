@@ -1542,15 +1542,12 @@ fn jsonrpc_error_response(status: StatusCode, code: i64, msg: &str) -> Response<
     response_with_body(status, "application/json", Body::from(body))
 }
 
-fn tool_rate_limit_response(retry_after: Duration, request_id: Option<Value>) -> Response<Body> {
-    let mut body = json!({
-        "jsonrpc": "2.0",
-        "error": { "code": -32000, "message": "Tool invocation rate limit exceeded; retry shortly" }
-    });
-    if let Some(id) = request_id {
-        body["id"] = id;
-    }
-    let mut response = json_response(StatusCode::TOO_MANY_REQUESTS, body);
+fn tool_rate_limit_response(retry_after: Duration) -> Response<Body> {
+    let mut response = jsonrpc_error_response(
+        StatusCode::TOO_MANY_REQUESTS,
+        -32000,
+        "Tool invocation rate limit exceeded; retry shortly",
+    );
     let retry_after_seconds = retry_after
         .as_secs()
         .saturating_add(u64::from(retry_after.subsec_nanos() != 0))
@@ -2365,42 +2362,27 @@ async fn post_worker_mcp_http(
     {
         return not_found_response();
     }
-    let (body, _protocol) = match parse_mcp_http_message(&headers, &body_bytes) {
-        Ok(message) => message,
-        Err(response) => return *response,
-    };
-    if body.get("method").is_none() {
-        return response_with_body(StatusCode::ACCEPTED, "application/json", Body::empty());
-    }
-    let req: mcp::JsonRpcRequest = match serde_json::from_value(body) {
+    let req: mcp::JsonRpcRequest = match serde_json::from_slice(&body_bytes) {
         Ok(req) => req,
         Err(error) => {
             return jsonrpc_error_response(
                 StatusCode::BAD_REQUEST,
-                -32600,
-                &format!("Invalid request: {error}"),
+                -32700,
+                &format!("Parse error: {error}"),
             );
         }
     };
     let workspace_slug = match worker_gateway_workspace_slug(&s, &req).await {
         Ok(slug) => slug,
-        Err(error) => {
-            let mut body =
-                json!({ "jsonrpc": "2.0", "error": { "code": -32001, "message": error } });
-            if let Some(id) = req.id {
-                body["id"] = id;
-            }
-            return json_response(StatusCode::OK, body);
-        }
+        Err(error) => return jsonrpc_error_response(StatusCode::OK, -32001, &error),
     };
-    post_mcp_request(
+    post_mcp_with_request_id(
         AxumPath(workspace_slug),
         State(s),
         body_bytes,
         normalized_openai_request_id(&headers),
         false,
         true,
-        headers,
     )
     .await
 }
@@ -2412,7 +2394,13 @@ async fn get_worker_mcp(
     if !worker_gateway_slug_matches(&s, &worker_slug).await {
         return not_found_response();
     }
-    mcp_method_not_allowed_response()
+    response_with_body(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "application/json",
+        Body::from(
+            r#"{"jsonrpc":"2.0","error":{"code":-32601,"message":"GET SSE stream is disabled in pure HTTP mode"}}"#,
+        ),
+    )
 }
 
 async fn delete_worker_mcp(
@@ -2422,7 +2410,7 @@ async fn delete_worker_mcp(
     if !worker_gateway_slug_matches(&s, &worker_slug).await {
         return not_found_response();
     }
-    mcp_method_not_allowed_response()
+    response_with_body(StatusCode::OK, "application/json", Body::from("{}"))
 }
 
 async fn post_mcp_http(
@@ -2440,14 +2428,13 @@ async fn post_mcp_http(
         // a definitive pre-dispatch rejection rather than receiving a different tool/identity model.
         return not_found_response();
     }
-    post_mcp_request(
+    post_mcp_with_request_id(
         AxumPath(slug),
         State(s),
         body_bytes,
         inbound_request_id,
         local_ide_core,
         false,
-        headers,
     )
     .await
 }
@@ -2513,27 +2500,47 @@ fn record_connection_request_completed(
     true
 }
 
-async fn post_mcp_request(
+async fn post_mcp_with_request_id(
     AxumPath(slug): AxumPath<String>,
     State(s): State<ServerState>,
     body_bytes: Bytes,
     inbound_request_id: Option<String>,
     local_ide_core: bool,
     worker_gateway: bool,
-    headers: HeaderMap,
 ) -> Response<Body> {
     let Some((workspace, runtime, _request_lease, connection_generation)) =
         resolve_workspace(&s, &slug).await
     else {
         return not_found_response();
     };
-    let (mut body, protocol) = match parse_mcp_http_message(&headers, &body_bytes) {
-        Ok(message) => message,
-        Err(response) => return *response,
+    let mut body: Value = match serde_json::from_slice(&body_bytes) {
+        Ok(body) => body,
+        Err(error) => {
+            return jsonrpc_error_response(
+                StatusCode::BAD_REQUEST,
+                -32700,
+                &format!("Parse error: {error}"),
+            );
+        }
     };
-    // A legacy client response is transport traffic, not evidence of a newly
-    // initialized connection. Validate it but do not reset or establish the UI.
-    if body.get("method").is_none() {
+    if !body.is_object() {
+        return jsonrpc_error_response(
+            StatusCode::BAD_REQUEST,
+            -32600,
+            "Invalid request: expected a single JSON-RPC message object",
+        );
+    }
+    // Preserve the legacy acknowledgement for non-request messages without
+    // treating transport traffic as a completed workspace connection.
+    if body.get("method").and_then(Value::as_str).is_none() {
+        let _ = s.ui_events.send(ServerUiEvent::Log {
+            workspace_id: Some(workspace.workspace_id.clone()),
+            level: "INFO",
+            message: format!(
+                "POST workspace={} flow={STATELESS_FLOW_LABEL} accepted non-request JSON-RPC message",
+                workspace.name
+            ),
+        });
         return response_with_body(StatusCode::ACCEPTED, "application/json", Body::empty());
     }
     apply_local_ide_core_marker(&mut body, local_ide_core);
@@ -2548,29 +2555,15 @@ async fn post_mcp_request(
             );
         }
     };
-    if protocol == crate::mcp_protocol::Protocol::Modern && req.method == "initialize" {
-        return json_response(
-            StatusCode::NOT_FOUND,
-            json!({
-                "jsonrpc": "2.0", "id": req.id,
-                "error": { "code": -32601, "message": "Method not found: initialize" }
-            }),
-        );
-    }
     if req.method == "tools/call"
         && let Err(retry_after) = runtime.check_tool_invocation()
     {
-        return tool_rate_limit_response(retry_after, req.id.clone());
+        return tool_rate_limit_response(retry_after);
     }
 
-    // Gateway discovery uses a fallback workspace only to build the tool catalog.
+    // Gateway setup uses a fallback workspace only to build the tool catalog.
     // It must not mark that unrelated workspace connected before a Worker claims it.
-    // A modern initialized notification is acknowledged for compatibility but
-    // cannot advance the legacy setup flow or establish connection activity.
-    let workspace_scoped = !worker_gateway || req.method == "tools/call";
-    let observe_workspace = workspace_scoped
-        && !(protocol == crate::mcp_protocol::Protocol::Modern
-            && req.method == "notifications/initialized");
+    let observe_workspace = !worker_gateway || req.method == "tools/call";
     let request_summary = summarize_request(&body);
     let request_flow_event = request_flow_label(&body);
     if observe_workspace {
@@ -2642,11 +2635,9 @@ async fn post_mcp_request(
     let successful = response
         .as_ref()
         .is_some_and(|response| response.result.is_some())
-        || (protocol == crate::mcp_protocol::Protocol::Legacy
-            && req.method == "notifications/initialized");
+        || req.method == "notifications/initialized";
     let mut response_json: Option<Value> = None;
-    let mut response_status = StatusCode::OK;
-    if let Some(mut response) = response {
+    if let Some(response) = response {
         if req.method == "tools/call"
             && let Some(result) = response.result.as_ref()
         {
@@ -2656,17 +2647,6 @@ async fn post_mcp_request(
                 .lock()
                 .await
                 .record_turn_usage(tool_input_tokens, tool_output_tokens);
-        }
-        if protocol == crate::mcp_protocol::Protocol::Modern {
-            mcp::complete_modern_result(&req, &mut response);
-            response_status = match response.error.as_ref().map(|error| error.code) {
-                Some(-32601) => StatusCode::NOT_FOUND,
-                Some(-32700 | -32600 | -32602 | -32020 | -32021 | -32022) => {
-                    StatusCode::BAD_REQUEST
-                }
-                Some(-32603) => StatusCode::INTERNAL_SERVER_ERROR,
-                _ => StatusCode::OK,
-            };
         }
         let response_value = match serde_json::to_value(response) {
             Ok(value) => value,
@@ -2703,8 +2683,8 @@ async fn post_mcp_request(
             successful,
         );
     }
-    let log_workspace_id = workspace_scoped.then(|| workspace.workspace_id.clone());
-    let log_context = if workspace_scoped {
+    let log_workspace_id = observe_workspace.then(|| workspace.workspace_id.clone());
+    let log_context = if observe_workspace {
         workspace.name.as_str()
     } else {
         "Worker gateway"
@@ -2736,66 +2716,10 @@ async fn post_mcp_request(
         );
     };
     response_with_body(
-        response_status,
+        StatusCode::OK,
         "application/json",
         Body::from(response_json.to_string()),
     )
-}
-
-fn parse_mcp_http_message(
-    headers: &HeaderMap,
-    bytes: &[u8],
-) -> Result<(Value, crate::mcp_protocol::Protocol), Box<Response<Body>>> {
-    let body: Value = serde_json::from_slice(bytes).map_err(|error| {
-        jsonrpc_error_response(
-            StatusCode::BAD_REQUEST,
-            -32700,
-            &format!("Parse error: {error}"),
-        )
-    })?;
-    let protocol = crate::mcp_protocol::validate_http(headers, &body).map_err(|error| {
-        response_with_body(
-            StatusCode::BAD_REQUEST,
-            "application/json",
-            Body::from(error.response(&body).to_string()),
-        )
-    })?;
-    Ok((body, protocol))
-}
-
-#[cfg(test)]
-async fn post_mcp_with_request_id(
-    slug: AxumPath<String>,
-    state: State<ServerState>,
-    body_bytes: Bytes,
-    inbound_request_id: Option<String>,
-    local_ide_core: bool,
-    worker_gateway: bool,
-) -> Response<Body> {
-    post_mcp_request(
-        slug,
-        state,
-        body_bytes,
-        inbound_request_id,
-        local_ide_core,
-        worker_gateway,
-        HeaderMap::new(),
-    )
-    .await
-}
-
-// MoonDesk does not issue MCP session IDs. A client's transport close must not
-// disconnect other clients or reset workspace/browser ownership.
-fn mcp_method_not_allowed_response() -> Response<Body> {
-    let mut response = jsonrpc_error_response(
-        StatusCode::METHOD_NOT_ALLOWED,
-        -32601,
-        "MoonDesk uses stateless MCP; send requests with POST",
-    );
-    response
-        .headers_mut()
-        .insert(header::ALLOW, HeaderValue::from_static("POST"));
-    response
 }
 
 async fn get_mcp(AxumPath(slug): AxumPath<String>, State(s): State<ServerState>) -> Response<Body> {
@@ -2804,9 +2728,16 @@ async fn get_mcp(AxumPath(slug): AxumPath<String>, State(s): State<ServerState>)
     else {
         return not_found_response();
     };
-    mcp_method_not_allowed_response()
+    response_with_body(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "application/json",
+        Body::from(
+            r#"{"jsonrpc":"2.0","error":{"code":-32601,"message":"GET SSE stream is disabled in pure HTTP mode"}}"#,
+        ),
+    )
 }
 
+// A stateless transport close cannot identify a workspace-wide disconnect.
 async fn delete_mcp(
     AxumPath(slug): AxumPath<String>,
     State(s): State<ServerState>,
@@ -2816,7 +2747,11 @@ async fn delete_mcp(
     else {
         return not_found_response();
     };
-    mcp_method_not_allowed_response()
+    response_with_body(
+        StatusCode::OK,
+        "application/json",
+        Body::from(r#"{"status":"ok"}"#),
+    )
 }
 
 #[cfg(test)]
@@ -5459,14 +5394,6 @@ mod tests {
             .and_then(|value| value.parse::<u64>().ok())
             .expect("429 response should include an integer Retry-After header");
         assert!((1..=workspaces::TOOL_INVOCATION_RATE_WINDOW.as_secs()).contains(&retry_after));
-        let limited_body: Value = serde_json::from_slice(
-            &axum::body::to_bytes(limited.into_body(), usize::MAX)
-                .await
-                .expect("read rate limit response"),
-        )
-        .expect("rate limit response JSON");
-        assert_eq!(limited_body["id"], "req-tool");
-        assert_eq!(limited_body["error"]["code"], -32000);
 
         let ping = post_mcp(
             AxumPath(slug),
@@ -7042,8 +6969,14 @@ document.getElementById('hidden-upload').addEventListener('change',event=>{docum
         };
 
         let response = delete_mcp(AxumPath(slug_a), State(server_state)).await;
-        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
-        assert_eq!(response.headers()[header::ALLOW], "POST");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .as_ref(),
+            br#"{"status":"ok"}"#
+        );
         let app = app_state.lock().await;
         assert!(app.remote_connected);
         assert!(app.workspace_runtimes[&workspace_a_id].remote_connected());

@@ -1503,13 +1503,11 @@ pub fn flow_bootstrap_steps_total() -> usize {
 }
 
 fn events_start_bootstrap_status(events: &[String]) -> bool {
-    events
-        .iter()
-        .any(|event| matches!(event.as_str(), "initialize" | "server/discover"))
+    events.iter().any(|event| event == "initialize")
 }
 
 fn is_bootstrap_status_event(event: &str) -> bool {
-    matches!(event, "server/discover" | "tools/list")
+    event == "tools/list"
         || FLOW_BOOTSTRAP_PHASES
             .iter()
             .flat_map(|phase| phase.steps)
@@ -1817,7 +1815,7 @@ impl AppState {
     ) {
         if !successful {
             // A failed handshake must not leave an endless setup overlay.
-            if matches!(method, "initialize" | "server/discover") {
+            if method == "initialize" {
                 self.dismiss_workspace_bootstrap(&workspace_id);
             }
             return;
@@ -1833,8 +1831,8 @@ impl AppState {
                     *progress = WorkspaceConnectionProgress::Ready;
                 }
             }
-            // Clients may cache the catalog or use modern handshake-free discovery.
-            "server/discover" | "tools/list" | "tools/call" | "ping" => {
+            // Clients may reuse a connection or cache the tool catalog.
+            "tools/list" | "tools/call" | "ping" => {
                 self.connection_progress
                     .insert(workspace_id.clone(), WorkspaceConnectionProgress::Ready);
             }
@@ -4586,8 +4584,8 @@ toolMode = "multiTools"
     }
 
     #[test]
-    fn successful_cached_or_handshake_free_requests_establish_readiness() {
-        for method in ["tools/list", "tools/call", "server/discover", "ping"] {
+    fn successful_cached_requests_establish_readiness() {
+        for method in ["tools/list", "tools/call", "ping"] {
             let (mut app, workspace, config_path) = test_app("moondesk-request-ready");
             let id = app.workspaces[0].id.clone();
             complete_mcp_request(&mut app, &id, "initialize", false);

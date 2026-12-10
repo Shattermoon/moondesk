@@ -877,19 +877,19 @@ pub async fn capture_owned_program(
 }
 
 /// Preserve synchronous tool callers without nesting a Tokio runtime in an
-/// existing runtime thread. The budget includes worker and runtime setup.
+/// existing runtime thread. Capture keeps its budget after worker/runtime setup.
 pub fn capture_owned_program_blocking(
     command: std::process::Command,
     budget: Duration,
     limit: ProgramOutputLimit,
 ) -> io::Result<CapturedProgramOutput> {
-    let deadline = Instant::now() + budget;
     std::thread::Builder::new()
         .name("moondesk-native-capture".into())
         .spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
+            let deadline = Instant::now() + budget;
             runtime.block_on(capture_owned_program(
                 Command::from(command),
                 &[],

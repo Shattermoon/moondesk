@@ -1,10 +1,6 @@
-//! Real loopback HTTP regressions for both MCP eras and workspace readiness.
+//! Real loopback HTTP regressions for legacy MCP compatibility and workspace readiness.
 use super::*;
-use crate::mcp_protocol::{
-    CLIENT_CAPABILITIES_META, MODERN_PROTOCOL_VERSION, PROTOCOL_VERSION_META, SERVER_INFO_META,
-};
 use crate::state::{AppState, Mode, ToolMode, ui_event_channel};
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use tokio::sync::Mutex;
 
 struct Fixture {
@@ -15,7 +11,6 @@ struct Fixture {
     workspace_url: String,
     worker_url: String,
     root: PathBuf,
-    workspace: PathBuf,
     server: tokio::task::JoinHandle<()>,
     ui_receiver: crate::state::UiEventReceiver,
 }
@@ -63,7 +58,6 @@ impl Fixture {
             base,
             workspace_id,
             root,
-            workspace,
             server,
             ui_receiver,
         }
@@ -96,11 +90,13 @@ impl Fixture {
             .unwrap()
     }
 
-    async fn modern(&self, method: &str, params: Value) -> Value {
-        let name = params.get("name").and_then(Value::as_str);
-        let headers = modern_headers(method, name);
+    async fn request(&self, method: &str, params: Value) -> Value {
         let response = self
-            .send(&self.workspace_url, modern_body(method, params), headers)
+            .send(
+                &self.workspace_url,
+                request_body(method, params),
+                HeaderMap::new(),
+            )
             .await;
         assert_eq!(response.status(), StatusCode::OK);
         body(response).await
@@ -121,29 +117,8 @@ impl Drop for Fixture {
     }
 }
 
-fn modern_headers(method: &str, name: Option<&str>) -> HeaderMap {
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        "mcp-protocol-version",
-        HeaderValue::from_static(MODERN_PROTOCOL_VERSION),
-    );
-    headers.insert("mcp-method", HeaderValue::from_str(method).unwrap());
-    if let Some(name) = name {
-        // Exercise the standard encoded-header path through the real HTTP stack.
-        headers.insert(
-            "mcp-name",
-            HeaderValue::from_str(&format!("=?base64?{}?=", STANDARD.encode(name))).unwrap(),
-        );
-    }
-    headers
-}
-
-fn modern_body(method: &str, mut params: Value) -> Value {
-    params["_meta"] = json!({
-        PROTOCOL_VERSION_META: MODERN_PROTOCOL_VERSION,
-        CLIENT_CAPABILITIES_META: {}
-    });
-    json!({ "jsonrpc": "2.0", "id": "modern-request", "method": method, "params": params })
+fn request_body(method: &str, params: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": "legacy-request", "method": method, "params": params })
 }
 
 async fn body(response: reqwest::Response) -> Value {
@@ -151,39 +126,25 @@ async fn body(response: reqwest::Response) -> Value {
 }
 
 #[tokio::test]
-async fn modern_http_works_without_handshake_or_discovery_and_stays_ready() {
+async fn cached_tool_requests_establish_and_preserve_readiness() {
     let fixture = Fixture::new().await;
     let result = fixture
-        .modern(
+        .request(
             "tools/call",
-            json!({
-                "name": "read", "arguments": { "path": "fixture.txt" }
-            }),
+            json!({ "name": "read", "arguments": { "path": "fixture.txt" } }),
         )
         .await;
     assert_eq!(result["result"]["structuredContent"]["text"], "café 界");
-    assert_eq!(result["result"]["resultType"], "complete");
-    assert_eq!(
-        result["result"]["_meta"][SERVER_INFO_META]["name"],
-        "moondesk"
+    assert!(result["result"].get("resultType").is_none());
+    assert!(fixture.ready().await);
+    let catalog = fixture.request("tools/list", json!({})).await;
+    assert!(
+        catalog["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "read")
     );
-    assert!(fixture.ready().await);
-    let discovery = fixture.modern("server/discover", json!({})).await;
-    assert_eq!(discovery["result"]["ttlMs"], 0);
-    assert_eq!(discovery["result"]["cacheScope"], "private");
-    let catalog = fixture.modern("tools/list", json!({})).await;
-    assert_eq!(catalog["result"]["resultType"], "complete");
-    assert_eq!(catalog["result"]["cacheScope"], "private");
-    let missing = fixture
-        .modern(
-            "tools/call",
-            json!({
-                "name": "read", "arguments": { "path": "missing.txt" }
-            }),
-        )
-        .await;
-    assert_eq!(missing["result"]["isError"], true);
-    assert!(fixture.ready().await);
     let mut app = fixture.app.lock().await;
     app.last_remote_activity_ms = Some(0);
     app.prune_closed_flows();
@@ -198,7 +159,7 @@ async fn modern_http_works_without_handshake_or_discovery_and_stays_ready() {
 }
 
 #[tokio::test]
-async fn legacy_handshake_repetition_and_mixed_protocol_requests_do_not_reset_ready() {
+async fn legacy_handshake_repetition_does_not_reset_ready() {
     let fixture = Fixture::new().await;
     for iteration in 0..3 {
         let initialize = fixture
@@ -214,6 +175,7 @@ async fn legacy_handshake_repetition_and_mixed_protocol_requests_do_not_reset_re
         assert_eq!(initialize.status(), StatusCode::OK);
         let initialize = body(initialize).await;
         assert_eq!(initialize["result"]["protocolVersion"], "2025-11-25");
+        assert_eq!(initialize["result"]["serverInfo"]["name"], "moondesk");
         assert!(initialize["result"].get("resultType").is_none());
         assert_eq!(
             fixture.ready().await,
@@ -223,9 +185,7 @@ async fn legacy_handshake_repetition_and_mixed_protocol_requests_do_not_reset_re
         let notification = fixture
             .send(
                 &fixture.workspace_url,
-                json!({
-                    "jsonrpc": "2.0", "method": "notifications/initialized"
-                }),
+                json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
                 HeaderMap::new(),
             )
             .await;
@@ -235,138 +195,118 @@ async fn legacy_handshake_repetition_and_mixed_protocol_requests_do_not_reset_re
             fixture.ready().await,
             "tools/list is optional for establishing readiness"
         );
-        fixture.modern("ping", json!({})).await;
+        fixture.request("ping", json!({})).await;
         let app = fixture.app.lock().await;
         assert!(app.flows.iter().all(|flow| !flow.bootstrap_status_active));
     }
-    let legacy = fixture.send(
+    let first = fixture.send(
         &fixture.workspace_url,
-        json!({
-            "jsonrpc": "2.0", "id": "legacy", "method": "tools/list"
-        }),
+        request_body("tools/list", json!({})),
         HeaderMap::new(),
     );
-    let modern = fixture.send(
+    let second = fixture.send(
         &fixture.workspace_url,
-        modern_body("tools/list", json!({})),
-        modern_headers("tools/list", None),
+        request_body("tools/list", json!({})),
+        HeaderMap::new(),
     );
-    let (legacy, modern) = tokio::join!(legacy, modern);
-    assert!(body(legacy).await["result"].get("resultType").is_none());
-    assert_eq!(body(modern).await["result"]["resultType"], "complete");
+    let (first, second) = tokio::join!(first, second);
+    for response in [first, second] {
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(body(response).await["result"].get("resultType").is_none());
+    }
     assert!(fixture.ready().await);
 }
 
 #[tokio::test]
-async fn modern_initialized_notification_does_not_complete_legacy_setup() {
+async fn unsupported_discovery_preserves_the_legacy_fallback_sequence() {
     let fixture = Fixture::new().await;
-    let response = fixture
-        .send(
-            &fixture.workspace_url,
-            json!({
-                "jsonrpc": "2.0", "id": 1, "method": "initialize",
-                "params": { "protocolVersion": "2025-11-25", "capabilities": {} }
-            }),
-            HeaderMap::new(),
-        )
-        .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    assert!(!fixture.ready().await);
-    let before = {
-        let app = fixture.app.lock().await;
-        let flow = app
-            .flows
-            .iter()
-            .find(|flow| flow.workspace_id == fixture.workspace_id)
-            .unwrap();
-        assert!(flow.bootstrap_status_active);
-        (
-            app.request_count,
-            flow.events.clone(),
-            flow.bootstrap_completed_steps,
-            flow.bootstrap_pending_steps.clone(),
-            flow.bootstrap_status_active,
-        )
-    };
-    let notification = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
-    let mut modern = HeaderMap::new();
-    modern.insert(
-        "mcp-protocol-version",
-        HeaderValue::from_static(MODERN_PROTOCOL_VERSION),
-    );
-    let response = fixture
-        .send(&fixture.workspace_url, notification.clone(), modern)
-        .await;
-    assert_eq!(response.status(), StatusCode::ACCEPTED);
-    assert!(response.bytes().await.unwrap().is_empty());
-    assert!(!fixture.ready().await);
-    let after = {
-        let app = fixture.app.lock().await;
-        let flow = app
-            .flows
-            .iter()
-            .find(|flow| flow.workspace_id == fixture.workspace_id)
-            .unwrap();
-        (
-            app.request_count,
-            flow.events.clone(),
-            flow.bootstrap_completed_steps,
-            flow.bootstrap_pending_steps.clone(),
-            flow.bootstrap_status_active,
-        )
-    };
-    assert_eq!(
-        after, before,
-        "modern notification must not advance legacy setup"
-    );
-    let response = fixture
-        .send(&fixture.workspace_url, notification, HeaderMap::new())
-        .await;
-    assert_eq!(response.status(), StatusCode::ACCEPTED);
-    assert!(
-        fixture.ready().await,
-        "the legacy notification must still complete setup"
-    );
+    for already_ready in [false, true] {
+        let discovery = fixture
+            .send(
+                &fixture.workspace_url,
+                json!({ "jsonrpc": "2.0", "id": "openai-mcp-discovery", "method": "server/discover" }),
+                HeaderMap::new(),
+            )
+            .await;
+        assert_eq!(discovery.status(), StatusCode::OK);
+        let discovery = body(discovery).await;
+        assert_eq!(discovery["id"], "openai-mcp-discovery");
+        assert_eq!(discovery["error"]["code"], -32601);
+        assert_eq!(fixture.ready().await, already_ready);
+        assert!(
+            fixture
+                .app
+                .lock()
+                .await
+                .flows
+                .iter()
+                .all(|flow| !flow.bootstrap_status_active)
+        );
+        let initialize = fixture
+            .request(
+                "initialize",
+                json!({ "protocolVersion": "2025-11-25", "capabilities": {} }),
+            )
+            .await;
+        assert_eq!(initialize["result"]["protocolVersion"], "2025-11-25");
+        assert_eq!(fixture.ready().await, already_ready);
+        let notification = fixture
+            .send(
+                &fixture.workspace_url,
+                json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+                HeaderMap::new(),
+            )
+            .await;
+        assert_eq!(notification.status(), StatusCode::ACCEPTED);
+        assert!(notification.bytes().await.unwrap().is_empty());
+        assert!(fixture.ready().await);
+        let read = fixture
+            .request(
+                "tools/call",
+                json!({ "name": "read", "arguments": { "path": "fixture.txt" } }),
+            )
+            .await;
+        assert_eq!(read["result"]["structuredContent"]["text"], "café 界");
+    }
 }
 
 #[tokio::test]
-async fn modern_workspace_notifications_keep_workspace_log_attribution() {
+async fn workspace_notifications_keep_workspace_log_attribution() {
     let mut fixture = Fixture::new().await;
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        "mcp-protocol-version",
-        HeaderValue::from_static(MODERN_PROTOCOL_VERSION),
-    );
     let response = fixture
         .send(
             &fixture.workspace_url,
             json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
-            headers,
+            HeaderMap::new(),
         )
         .await;
     assert_eq!(response.status(), StatusCode::ACCEPTED);
     assert!(response.bytes().await.unwrap().is_empty());
-    assert!(!fixture.ready().await);
+    assert!(
+        !fixture.ready().await,
+        "an unsolicited notification is not a completed handshake"
+    );
     let logs = fixture.take_logs();
     assert_eq!(logs.len(), 1);
     assert_eq!(logs[0].0.as_ref(), Some(&fixture.workspace_id));
     assert!(logs[0].1.contains("notifications/initialized"));
     assert!(!logs[0].1.contains("Worker gateway"));
-    {
-        let app = fixture.app.lock().await;
-        assert_eq!(app.request_count, 0);
-        assert!(app.flows.is_empty());
-    }
 
     let response = fixture
         .send(
             &fixture.worker_url,
-            modern_body("server/discover", json!({})),
-            modern_headers("server/discover", None),
+            request_body(
+                "initialize",
+                json!({ "protocolVersion": "2025-11-25", "capabilities": {} }),
+            ),
+            HeaderMap::new(),
         )
         .await;
     assert_eq!(response.status(), StatusCode::OK);
-    let _ = body(response).await;
+    assert_eq!(
+        body(response).await["result"]["serverInfo"]["name"],
+        "moondesk-worker-gateway"
+    );
     let logs = fixture.take_logs();
     assert_eq!(logs.len(), 2);
     for (workspace_id, message) in logs {
@@ -377,151 +317,28 @@ async fn modern_workspace_notifications_keep_workspace_log_attribution() {
 }
 
 #[tokio::test]
-async fn partial_modern_routing_headers_cannot_execute_legacy_mutations() {
+async fn worker_setup_and_workspace_readiness_remain_isolated() {
     let fixture = Fixture::new().await;
-    for (name, value) in [("mcp-method", "tools/call"), ("mcp-name", "write")] {
-        let mut partial = HeaderMap::new();
-        partial.insert(name, HeaderValue::from_static(value));
-        let response = fixture
-            .send(
-                &fixture.workspace_url,
-                json!({
-                    "jsonrpc": "2.0", "id": name, "method": "tools/call",
-                    "params": { "name": "write", "arguments": {
-                        "path": "must-not-exist.txt", "content": "bad"
-                    }}
-                }),
-                partial,
-            )
-            .await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let payload = body(response).await;
-        assert_eq!(payload["id"], name);
-        assert_eq!(payload["error"]["code"], -32602);
-        assert!(!fixture.workspace.join("must-not-exist.txt").exists());
-    }
-    assert!(!fixture.ready().await);
-    let app = fixture.app.lock().await;
-    assert_eq!(app.request_count, 0);
-    assert!(!app.remote_connected);
-    assert!(app.flows.is_empty());
-}
-
-#[tokio::test]
-async fn malformed_modern_requests_cannot_run_tools_or_establish_connection() {
-    let fixture = Fixture::new().await;
-    let write = modern_body(
-        "tools/call",
-        json!({
-            "name": "write", "arguments": { "path": "must-not-exist.txt", "content": "bad" }
-        }),
-    );
-    let response = fixture
-        .send(
-            &fixture.workspace_url,
-            write,
-            modern_headers("tools/call", Some("read")),
-        )
-        .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let payload = body(response).await;
-    assert_eq!(payload["id"], "modern-request");
-    assert_eq!(payload["error"]["code"], -32020);
-    assert!(!fixture.workspace.join("must-not-exist.txt").exists());
-    let mut missing_metadata = modern_body("tools/list", json!({}));
-    missing_metadata["params"]["_meta"]
-        .as_object_mut()
-        .unwrap()
-        .remove(CLIENT_CAPABILITIES_META);
-    let response = fixture
-        .send(
-            &fixture.workspace_url,
-            missing_metadata,
-            modern_headers("tools/list", None),
-        )
-        .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(body(response).await["error"]["code"], -32602);
-    let response = fixture
-        .send(
-            &fixture.workspace_url,
-            json!({
-                "jsonrpc": "1.0", "id": 1, "method": "initialize"
-            }),
-            HeaderMap::new(),
-        )
-        .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert!(!fixture.ready().await);
-    let app = fixture.app.lock().await;
-    assert_eq!(app.request_count, 0);
-    assert!(!app.remote_connected);
-    assert!(app.flows.is_empty());
-}
-
-#[tokio::test]
-async fn modern_error_statuses_preserve_ids_and_do_not_erase_ready_connections() {
-    let fixture = Fixture::new().await;
-    fixture.modern("ping", json!({})).await;
-    let mut unsupported = modern_body("tools/list", json!({}));
-    unsupported["params"]["_meta"][PROTOCOL_VERSION_META] = json!("2099-01-01");
-    let mut headers = modern_headers("tools/list", None);
-    headers.insert(
-        "mcp-protocol-version",
-        HeaderValue::from_static("2099-01-01"),
-    );
-    let response = fixture
-        .send(&fixture.workspace_url, unsupported, headers)
-        .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let payload = body(response).await;
-    assert_eq!(payload["id"], "modern-request");
-    assert_eq!(payload["error"]["code"], -32022);
-    assert!(
-        payload["error"]["data"]["supported"]
-            .as_array()
-            .unwrap()
-            .contains(&json!(MODERN_PROTOCOL_VERSION))
-    );
-    for method in ["unknown/method", "initialize"] {
-        let response = fixture
-            .send(
-                &fixture.workspace_url,
-                modern_body(method, json!({})),
-                modern_headers(method, None),
-            )
-            .await;
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        assert_eq!(body(response).await["error"]["code"], -32601);
-    }
-    assert!(fixture.ready().await);
-    assert!(
-        fixture
-            .app
-            .lock()
-            .await
-            .flows
-            .iter()
-            .all(|flow| !flow.bootstrap_status_active)
-    );
-}
-
-#[tokio::test]
-async fn discovery_authority_and_workspace_status_remain_isolated() {
-    let fixture = Fixture::new().await;
-    for method in ["server/discover", "tools/list"] {
+    for method in ["initialize", "tools/list", "ping"] {
         let response = fixture
             .send(
                 &fixture.worker_url,
-                modern_body(method, json!({})),
-                modern_headers(method, None),
+                request_body(
+                    method,
+                    json!({ "protocolVersion": "2025-11-25", "capabilities": {} }),
+                ),
+                HeaderMap::new(),
             )
             .await;
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            body(response).await["result"]["_meta"][SERVER_INFO_META]["name"],
-            "moondesk-worker-gateway"
-        );
+        let result = body(response).await;
+        assert!(result.get("error").is_none());
+        if method == "initialize" {
+            assert_eq!(
+                result["result"]["serverInfo"]["name"],
+                "moondesk-worker-gateway"
+            );
+        }
         assert!(!fixture.ready().await);
         assert!(!fixture.app.lock().await.remote_connected);
     }
@@ -533,8 +350,8 @@ async fn discovery_authority_and_workspace_status_remain_isolated() {
     let response = fixture
         .send(
             &format!("{}/{}/mcp", fixture.base, added.mcp_slug),
-            modern_body("server/discover", json!({})),
-            modern_headers("server/discover", None),
+            request_body("ping", json!({})),
+            HeaderMap::new(),
         )
         .await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -547,7 +364,7 @@ async fn discovery_authority_and_workspace_status_remain_isolated() {
             .workspace_connection_ready(&added.id)
     );
 
-    let mut headers = modern_headers("server/discover", None);
+    let mut headers = HeaderMap::new();
     headers.insert(
         HOST_CONTROL_HEADER,
         HeaderValue::from_static("test-protocol-host-token"),
@@ -555,51 +372,73 @@ async fn discovery_authority_and_workspace_status_remain_isolated() {
     let response = fixture
         .send(
             &fixture.workspace_url,
-            modern_body("server/discover", json!({})),
+            request_body(
+                "initialize",
+                json!({ "protocolVersion": "2025-11-25", "capabilities": {} }),
+            ),
             headers,
         )
         .await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
-        body(response).await["result"]["_meta"][SERVER_INFO_META]["name"],
+        body(response).await["result"]["serverInfo"]["name"],
         "moondesk-local-workers"
     );
+    assert!(!fixture.ready().await);
+    fixture.request("tools/list", json!({})).await;
     assert!(fixture.ready().await);
+    assert!(
+        fixture
+            .app
+            .lock()
+            .await
+            .workspace_connection_ready(&added.id)
+    );
 }
 
 #[tokio::test]
 async fn stateless_client_close_cannot_disconnect_other_clients_or_workspaces() {
     let fixture = Fixture::new().await;
-    fixture.modern("ping", json!({})).await;
-    for url in [&fixture.workspace_url, &fixture.worker_url] {
-        for method in [reqwest::Method::GET, reqwest::Method::DELETE] {
-            let response = fixture
-                .client
-                .request(method, url)
-                .header("mcp-protocol-version", MODERN_PROTOCOL_VERSION)
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
-            assert_eq!(response.headers()[header::ALLOW], "POST");
-            assert!(fixture.ready().await);
-        }
-    }
-    let response = fixture
-        .client
-        .delete(&fixture.workspace_url)
-        .send()
+    fixture.request("ping", json!({})).await;
+    let workspace_b = fixture.root.join("workspace-b");
+    std::fs::create_dir_all(&workspace_b).unwrap();
+    let added = add_workspace(&fixture.app, "Workspace B".into(), workspace_b)
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
-    assert!(fixture.ready().await);
+    let second_url = format!("{}/{}/mcp", fixture.base, added.mcp_slug);
+    let second = fixture
+        .send(
+            &second_url,
+            request_body("ping", json!({})),
+            HeaderMap::new(),
+        )
+        .await;
+    assert_eq!(second.status(), StatusCode::OK);
+    for (url, acknowledgement) in [
+        (&fixture.workspace_url, json!({ "status": "ok" })),
+        (&fixture.worker_url, json!({})),
+    ] {
+        let response = fixture.client.get(url).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        let response = fixture.client.delete(url).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body(response).await, acknowledgement);
+        assert!(fixture.ready().await);
+        assert!(
+            fixture
+                .app
+                .lock()
+                .await
+                .workspace_connection_ready(&added.id)
+        );
+    }
     assert!(fixture.app.lock().await.remote_connected);
     let forbidden = fixture
         .client
         .post(&fixture.workspace_url)
         .header(header::ORIGIN, "https://untrusted.example")
         .header(header::CONTENT_TYPE, "application/json")
-        .body(modern_body("server/discover", json!({})).to_string())
+        .body(request_body("ping", json!({})).to_string())
         .send()
         .await
         .unwrap();
@@ -617,61 +456,13 @@ async fn stateless_client_close_cannot_disconnect_other_clients_or_workspaces() 
 }
 
 #[tokio::test]
-async fn partial_modern_metadata_never_executes_a_legacy_mutation() {
-    let fixture = Fixture::new().await;
-    for meta in [
-        json!({ CLIENT_CAPABILITIES_META: {} }),
-        json!({ "io.modelcontextprotocol/clientInfo": { "name": "client", "version": "1" } }),
-        json!({ "io.modelcontextprotocol/logLevel": "debug" }),
-        json!({ PROTOCOL_VERSION_META: MODERN_PROTOCOL_VERSION, CLIENT_CAPABILITIES_META: {},
-            "io.modelcontextprotocol/clientInfo": "invalid" }),
-    ] {
-        let mut request = modern_body(
-            "tools/call",
-            json!({
-                "name": "write", "arguments": { "path": "must-not-exist.txt", "content": "bad" }
-            }),
-        );
-        request["params"]["_meta"] = meta;
-        let response = fixture
-            .send(&fixture.workspace_url, request, HeaderMap::new())
-            .await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(body(response).await["error"]["code"], -32602);
-        assert!(!fixture.workspace.join("must-not-exist.txt").exists());
-    }
-    let response = fixture
-        .send(
-            &fixture.workspace_url,
-            modern_body("initialize", json!({})),
-            modern_headers("initialize", None),
-        )
-        .await;
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    let app = fixture.app.lock().await;
-    assert!(!app.workspace_connection_ready(&fixture.workspace_id));
-    assert!(!app.remote_connected);
-    assert_eq!(app.request_count, 0);
-    assert!(
-        app.flows.is_empty(),
-        "rejected modern initialize must not start legacy setup"
-    );
-}
-
-#[tokio::test]
 async fn a_tool_domain_error_still_establishes_a_working_connection() {
     let fixture = Fixture::new().await;
-    let rejected = fixture
-        .send(
-            &fixture.workspace_url,
-            modern_body("unknown/method", json!({})),
-            modern_headers("unknown/method", None),
-        )
-        .await;
-    assert_eq!(rejected.status(), StatusCode::NOT_FOUND);
+    let rejected = fixture.request("unknown/method", json!({})).await;
+    assert_eq!(rejected["error"]["code"], -32601);
     assert!(!fixture.ready().await);
     let missing = fixture
-        .modern(
+        .request(
             "tools/call",
             json!({ "name": "read", "arguments": { "path": "missing.txt" } }),
         )
@@ -681,38 +472,49 @@ async fn a_tool_domain_error_still_establishes_a_working_connection() {
         fixture.ready().await,
         "tool failure is a successful protocol exchange"
     );
+    let rejected = fixture.request("unknown/method", json!({})).await;
+    assert_eq!(rejected["error"]["code"], -32601);
+    assert!(fixture.ready().await);
 }
 
 #[tokio::test]
-async fn legacy_responses_are_validated_without_connection_activity() {
+async fn legacy_non_request_messages_do_not_create_connection_activity() {
     let fixture = Fixture::new().await;
-    for error in [
-        json!(false),
-        json!({}),
-        json!({ "code": "bad", "message": "failed" }),
-        json!({ "code": 1.5, "message": "failed" }),
-        json!({ "code": -32603, "message": false }),
-    ] {
-        let response = fixture
-            .send(
-                &fixture.workspace_url,
-                json!({ "jsonrpc": "2.0", "id": 1, "error": error }),
-                HeaderMap::new(),
-            )
-            .await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(body(response).await["error"]["code"], -32600);
-    }
     for payload in [
         json!({ "jsonrpc": "2.0", "id": 1, "result": {} }),
-        json!({ "jsonrpc": "2.0", "id": 1,
-            "error": { "code": -32603, "message": "failed" } }),
+        json!({ "jsonrpc": "2.0", "id": 1, "error": { "code": -32603, "message": "failed" } }),
     ] {
         let response = fixture
             .send(&fixture.workspace_url, payload, HeaderMap::new())
             .await;
         assert_eq!(response.status(), StatusCode::ACCEPTED);
         assert!(response.bytes().await.unwrap().is_empty());
+    }
+    let app = fixture.app.lock().await;
+    assert_eq!(app.request_count, 0);
+    assert!(!app.remote_connected);
+    assert!(!app.workspace_connection_ready(&fixture.workspace_id));
+    assert!(app.flows.is_empty());
+}
+
+#[tokio::test]
+async fn invalid_legacy_requests_cannot_establish_readiness() {
+    let fixture = Fixture::new().await;
+    for (payload, code) in [
+        ("{", -32700),
+        ("[]", -32600),
+        (r#"{"id":1,"method":"tools/list"}"#, -32600),
+    ] {
+        let response = fixture
+            .client
+            .post(&fixture.workspace_url)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body(response).await["error"]["code"], code);
     }
     let app = fixture.app.lock().await;
     assert_eq!(app.request_count, 0);
@@ -791,7 +593,7 @@ async fn requests_admitted_before_a_connection_reset_cannot_restore_ready_or_flo
 #[tokio::test]
 async fn url_rotation_resets_only_its_workspace_and_rejects_the_old_connection_generation() {
     let fixture = Fixture::new().await;
-    fixture.modern("ping", json!({})).await;
+    fixture.request("ping", json!({})).await;
     let workspace_b = fixture.root.join("workspace-b");
     std::fs::create_dir_all(&workspace_b).unwrap();
     let added = add_workspace(&fixture.app, "Workspace B".into(), workspace_b)
@@ -801,8 +603,8 @@ async fn url_rotation_resets_only_its_workspace_and_rejects_the_old_connection_g
     let second = fixture
         .send(
             &second_url,
-            modern_body("ping", json!({})),
-            modern_headers("ping", None),
+            request_body("ping", json!({})),
+            HeaderMap::new(),
         )
         .await;
     assert_eq!(second.status(), StatusCode::OK);
@@ -824,18 +626,14 @@ async fn url_rotation_resets_only_its_workspace_and_rejects_the_old_connection_g
     let rejected = fixture
         .send(
             &fixture.workspace_url,
-            modern_body("ping", json!({})),
-            modern_headers("ping", None),
+            request_body("ping", json!({})),
+            HeaderMap::new(),
         )
         .await;
     assert_eq!(rejected.status(), StatusCode::NOT_FOUND);
     let new_url = format!("{}/{slug}/mcp", fixture.base);
     let accepted = fixture
-        .send(
-            &new_url,
-            modern_body("ping", json!({})),
-            modern_headers("ping", None),
-        )
+        .send(&new_url, request_body("ping", json!({})), HeaderMap::new())
         .await;
     assert_eq!(accepted.status(), StatusCode::OK);
     assert!(fixture.ready().await);
@@ -843,7 +641,7 @@ async fn url_rotation_resets_only_its_workspace_and_rejects_the_old_connection_g
 
 #[tokio::test]
 #[ignore = "requires npm ci --prefix tests/mcp-client --ignore-scripts"]
-async fn official_mcp_sdk_legacy_and_modern_clients() {
+async fn official_mcp_sdk_legacy_clients() {
     let fixture = Fixture::new().await;
     let script =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/mcp-client/client-smoke.mjs");
@@ -862,7 +660,14 @@ async fn official_mcp_sdk_legacy_and_modern_clients() {
         String::from_utf8_lossy(&output.stderr)
     );
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report["clients"].as_array().unwrap().len(), 3);
+    assert_eq!(report["clients"].as_array().unwrap().len(), 2);
+    assert!(
+        report["clients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|client| client["era"] == "legacy")
+    );
     assert!(fixture.ready().await);
     assert!(
         fixture

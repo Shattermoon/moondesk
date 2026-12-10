@@ -123,14 +123,14 @@ The browser smokes verify that help/configuration does not launch Chromium, the 
 
 ## MCP connection compatibility
 
-The host supports legacy initialize/initialized clients and the per-request MCP `2026-07-28` protocol on the same stateless endpoint. Run the official SDK fixture after server, protocol, or connection-status changes:
+The host keeps its `2025-11-25` initialize/initialized protocol and stateless HTTP endpoint. Clients that probe `server/discover` receive the existing method-not-found response and can fall back to initialization. Run the official SDK fixture after server or connection-status changes:
 
 ```bash
 npm ci --prefix tests/mcp-client --ignore-scripts
-cargo test --locked official_mcp_sdk_legacy_and_modern_clients -- --ignored --test-threads 1
+cargo test --locked official_mcp_sdk_legacy_clients -- --ignored --test-threads 1
 ```
 
-This test starts an isolated loopback server and checks legacy, automatic discovery, and pinned modern clients against actual tool calls. It uses temporary workspace data and does not contact a live MoonDesk host. The regular Rust suite also checks malformed envelopes before mutation, workspace-scoped readiness, repeated initialization, and setup-screen rendering. The protocol test dependency is pinned separately from the distributed npm wrapper.
+This test starts an isolated loopback server and checks explicit legacy mode and automatic discovery fallback against actual tool calls. It uses temporary workspace data and does not contact a live MoonDesk host. The regular Rust suite also checks a single handshake, cached tool traffic, repeated initialization, workspace-scoped readiness, stateless close acknowledgements, reset-generation fencing, and setup-screen rendering. The test dependency is pinned separately from the distributed npm wrapper.
 
 ## npm wrapper and distribution checks
 

@@ -14,7 +14,6 @@ mod managed_chat;
 mod macos_terminal;
 mod mascot;
 mod mcp;
-mod mcp_protocol;
 mod ngrok;
 mod process_runner;
 #[cfg(all(test, unix))]
@@ -12017,12 +12016,7 @@ mod tests {
     #[test]
     fn connection_readiness_survives_stateless_handshakes_and_idle_rendering() {
         use super::state::ServerUiEvent;
-        for ready_method in [
-            "notifications/initialized",
-            "tools/list",
-            "tools/call",
-            "server/discover",
-        ] {
+        for ready_method in ["notifications/initialized", "tools/list", "tools/call"] {
             let unique = std::time::SystemTime::now()
                 .duration_since(std::time::SystemTime::UNIX_EPOCH)
                 .unwrap_or_default()

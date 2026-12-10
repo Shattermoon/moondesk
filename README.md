@@ -506,7 +506,7 @@ Each available workspace that is accepting requests shows **READY** after a succ
 
 Restarting the host or tunnel, including a tunnel restart after changing the ngrok domain, clears connection readiness for every workspace. Rotating a workspace's MCP URL from the workspace manager clears only that workspace's readiness. Unavailable or draining workspaces do not count as ready; their stored handshake state is retained until a connection reset.
 
-MoonDesk accepts the `2025-11-25` and `2025-06-18` legacy MCP protocols and the `2026-07-28` per-request protocol, including `server/discover`. Headerless legacy compatibility accepts single JSON-RPC messages only; JSON-RPC batches are not supported. Connections share a stateless HTTP endpoint, so one client's close request cannot disconnect another client's work.
+MoonDesk keeps the `2025-11-25` MCP protocol with single JSON-RPC messages over stateless HTTP; JSON-RPC batches are not supported. Clients may probe discovery before falling back to the existing initialization exchange. A client's close request is acknowledged without disconnecting another client's work.
 
 ## Reference
 
@@ -574,7 +574,7 @@ Do not disable antivirus protection or exclude the entire MoonDesk directory jus
 | TUI | Ratatui |
 | Tunnel | ngrok |
 | MCP server | Custom implementation |
-| MCP protocol | `2026-07-28` plus legacy `2025-11-25` and `2025-06-18` |
+| MCP protocol | `2025-11-25` |
 | Browser runtime | MoonDesk-managed Chrome for Testing + native Rust CDP |
 | Distribution | npm + verified native binaries |
 

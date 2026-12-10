@@ -47,8 +47,8 @@ jobs:
       - name: Install pinned MCP compatibility client
         run: npm ci --prefix tests/mcp-client --ignore-scripts --no-audit --no-fund
 
-      - name: Verify legacy and modern MCP clients
-        run: cargo +stable test --locked official_mcp_sdk_legacy_and_modern_clients -- --ignored --test-threads 1
+      - name: Verify legacy MCP clients and discovery fallback
+        run: cargo +stable test --locked official_mcp_sdk_legacy_clients -- --ignored --test-threads 1
 
       - name: Verify npm wrapper, installer, and package contents
         shell: bash
@@ -142,8 +142,8 @@ jobs:
       - name: Install pinned MCP compatibility client
         run: npm ci --prefix tests/mcp-client --ignore-scripts --no-audit --no-fund
 
-      - name: Verify legacy and modern MCP clients
-        run: cargo +stable test --locked official_mcp_sdk_legacy_and_modern_clients -- --ignored --test-threads 1
+      - name: Verify legacy MCP clients and discovery fallback
+        run: cargo +stable test --locked official_mcp_sdk_legacy_clients -- --ignored --test-threads 1
 
       - name: Run owned browser lifecycle smoke
         timeout-minutes: 10
@@ -191,8 +191,8 @@ jobs:
       - name: Install pinned MCP compatibility client
         run: npm ci --prefix tests/mcp-client --ignore-scripts --no-audit --no-fund
 
-      - name: Verify legacy and modern MCP clients
-        run: cargo +stable test --locked official_mcp_sdk_legacy_and_modern_clients -- --ignored --test-threads 1
+      - name: Verify legacy MCP clients and discovery fallback
+        run: cargo +stable test --locked official_mcp_sdk_legacy_clients -- --ignored --test-threads 1
 
       - name: Run owned browser lifecycle smoke
         timeout-minutes: 10
@@ -263,8 +263,8 @@ jobs:
       - name: Install pinned MCP compatibility client
         run: npm ci --prefix tests/mcp-client --ignore-scripts --no-audit --no-fund
 
-      - name: Verify legacy and modern MCP clients
-        run: cargo +stable test --locked official_mcp_sdk_legacy_and_modern_clients -- --ignored --test-threads 1
+      - name: Verify legacy MCP clients and discovery fallback
+        run: cargo +stable test --locked official_mcp_sdk_legacy_clients -- --ignored --test-threads 1
 
       - name: Run Windows native browser input and screenshot smoke
         timeout-minutes: 10

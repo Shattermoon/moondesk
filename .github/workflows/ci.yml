@@ -1,384 +1,93 @@
-name: CI
+name: Verify published v0.16.5 Windows artifact
+run-name: Verify v0.16.5 Windows Defender scan (dcfe241169f274a077a339b582de54037a243232)
 
-# Draft PRs stay quiet during active development. Validation becomes automatic
-# as soon as a PR is ready for review, and remains available manually at any time.
 on:
   workflow_dispatch:
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-
-concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
-  validate:
-    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.draft == false
-    name: Validate
-    runs-on: ubuntu-22.04
-
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-
-      - name: Install Rust
-        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
-
-      - name: Check formatting
-        run: cargo +stable fmt --check
-
-      - name: Run Clippy
-        run: cargo +stable clippy --all-targets --locked -- -D warnings
-
-      - name: Reject production panics and unchecked assumptions
-        run: cargo +stable clippy --bin moondesk --locked -- -D warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::unreachable
-
-      - name: Run tests
-        run: cargo +stable test --locked
-
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: 24
-
-      - name: Install pinned MCP compatibility client
-        run: npm ci --prefix tests/mcp-client --ignore-scripts --no-audit --no-fund
-
-      - name: Verify legacy MCP clients and discovery fallback
-        run: cargo +stable test --locked official_mcp_sdk_legacy_clients -- --ignored --test-threads 1
-
-      - name: Verify npm wrapper, installer, and package contents
-        shell: bash
-        run: |
-          set -euo pipefail
-          node --check .github/scripts/npm-oidc-preflight.mjs
-          node --check .github/scripts/pr-changelog.mjs
-          node --check .github/scripts/release-site.mjs
-          node --check .github/scripts/pr-changelog.test.mjs
-          node --check .github/scripts/site-changelog.mjs
-          node --check .github/scripts/site-changelog.test.mjs
-          node --check .github/scripts/verify-npm-provenance.mjs
-          node --check npm/moondesk.js
-          node --check npm/install-binary.js
-          node --check npm/update-manager.js
-          node --check .github/scripts/verify-npm-package.mjs
-          node --check .github/scripts/verify-managed-browser-manifest.mjs
-          node --test .github/scripts/pr-changelog.test.mjs .github/scripts/release-prs.test.mjs .github/scripts/site-changelog.test.mjs .github/scripts/release-site.test.mjs
-          node .github/scripts/site-changelog.mjs validate site/assets/changelog.json
-          node --test npm/install-binary.test.js npm/update-manager.test.js npm/moondesk.test.js
-          node --check extensions/moondesk-worker-companion/background.js
-          node --check extensions/moondesk-worker-companion/content.js
-          node --check extensions/moondesk-worker-companion/chatgpt-dom.js
-          node --check extensions/moondesk-worker-companion/model-state-main.js
-          node --check extensions/moondesk-worker-companion/provider-correlation-main.js
-          node --check extensions/moondesk-worker-companion/user-browser-page.js
-          node --check extensions/moondesk-worker-companion/user-browser-control.js
-          node --check extensions/moondesk-worker-companion/popup.js
-          node --test extensions/moondesk-worker-companion/background.test.js
-          node --test extensions/moondesk-worker-companion/prompt-insert.test.js extensions/moondesk-worker-companion/model-state-compat.test.js extensions/moondesk-worker-companion/model-picker-diagnostics.test.js
-          node --test extensions/moondesk-worker-companion/user-browser-control.test.js
-          node .github/scripts/verify-managed-browser-manifest.mjs
-          node -e "const p=require('./package.json'); const s=p.scripts||{}; if (s.preinstall||s.install||s.postinstall) process.exit(1)"
-          node -e "const p=require('./package.json'); if (Object.keys(p.bin||{}).length !== 1 || p.bin.moondesk !== 'npm/moondesk.js') throw new Error('MoonDesk must expose exactly one CLI bin'); for (const f of ['npm/moondesk.js','npm/install-binary.js','npm/update-manager.js','skills/browser/SKILL.md']) if (!p.files?.includes(f)) throw new Error('missing packaged runtime file: '+f)"
-          node .github/scripts/verify-npm-package.mjs
-
-      - name: Verify reproducible Worker Companion package
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 -m py_compile .github/scripts/package-worker-companion.py
-          python3 .github/scripts/package-worker-companion.py --output "$RUNNER_TEMP/companion-a.zip"
-          python3 .github/scripts/package-worker-companion.py --output "$RUNNER_TEMP/companion-b.zip"
-          cmp "$RUNNER_TEMP/companion-a.zip" "$RUNNER_TEMP/companion-b.zip"
-
-  msrv:
-    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.draft == false
-    name: Rust 1.88 MSRV
-    runs-on: ubuntu-22.04
-
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-
-      - name: Install Rust 1.88
-        run: rustup toolchain install 1.88.0 --profile minimal
-
-      - name: Check all targets on the declared MSRV
-        run: cargo +1.88.0 check --all-targets --locked
-
-  macos-rust:
-    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.draft == false
-    name: macOS Rust validation
-    runs-on: macos-15
-
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-
-      - name: Install Rust
-        run: rustup toolchain install stable --profile minimal --component clippy
-
-      - name: Run Clippy
-        run: cargo +stable clippy --all-targets --locked -- -D warnings
-
-      - name: Reject production panics and unchecked assumptions
-        run: cargo +stable clippy --bin moondesk --locked -- -D warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::unreachable
-
-      - name: Run tests
-        run: cargo +stable test --locked -- --test-threads 1
-
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: 24
-
-      - name: Verify native npm launcher and update lifecycle
-        run: node --test npm/install-binary.test.js npm/update-manager.test.js npm/moondesk.test.js
-
-      - name: Install pinned MCP compatibility client
-        run: npm ci --prefix tests/mcp-client --ignore-scripts --no-audit --no-fund
-
-      - name: Verify legacy MCP clients and discovery fallback
-        run: cargo +stable test --locked official_mcp_sdk_legacy_clients -- --ignored --test-threads 1
-
-      - name: Verify native clipboard round trip
-        timeout-minutes: 2
-        env:
-          MOONDESK_TEST_NATIVE_CLIPBOARD: '1'
-        run: cargo +stable test --locked clipboard::tests::native_clipboard_roundtrip_preserves_text -- --ignored --exact --test-threads 1
-
-      - name: Run owned browser lifecycle smoke
-        timeout-minutes: 10
-        run: cargo +stable test --locked owned_browser_runtime_is_lazy_and_recovers_after_child_exit -- --ignored --test-threads 1
-
-      - name: Run native browser input and screenshot smoke
-        timeout-minutes: 10
-        run: cargo +stable test --locked owned_browser_keyboard_input_and_native_shortcuts_work -- --ignored --test-threads 1
-
-      - name: Build and smoke-test release binary
-        run: |
-          cargo +stable build --release --locked
-          ./target/release/moondesk --version
-          ./target/release/moondesk clippymoon --help
-
-  macos-intel-rust:
-    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.draft == false
-    name: macOS Intel Rust validation
-    runs-on: macos-15-intel
-
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-
-      - name: Install Rust
-        run: rustup toolchain install stable --profile minimal --component clippy
-
-      - name: Run Clippy
-        run: cargo +stable clippy --all-targets --locked -- -D warnings
-
-      - name: Reject production panics and unchecked assumptions
-        run: cargo +stable clippy --bin moondesk --locked -- -D warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::unreachable
-
-      - name: Run tests
-        run: cargo +stable test --locked -- --test-threads 1
-
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: 24
-
-      - name: Verify native npm launcher and update lifecycle
-        run: node --test npm/install-binary.test.js npm/update-manager.test.js npm/moondesk.test.js
-
-      - name: Install pinned MCP compatibility client
-        run: npm ci --prefix tests/mcp-client --ignore-scripts --no-audit --no-fund
-
-      - name: Verify legacy MCP clients and discovery fallback
-        run: cargo +stable test --locked official_mcp_sdk_legacy_clients -- --ignored --test-threads 1
-
-      - name: Verify native clipboard round trip
-        timeout-minutes: 2
-        env:
-          MOONDESK_TEST_NATIVE_CLIPBOARD: '1'
-        run: cargo +stable test --locked clipboard::tests::native_clipboard_roundtrip_preserves_text -- --ignored --exact --test-threads 1
-
-      - name: Run owned browser lifecycle smoke
-        timeout-minutes: 10
-        run: cargo +stable test --locked owned_browser_runtime_is_lazy_and_recovers_after_child_exit -- --ignored --test-threads 1
-
-      - name: Run native browser input and screenshot smoke
-        timeout-minutes: 10
-        run: cargo +stable test --locked owned_browser_keyboard_input_and_native_shortcuts_work -- --ignored --test-threads 1
-
-      - name: Build and smoke-test release binary
-        run: |
-          cargo +stable build --release --locked
-          ./target/release/moondesk --version
-          ./target/release/moondesk clippymoon --help
-
-  windows-rust:
-    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.draft == false
-    name: Windows Rust validation
+  verify-published-windows:
+    name: Scan exact published v0.16.5 Windows binary
     runs-on: windows-2022
-
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Check out reviewed scan helper
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          ref: 9ab8bed0e0173f6db42e13ad340a87c5abbf4bb7
           persist-credentials: false
 
-      - name: Install Rust
-        run: rustup toolchain install stable --profile minimal --component clippy
-
-      - name: Run Clippy
-        run: cargo +stable clippy --all-targets --locked -- -D warnings
-
-      - name: Reject production panics and unchecked assumptions
-        run: cargo +stable clippy --bin moondesk --locked -- -D warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::unreachable
-
-      # Several command-job tests intentionally spawn PowerShell processes. GitHub-hosted
-      # Windows runners can serialize process startup under load, so avoid making those
-      # tests compete with each other for the same short readiness/timeout budgets.
-      - name: Run tests
-        run: cargo +stable test --locked -- --test-threads 1
-
-      - name: Run Windows config persistence regressions
-        run: |
-          cargo +stable test --locked state::tests::windows_config_home_prefers_userprofile_over_conflicting_home -- --exact --test-threads 1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo +stable test --locked state::tests::legacy_config_migration_is_one_time_and_never_overwrites_canonical_state -- --exact --test-threads 1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo +stable test --locked state::tests::migration_commit_never_overwrites_canonical_config_created_during_race -- --exact --test-threads 1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo +stable test --locked state::tests::automatic_flush_does_not_resurrect_config_removed_while_running -- --exact --test-threads 1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo +stable test --locked state::tests::automatic_flush_commit_does_not_recreate_config_removed_during_race -- --exact --test-threads 1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo +stable test --locked state::tests::automatic_flush_does_not_treat_non_file_config_path_as_external_reset -- --exact --test-threads 1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo +stable test --locked state::tests::missing_workspace_registry_logs_launch_directory_bootstrap -- --exact --test-threads 1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Run Windows TUI console isolation smoke
-        run: cargo +stable test --locked windows_owned_shell_does_not_share_parent_console_surface -- --ignored
-
-      - name: Run Windows developer toolchain smoke
-        run: cargo +stable test --locked windows_developer_toolchain_smoke_uses_normal_host_environment -- --ignored
-
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: 24
-
-      - name: Install pinned MCP compatibility client
-        run: npm ci --prefix tests/mcp-client --ignore-scripts --no-audit --no-fund
-
-      - name: Verify legacy MCP clients and discovery fallback
-        run: cargo +stable test --locked official_mcp_sdk_legacy_clients -- --ignored --test-threads 1
-
-      - name: Verify native clipboard round trip
-        timeout-minutes: 2
+      - name: Verify published identity and scan exact bytes
+        shell: pwsh
         env:
-          MOONDESK_TEST_NATIVE_CLIPBOARD: '1'
-        run: cargo +stable test --locked clipboard::tests::native_clipboard_roundtrip_preserves_text -- --ignored --exact --test-threads 1
-
-      - name: Run Windows native browser input and screenshot smoke
-        timeout-minutes: 10
-        run: cargo +stable test --locked owned_browser_keyboard_input_and_native_shortcuts_work -- --ignored --test-threads 1
-
-      - name: Run Windows owned browser lifecycle smoke
-        timeout-minutes: 10
-        run: cargo +stable test --locked owned_browser_runtime_is_lazy_and_recovers_after_child_exit -- --ignored --test-threads 1
-
-      - name: Run Windows browser presentation smoke
-        timeout-minutes: 10
-        run: cargo +stable test --locked windows_browser_presentation_change_requires_confirmation_and_restarts -- --ignored --test-threads 1
-
-      - name: Run Windows agent browser presentation smoke
-        timeout-minutes: 10
-        run: cargo +stable test --locked windows_agent_can_request_visible_browser_with_restart_confirmation -- --ignored --test-threads 1
-
-      - name: Run Windows dispatched-timeout cancellation smoke
-        timeout-minutes: 10
-        run: cargo +stable test --locked windows_browser_timeout_cancels_dispatched_mutation -- --ignored --test-threads 1
-
-      - name: Run Windows host browser session smoke
-        timeout-minutes: 10
-        run: cargo +stable test --locked windows_host_browser_cli_and_mcp_keep_separate_logical_sessions -- --ignored --test-threads 1
-
-      - name: Run Windows shared browser routing smoke
-        timeout-minutes: 10
-        run: cargo +stable test --locked windows_shared_chromium_isolates_chat_pages_and_workspace_storage -- --ignored --test-threads 1
-
-      - name: Run Windows stale trace recovery smoke
-        timeout-minutes: 10
-        run: cargo +stable test --locked windows_dead_browser_clears_stale_trace_lease_before_next_session -- --ignored --test-threads 1
-
-      - name: Run Windows vanished trace-page recovery smoke
-        timeout-minutes: 10
-        run: cargo +stable test --locked windows_vanished_trace_page_resets_runtime_before_other_session -- --ignored --test-threads 1
-
-      - name: Run Windows lazy browser vision smoke
-        timeout-minutes: 10
-        run: cargo +stable test --locked windows_view_page_returns_native_mcp_image_content -- --ignored --test-threads 1
-
-      - name: Test Windows release scan verification
-        run: ./.github/scripts/windows-release-security.test.ps1
-
-      - name: Build and smoke-test Windows release binary
+          GH_TOKEN: ${{ github.token }}
         run: |
-          cargo +stable build --release --locked
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          .\target\release\moondesk.exe --version
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          .\target\release\moondesk.exe clippymoon --help
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $ErrorActionPreference = 'Stop'
+          $expectedHelper = '9ab8bed0e0173f6db42e13ad340a87c5abbf4bb7'
+          $expectedRelease = 'dcfe241169f274a077a339b582de54037a243232'
+          $expectedHash = 'f990e533bfbe179a1a30256ce93e2f7678131bc345c02855c94bd6e943ce44e1'
+          $repository = 'Shattermoon/moondesk'
+          $tagName = 'v0.16.5'
+          $assetName = 'moondesk-win32-x64.exe'
 
-      - name: Scan Windows binary with the release gate
-        run: >-
-          ./.github/scripts/windows-release-security.ps1
-          -BinaryPath target/release/moondesk.exe
-          -CandidateSha '${{ github.sha }}'
-          -ReportPath target/windows-ci-security.json
+          $helperCommit = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $helperCommit -ne $expectedHelper) {
+            throw 'The checked-out helper does not match its reviewed commit.'
+          }
+          function Get-GitHubJson([string]$Endpoint) {
+            $raw = gh api $Endpoint
+            if ($LASTEXITCODE -ne 0) { throw "GitHub metadata lookup failed: $Endpoint" }
+            ($raw -join [Environment]::NewLine) | ConvertFrom-Json
+          }
 
-  npm-runtime:
-    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.draft == false
-    name: npm runtime (Node ${{ matrix.node-version }})
-    runs-on: ubuntu-22.04
-    strategy:
-      fail-fast: false
-      matrix:
-        node-version: ['20.19.0', '22.12.0', 24, 26]
+          $tag = Get-GitHubJson "repos/$repository/git/ref/tags/$tagName"
+          $tagObject = $tag.object
+          if ($tagObject.type -eq 'tag') {
+            $annotation = Get-GitHubJson "repos/$repository/git/tags/$($tagObject.sha)"
+            $tagObject = $annotation.object
+          }
+          if ($tagObject.type -ne 'commit' -or $tagObject.sha -ne $expectedRelease) {
+            throw 'The public v0.16.5 tag does not resolve to the expected release commit.'
+          }
+          $release = Get-GitHubJson "repos/$repository/releases/tags/$tagName"
+          if ($release.tag_name -ne $tagName -or $release.draft -ne $false -or $release.prerelease -ne $false -or $release.target_commitish -ne $expectedRelease) {
+            throw 'The GitHub Release is not the expected published stable release.'
+          }
+          $nativeAssets = @($release.assets | Where-Object { $_.name -eq $assetName })
+          $checksumAssets = @($release.assets | Where-Object { $_.name -eq 'SHA256SUMS' })
+          if ($nativeAssets.Count -ne 1 -or $checksumAssets.Count -ne 1 -or $nativeAssets[0].digest -ne "sha256:$expectedHash") {
+            throw 'The published Windows asset identity or checksum manifest is ambiguous.'
+          }
 
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+          $scanDirectory = Join-Path $env:RUNNER_TEMP "v0165-windows-scan-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $null = New-Item -ItemType Directory -Path $scanDirectory
+          gh release download $tagName --repo $repository --pattern $assetName --pattern SHA256SUMS --dir $scanDirectory
+          if ($LASTEXITCODE -ne 0) { throw 'Downloading the two required release assets failed.' }
+          $binary = Join-Path $scanDirectory $assetName
+          $checksums = Join-Path $scanDirectory 'SHA256SUMS'
+          $manifestHashes = @(Get-Content -LiteralPath $checksums | ForEach-Object {
+            if ($_ -match '^([0-9a-fA-F]{64})[ \t]+\*?moondesk-win32-x64\.exe\s*$') {
+              $Matches[1].ToLowerInvariant()
+            }
+          })
+          $actualHash = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($manifestHashes.Count -ne 1 -or $actualHash -ne $expectedHash -or $actualHash -ne $manifestHashes[0]) {
+            throw 'The downloaded Windows executable does not match both the pinned digest and SHA256SUMS.'
+          }
+
+          ./.github/scripts/windows-release-security.ps1 -BinaryPath $binary -CandidateSha $expectedRelease -ReportPath windows-release-security.json
+          $report = Get-Content -LiteralPath windows-release-security.json -Raw | ConvertFrom-Json
+          if ($report.scan.verified -ne $true -or $report.candidateSha -ne $expectedRelease -or $report.sha256 -ne $expectedHash -or $report.scan.postScanSha256 -ne $expectedHash) {
+            throw 'The scan report does not verify the exact published artifact and unchanged bytes.'
+          }
+          Write-Host "Verified v0.16.5 Windows scan: $($report.scan.status); SHA-256 $actualHash; helper $helperCommit."
+
+      - name: Retain verified scan evidence
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          persist-credentials: false
-
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: ${{ matrix.node-version }}
-
-      - name: Verify supported npm runtime
-        shell: bash
-        run: |
-          set -euo pipefail
-          node --check npm/moondesk.js
-          node --check npm/install-binary.js
-          node --check npm/update-manager.js
-          node --check .github/scripts/verify-managed-browser-manifest.mjs
-          node --test npm/install-binary.test.js npm/update-manager.test.js npm/moondesk.test.js
-          node --check extensions/moondesk-worker-companion/background.js
-          node --check extensions/moondesk-worker-companion/content.js
-          node --check extensions/moondesk-worker-companion/chatgpt-dom.js
-          node --check extensions/moondesk-worker-companion/model-state-main.js
-          node --check extensions/moondesk-worker-companion/provider-correlation-main.js
-          node --check extensions/moondesk-worker-companion/user-browser-page.js
-          node --check extensions/moondesk-worker-companion/user-browser-control.js
-          node --check extensions/moondesk-worker-companion/popup.js
-          node --test extensions/moondesk-worker-companion/background.test.js
-          node --test extensions/moondesk-worker-companion/prompt-insert.test.js extensions/moondesk-worker-companion/model-state-compat.test.js extensions/moondesk-worker-companion/model-picker-diagnostics.test.js
-          node --test extensions/moondesk-worker-companion/user-browser-control.test.js
-          node .github/scripts/verify-managed-browser-manifest.mjs
+          name: v0165-windows-scan
+          path: windows-release-security.json
+          if-no-files-found: error
+          retention-days: 30

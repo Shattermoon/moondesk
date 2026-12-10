@@ -1,5 +1,36 @@
 [
   {
+    "tag": "v0.16.5",
+    "date": "2026-12-10",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.16.5",
+    "headline": "Correct browser timeouts, streamed output, and Settings hints.",
+    "summary": "Made Settings easier to find on the running dashboard by showing its shortcut in the keyboard guide, including narrow terminal layouts.",
+    "added": [],
+    "improved": [
+      {
+        "t": "Made Settings easier to find on the running dashboard by showing its shortcut in the keyboard guide, including narrow terminal layouts.",
+        "pr": 82
+      },
+      {
+        "t": "Corrected browser tool descriptions for optional snapshots and available arguments in read-only mode.",
+        "pr": 82
+      }
+    ],
+    "fixed": [
+      {
+        "t": "Fixed background-command polling adding line breaks inside partial output, while preserving stdout/stderr labels and exact archived output.",
+        "pr": 82
+      },
+      {
+        "t": "Fixed browser screenshots and form filling rejecting their advertised timeout setting.",
+        "pr": 82
+      }
+    ],
+    "prs": [
+      82
+    ]
+  },
+  {
     "tag": "v0.16.4",
     "date": "2026-12-10",
     "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.16.4",

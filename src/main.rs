@@ -8691,10 +8691,26 @@ fn draw_ui(f: &mut Frame, context: UiRenderContext<'_>) {
         ));
         key_spans.push(Span::raw(" Update & Restart"));
     }
+    let compact_keys_title = chunks[2].width < 37;
     let keys = Paragraph::new(Line::from(key_spans)).block(
         Block::default()
             .title(Line::from(vec![
-                Span::raw(" Keys · Focus: "),
+                Span::raw(if compact_keys_title {
+                    " Keys "
+                } else {
+                    " Keys · "
+                }),
+                Span::styled(
+                    "[s] Settings",
+                    Style::default()
+                        .fg(palette.key_fg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(if compact_keys_title {
+                    " · "
+                } else {
+                    " · Focus: "
+                }),
                 Span::styled(
                     effective_bottom_focus.label(),
                     Style::default()
@@ -12134,6 +12150,105 @@ mod tests {
             assert!(idle.text.contains("awaiting request"));
             assert!(!idle.text.contains("awaiting connection"));
             let _ = std::fs::remove_dir_all(workspace);
+        }
+    }
+
+    #[test]
+    fn dashboard_settings_hint_preserves_working_controls_at_compact_sizes() {
+        let mut snapshot = test_dashboard_snapshot("moondesk-working-settings-hint");
+        let workspace_id = test_workspace_id(1);
+        configure_dashboard_workspaces(
+            &mut snapshot,
+            &[(workspace_id.clone(), "Active project", true)],
+        );
+        snapshot.server_running = true;
+        snapshot.ngrok_running = true;
+        snapshot.logs.push(test_log(
+            1,
+            Some(workspace_id.clone()),
+            "Synthetic command is running while settings remain available.",
+        ));
+        let mut command = test_command(1, workspace_id, "synthetic-command");
+        command.state = super::CommandActivityState::Running;
+        command.exit_code = None;
+        snapshot.command_activities.push_back(command);
+
+        for mode in [
+            super::Mode::Computer,
+            super::Mode::Browser,
+            super::Mode::Both,
+        ] {
+            snapshot.mode = mode;
+            for (width, height) in [
+                (160, 45),
+                (80, 24),
+                (60, 20),
+                (40, 15),
+                (37, 15),
+                (35, 15),
+                (28, 15),
+            ] {
+                for focus in [
+                    DashboardFocus::Workspaces,
+                    DashboardFocus::Logs,
+                    DashboardFocus::ShellCommands,
+                ] {
+                    let rendered = render_dashboard(
+                        &snapshot,
+                        width,
+                        height,
+                        focus,
+                        &WorkspaceFilter::All,
+                        Some(0),
+                        Some(0),
+                    );
+                    assert_settings_entry_is_visible(&rendered, width);
+                    let mut rows = rendered.text.lines();
+                    let keys_title = rows
+                        .find(|line| line.contains("Keys "))
+                        .expect("working dashboard keeps the keyboard guide visible");
+                    assert!(
+                        keys_title.contains("[s] Settings"),
+                        "Settings must be discoverable beside the keyboard guide at {width}x{height}, {}, {focus:?}: {keys_title}",
+                        mode.label()
+                    );
+                    let expected_focus = if width == 160 {
+                        focus.label()
+                    } else {
+                        DashboardFocus::Logs.label()
+                    };
+                    assert!(
+                        keys_title.contains(expected_focus),
+                        "Settings must not clip the focused-panel label"
+                    );
+                    if width >= 37 {
+                        assert!(keys_title.contains(&format!("Focus: {expected_focus}")));
+                    }
+                    let shortcuts = rows.next().expect("keyboard guide shortcut row");
+                    for shortcut in ["[q] Quit", "[w] Manage"] {
+                        assert!(
+                            shortcuts.contains(shortcut),
+                            "Settings must not displace {shortcut} at {width}x{height}"
+                        );
+                    }
+                    if width >= 35 {
+                        assert!(shortcuts.contains("[Tab]"));
+                    }
+                    if width >= 37 {
+                        assert!(shortcuts.contains("[Tab] Focus"));
+                    }
+                    if width >= 60 {
+                        assert!(shortcuts.contains("[↑/↓] Navigate"));
+                    }
+                    if width >= 80 {
+                        assert!(shortcuts.contains("[PgUp/PgDn] Page"));
+                    }
+                    if width == 160 {
+                        assert!(shortcuts.contains("[Enter/Space] Open/Select"));
+                        assert!(shortcuts.contains("[c] Clear View"));
+                    }
+                }
+            }
         }
     }
 

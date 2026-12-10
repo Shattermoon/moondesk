@@ -2191,6 +2191,14 @@ mod tests {
     #[cfg(unix)]
     const NATIVE_CROSS_DEVICE_ERROR: i32 = libc::EXDEV;
 
+    #[cfg(any(windows, unix))]
+    fn aliased_move_workspace(name: &str) -> PathBuf {
+        let root = test_workspace(name);
+        fs::create_dir_all(&root).unwrap();
+        // Exercise path normalization even when the host's temp directory is canonical.
+        root.join("..").join(root.file_name().unwrap())
+    }
+
     fn retained_move_recovery(root: &Path) -> PathBuf {
         let paths = fs::read_dir(root)
             .unwrap()
@@ -2208,7 +2216,7 @@ mod tests {
     #[test]
     fn cross_device_file_move_copies_before_removing_source() {
         for existing_destination in [false, true] {
-            let root = test_workspace("cross-device-file-move");
+            let root = aliased_move_workspace("cross-device-file-move");
             fs::create_dir_all(&root).unwrap();
             let source = root.join("source");
             let destination = root.join("destination");
@@ -2216,6 +2224,14 @@ mod tests {
             if existing_destination {
                 fs::write(&destination, b"previous destination").unwrap();
             }
+            let canonical_source =
+                command::normalize_windows_verbatim_path(source.canonicalize().unwrap());
+            assert_ne!(
+                source, canonical_source,
+                "fixture must exercise a path alias"
+            );
+            let mut rename_calls = 0;
+            let mut copy_calls = 0;
             move_path_with_operations(
                 &root.to_string_lossy(),
                 "source",
@@ -2223,15 +2239,24 @@ mod tests {
                 existing_destination,
                 false,
                 |from, to| {
-                    if from == source {
+                    rename_calls += 1;
+                    if from == canonical_source {
                         Err(std::io::Error::from_raw_os_error(NATIVE_CROSS_DEVICE_ERROR))
                     } else {
                         fs::rename(from, to)
                     }
                 },
-                copy_move_entry,
+                |from, to| {
+                    copy_calls += 1;
+                    copy_move_entry(from, to)
+                },
             )
             .unwrap();
+            assert_eq!(
+                rename_calls, 2,
+                "must attempt source rename and candidate publication"
+            );
+            assert_eq!(copy_calls, 1, "must exercise the cross-device copy");
             assert!(!source.exists());
             assert_eq!(fs::read(&destination).unwrap(), b"file payload");
             assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
@@ -2243,7 +2268,7 @@ mod tests {
     #[test]
     fn cross_device_directory_move_copies_nested_contents_before_removing_source() {
         for existing_destination in [false, true] {
-            let root = test_workspace("cross-device-directory-move");
+            let root = aliased_move_workspace("cross-device-directory-move");
             let source = root.join("source");
             let destination = root.join("destination");
             fs::create_dir_all(source.join("nested")).unwrap();
@@ -2252,6 +2277,14 @@ mod tests {
                 fs::create_dir_all(&destination).unwrap();
                 fs::write(destination.join("previous"), b"previous destination").unwrap();
             }
+            let canonical_source =
+                command::normalize_windows_verbatim_path(source.canonicalize().unwrap());
+            assert_ne!(
+                source, canonical_source,
+                "fixture must exercise a path alias"
+            );
+            let mut rename_calls = 0;
+            let mut copy_calls = 0;
             move_path_with_operations(
                 &root.to_string_lossy(),
                 "source",
@@ -2259,15 +2292,24 @@ mod tests {
                 existing_destination,
                 false,
                 |from, to| {
-                    if from == source {
+                    rename_calls += 1;
+                    if from == canonical_source {
                         Err(std::io::Error::from_raw_os_error(NATIVE_CROSS_DEVICE_ERROR))
                     } else {
                         fs::rename(from, to)
                     }
                 },
-                copy_move_entry,
+                |from, to| {
+                    copy_calls += 1;
+                    copy_move_entry(from, to)
+                },
             )
             .unwrap();
+            assert_eq!(
+                rename_calls, 2,
+                "must attempt source rename and candidate publication"
+            );
+            assert_eq!(copy_calls, 1, "must exercise the cross-device copy");
             assert!(!source.exists());
             assert_eq!(
                 fs::read(destination.join("nested/payload")).unwrap(),
@@ -2381,12 +2423,20 @@ mod tests {
     #[cfg(any(windows, unix))]
     #[test]
     fn failed_move_publication_retains_backup_when_destination_becomes_occupied() {
-        let root = test_workspace("move-publication-collision");
+        let root = aliased_move_workspace("move-publication-collision");
         fs::create_dir_all(&root).unwrap();
         let source = root.join("source");
         let destination = root.join("destination");
         fs::write(&source, b"complete source").unwrap();
         fs::write(&destination, b"previous destination").unwrap();
+        let canonical_source =
+            command::normalize_windows_verbatim_path(source.canonicalize().unwrap());
+        assert_ne!(
+            source, canonical_source,
+            "fixture must exercise a path alias"
+        );
+        let mut rename_calls = 0;
+        let mut copy_calls = 0;
         let error = move_path_with_operations(
             &root.to_string_lossy(),
             "source",
@@ -2394,7 +2444,8 @@ mod tests {
             true,
             false,
             |from, to| {
-                if from == source {
+                rename_calls += 1;
+                if from == canonical_source {
                     Err(std::io::Error::from_raw_os_error(NATIVE_CROSS_DEVICE_ERROR))
                 } else {
                     fs::write(to, b"concurrent destination")?;
@@ -2404,9 +2455,17 @@ mod tests {
                     ))
                 }
             },
-            copy_move_entry,
+            |from, to| {
+                copy_calls += 1;
+                copy_move_entry(from, to)
+            },
         )
         .unwrap_err();
+        assert_eq!(
+            rename_calls, 2,
+            "must attempt source rename and candidate publication"
+        );
+        assert_eq!(copy_calls, 1, "must exercise the cross-device copy");
         assert!(error.contains("Recovery retained"));
         assert_eq!(fs::read(&source).unwrap(), b"complete source");
         assert_eq!(fs::read(&destination).unwrap(), b"concurrent destination");
@@ -2487,13 +2546,21 @@ mod tests {
     #[test]
     fn cross_device_directory_move_preserves_external_symlink_without_copying_target() {
         use std::os::unix::fs::symlink;
-        let root = test_workspace("move-copy-symlink");
+        let root = aliased_move_workspace("move-copy-symlink");
         let workspace = root.join("workspace");
         let source = workspace.join("source");
         fs::create_dir_all(&source).unwrap();
         let outside = root.join("outside");
         fs::write(&outside, b"outside contents").unwrap();
         symlink(&outside, source.join("link")).unwrap();
+        let canonical_source =
+            command::normalize_windows_verbatim_path(source.canonicalize().unwrap());
+        assert_ne!(
+            source, canonical_source,
+            "fixture must exercise a path alias"
+        );
+        let mut rename_calls = 0;
+        let mut copy_calls = 0;
         move_path_with_operations(
             &workspace.to_string_lossy(),
             "source",
@@ -2501,15 +2568,24 @@ mod tests {
             false,
             false,
             |from, to| {
-                if from == source {
+                rename_calls += 1;
+                if from == canonical_source {
                     Err(std::io::Error::from_raw_os_error(NATIVE_CROSS_DEVICE_ERROR))
                 } else {
                     fs::rename(from, to)
                 }
             },
-            copy_move_entry,
+            |from, to| {
+                copy_calls += 1;
+                copy_move_entry(from, to)
+            },
         )
         .unwrap();
+        assert_eq!(
+            rename_calls, 2,
+            "must attempt source rename and candidate publication"
+        );
+        assert_eq!(copy_calls, 1, "must exercise the cross-device copy");
         let copied_link = workspace.join("destination/link");
         assert!(
             fs::symlink_metadata(&copied_link)
@@ -2528,7 +2604,7 @@ mod tests {
     fn failed_cross_device_source_cleanup_retains_complete_copy_and_previous_destination() {
         use std::os::windows::fs::OpenOptionsExt as _;
         use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
-        let root = test_workspace("move-source-cleanup-failure");
+        let root = aliased_move_workspace("move-source-cleanup-failure");
         fs::create_dir_all(&root).unwrap();
         let source = root.join("source");
         fs::write(&source, b"complete source").unwrap();
@@ -2538,6 +2614,14 @@ mod tests {
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
             .open(&source)
             .unwrap();
+        let canonical_source =
+            command::normalize_windows_verbatim_path(source.canonicalize().unwrap());
+        assert_ne!(
+            source, canonical_source,
+            "fixture must exercise a path alias"
+        );
+        let mut rename_calls = 0;
+        let mut copy_calls = 0;
         let error = move_path_with_operations(
             &root.to_string_lossy(),
             "source",
@@ -2545,15 +2629,24 @@ mod tests {
             true,
             false,
             |from, to| {
-                if from == source {
+                rename_calls += 1;
+                if from == canonical_source {
                     Err(std::io::Error::from_raw_os_error(NATIVE_CROSS_DEVICE_ERROR))
                 } else {
                     fs::rename(from, to)
                 }
             },
-            copy_move_entry,
+            |from, to| {
+                copy_calls += 1;
+                copy_move_entry(from, to)
+            },
         )
         .unwrap_err();
+        assert_eq!(
+            rename_calls, 2,
+            "must attempt source rename and candidate publication"
+        );
+        assert_eq!(copy_calls, 1, "must exercise the cross-device copy");
         assert!(error.contains("source cleanup failed"));
         assert_eq!(fs::read(&source).unwrap(), b"complete source");
         assert_eq!(

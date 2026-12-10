@@ -178,7 +178,7 @@ function normalizePathForCompare(value, platform = process.platform) {
   try {
     canonical = fs.realpathSync.native(resolved);
   } catch {
-    // The expected global package path may not exist in unit tests.
+    // Paths can disappear during replacement or be absent in unit tests.
   }
   return platform === "win32" ? canonical.toLowerCase() : canonical;
 }
@@ -822,8 +822,14 @@ function moduleIsInsidePackage(packageRootPath, modulePath) {
 
 function clearPackageRequireCache(wrapperPath) {
   const packageRootPath = path.resolve(path.dirname(wrapperPath), "..");
+  const canonicalPackageRoot = normalizePathForCompare(packageRootPath);
   for (const modulePath of Object.keys(require.cache)) {
-    if (moduleIsInsidePackage(packageRootPath, modulePath)) {
+    // Node normally caches real filenames, while callers and preserved-symlink
+    // modules can retain aliases. Check both identities with path boundaries.
+    if (
+      moduleIsInsidePackage(packageRootPath, modulePath) ||
+      moduleIsInsidePackage(canonicalPackageRoot, normalizePathForCompare(modulePath))
+    ) {
       delete require.cache[modulePath];
     }
   }

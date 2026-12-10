@@ -586,6 +586,18 @@ pub async fn terminate_owned_program(child: &mut SpawnedProcess) -> io::Result<(
     }
 }
 
+async fn write_program_input(
+    mut stdin: impl tokio::io::AsyncWrite + Unpin,
+    input: &[u8],
+) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt as _;
+    stdin.write_all(input).await?;
+    // Tokio's Windows pipe writer can finish its blocking write after
+    // write_all returns. Flush observes that write's deferred error.
+    stdin.flush().await?;
+    stdin.shutdown().await
+}
+
 /// Capture a finite helper without detached pipe tasks. Errors never include
 /// input or output bytes, which can contain clipboard contents or other secrets.
 pub async fn capture_owned_program(
@@ -595,7 +607,7 @@ pub async fn capture_owned_program(
     limit: ProgramOutputLimit,
 ) -> io::Result<CapturedProgramOutput> {
     let mut child = spawn_owned_program(command)?;
-    let mut stdin = child
+    let stdin = child
         .take_stdin()
         .ok_or_else(|| io::Error::other("native program stdin unavailable"))?;
     let stdout = child
@@ -605,10 +617,7 @@ pub async fn capture_owned_program(
         .take_stderr()
         .ok_or_else(|| io::Error::other("native program stderr unavailable"))?;
     let result = timeout(deadline, async {
-        let write_input = async move {
-            stdin.write_all(input).await?;
-            stdin.shutdown().await
-        };
+        let write_input = write_program_input(stdin, input);
         let (_, (stdout, stdout_truncated), (stderr, _), status) = tokio::try_join!(
             write_input,
             read_program_output(stdout, limit),
@@ -666,6 +675,42 @@ pub fn capture_owned_program_blocking(
 #[cfg(test)]
 mod bounded_program_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn program_input_observes_deferred_flush_failure() {
+        struct DeferredWriteFailure;
+        impl tokio::io::AsyncWrite for DeferredWriteFailure {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                input: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::task::Poll::Ready(Ok(input.len()))
+            }
+
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "deferred pipe write failed",
+                )))
+            }
+
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        let error = write_program_input(DeferredWriteFailure, b"clipboard text")
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+    }
 
     #[tokio::test]
     async fn output_cap_distinguishes_rejection_from_retained_prefix() {

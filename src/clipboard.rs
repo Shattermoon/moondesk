@@ -110,18 +110,34 @@ pub async fn paste() -> Option<String> {
         ("xclip", &["-selection", "clipboard", "-o"]),
         ("xsel", &["--clipboard", "--output"]),
     ];
+    paste_from_commands(COMMANDS.iter().map(|(program, args)| {
+        let mut command = Command::new(program);
+        command.args(*args);
+        command
+    }))
+    .await
+}
+
+#[cfg(any(test, all(not(target_os = "macos"), not(target_os = "windows"))))]
+async fn paste_from_commands(commands: impl IntoIterator<Item = Command>) -> Option<String> {
     let deadline = tokio::time::Instant::now() + CLIPBOARD_TIMEOUT;
-    for (program, args) in COMMANDS {
+    for command in commands {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             break;
         }
-        let mut command = Command::new(program);
-        command.args(*args);
-        if let Ok(output) = run_native_program(command, &[], remaining).await
-            && let Some(text) = decode_paste(output)
-        {
-            return Some(text);
+        match run_native_program(command, &[], remaining).await {
+            // A successful backend owns the selection, even if its contents are
+            // empty or not UTF-8. Never replace it with a different X11 selection.
+            Ok(output) => return decode_paste(output),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotConnected
+                ) => {}
+            // Rejected/oversized output, timeout, or cleanup failure ends this
+            // paste attempt. Only an unavailable backend permits fallback.
+            Err(_) => return None,
         }
     }
     None
@@ -149,7 +165,10 @@ async fn run_native_program(
     )
     .await?;
     if !captured.output.status.success() {
-        return Err(io::Error::other("clipboard program failed"));
+        return Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            "clipboard backend unavailable",
+        ));
     }
     Ok(captured.output.stdout)
 }
@@ -236,21 +255,85 @@ mod tests {
         );
     }
 
+    fn fallback_marker_command(marker: &std::path::Path) -> Command {
+        #[cfg(windows)]
+        let script = "[System.IO.File]::WriteAllText($env:MOON_CLIPBOARD_FALLBACK_MARKER, 'ran'); [Console]::Write('fallback')";
+        #[cfg(not(windows))]
+        let script = "printf ran > \"$MOON_CLIPBOARD_FALLBACK_MARKER\"; printf fallback";
+        let mut command = synthetic_command(script);
+        command.env("MOON_CLIPBOARD_FALLBACK_MARKER", marker);
+        command
+    }
+
+    fn fallback_marker() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "moondesk-clipboard-fallback-{}.txt",
+            uuid::Uuid::new_v4()
+        ))
+    }
+
+    #[tokio::test]
+    async fn oversized_backend_selection_does_not_fall_back_to_different_text() {
+        #[cfg(windows)]
+        let script = "[Console]::Write(('x' * 8388609))";
+        #[cfg(not(windows))]
+        let script = "head -c 8388609 /dev/zero";
+        let marker = fallback_marker();
+        let result =
+            paste_from_commands([synthetic_command(script), fallback_marker_command(&marker)])
+                .await;
+        assert_eq!(result, None);
+        assert!(
+            !marker.exists(),
+            "rejected selection must not invoke another backend"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_successful_backend_does_not_fall_back_to_different_text() {
+        let marker = fallback_marker();
+        let result = paste_from_commands([
+            synthetic_command("exit 0"),
+            fallback_marker_command(&marker),
+        ])
+        .await;
+        assert_eq!(result, None);
+        assert!(
+            !marker.exists(),
+            "an empty selection still belongs to its successful backend"
+        );
+    }
+
+    #[tokio::test]
+    async fn unavailable_clipboard_backend_still_allows_fallback() {
+        let marker = fallback_marker();
+        let result = paste_from_commands([
+            Command::new(marker.with_extension("missing")),
+            fallback_marker_command(&marker),
+        ])
+        .await;
+        assert_eq!(result.as_deref(), Some("fallback"));
+        assert!(marker.is_file());
+        std::fs::remove_file(marker).unwrap();
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn inherited_output_pipe_does_not_outlive_deadline() {
-        // The shell exits, but its child still owns the pipe. Waiting for EOF
-        // must time out and terminate the owned process group.
-        let result = timeout(
-            Duration::from_secs(5),
-            run_native_program(
-                synthetic_command("sleep 30 & exit 0"),
-                &[],
-                Duration::from_millis(100),
-            ),
-        )
-        .await
-        .expect("inherited pipe cleanup must be bounded");
+        let fixture = crate::process_test_support::DescendantFixture::new("clipboard-inherited");
+        let command = Command::from(fixture.command(true));
+        let started = std::time::Instant::now();
+        let operation =
+            tokio::spawn(
+                async move { run_native_program(command, &[], Duration::from_secs(4)).await },
+            );
+        let witness = fixture.wait_ready_async().await;
+        let result = timeout(Duration::from_secs(6), operation)
+            .await
+            .expect("inherited pipe cleanup must be bounded")
+            .expect("clipboard operation task");
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        fixture.assert_stopped_async(witness).await;
+        assert!(started.elapsed() < Duration::from_secs(8));
     }
 }

@@ -1337,21 +1337,36 @@ impl BrowserRuntime {
         }
     }
 
+    // Callers hold the operation lock. Keep ownership registered across the await so a
+    // cancelled teardown can be completed by the next stop or browser operation.
+    async fn shutdown_registered_transport(&self, transport: &Arc<BrowserCdpTransport>) {
+        transport.shutdown().await;
+        let mut runtime = self.runtime.lock().await;
+        if runtime
+            .transport
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, transport))
+        {
+            runtime.transport = None;
+            runtime.routing.clear();
+        }
+    }
+
     async fn ensure_transport(
         &self,
         deadline: tokio::time::Instant,
     ) -> Result<(Arc<BrowserCdpTransport>, bool), String> {
         let (stale, has_started) = {
-            let mut runtime = self.runtime.lock().await;
+            let runtime = self.runtime.lock().await;
             if let Some(transport) = runtime.transport.as_ref()
                 && transport.is_alive()
             {
                 return Ok((transport.clone(), false));
             }
-            (runtime.transport.take(), runtime.has_started)
+            (runtime.transport.clone(), runtime.has_started)
         };
         if let Some(stale) = stale {
-            stale.shutdown().await;
+            self.shutdown_registered_transport(&stale).await;
         }
 
         let presentation = if let Some(state) = &self.state {
@@ -1398,14 +1413,14 @@ impl BrowserRuntime {
                 .transport
                 .as_ref()
                 .is_some_and(|current| Arc::ptr_eq(current, expected));
-            let transport = matches.then(|| runtime.transport.take()).flatten();
+            let transport = matches.then(|| runtime.transport.clone()).flatten();
             if transport.is_some() {
                 runtime.routing.clear();
             }
             transport
         };
         if let Some(transport) = transport {
-            transport.shutdown().await;
+            self.shutdown_registered_transport(&transport).await;
         }
         if let Some(state) = &self.state {
             let mut app = state.lock().await;
@@ -1454,14 +1469,14 @@ impl BrowserRuntime {
 
         let transport = {
             let mut runtime = self.runtime.lock().await;
-            let transport = runtime.transport.take();
+            let transport = runtime.transport.clone();
             if transport.is_some() {
                 runtime.routing.clear();
             }
             transport
         };
         if let Some(transport) = transport {
-            transport.shutdown().await;
+            self.shutdown_registered_transport(&transport).await;
         }
 
         let mut app = state.lock().await;
@@ -1666,12 +1681,12 @@ impl BrowserRuntime {
         let _operation = self.operation.lock().await;
         let transport = {
             let mut runtime = self.runtime.lock().await;
-            let transport = runtime.transport.take();
+            let transport = runtime.transport.clone();
             runtime.routing.clear();
             transport
         };
         if let Some(transport) = transport {
-            transport.shutdown().await;
+            self.shutdown_registered_transport(&transport).await;
         }
         if let Some(state) = &self.state {
             state.lock().await.browser_runtime_running = false;
@@ -4582,6 +4597,42 @@ mod tests {
     #[tokio::test]
     #[ignore = "serialized native owned browser lifecycle smoke"]
     async fn owned_browser_runtime_is_lazy_and_recovers_after_child_exit() {
+        async fn cancel_stop_while_process_is_owned(
+            runtime: &BrowserRuntime,
+            transport: &Arc<BrowserCdpTransport>,
+        ) -> PathBuf {
+            let directory = transport.runtime_directory_for_test().to_path_buf();
+            assert!(transport.is_alive());
+            assert!(directory.exists());
+            transport
+                .with_shutdown_blocked(async {
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        tokio::select! {
+                            biased;
+                            _ = runtime.stop() => panic!("stop completed while process teardown was blocked"),
+                            _ = async {
+                                while transport.is_alive() {
+                                    tokio::task::yield_now().await;
+                                }
+                            } => {}
+                        }
+                    })
+                    .await
+                    .expect("stop must begin before the cancellation watchdog");
+                    let retained = runtime
+                        .runtime
+                        .lock()
+                        .await
+                        .transport
+                        .clone()
+                        .expect("cancelled stop must retain transport ownership");
+                    assert!(Arc::ptr_eq(&retained, transport));
+                    assert!(directory.exists(), "a live owned browser must retain its profile");
+                })
+                .await;
+            directory
+        }
+
         let workspace = std::env::temp_dir().join(format!(
             "moondesk-owned-browser-lifecycle-{}",
             uuid::Uuid::new_v4()
@@ -4715,7 +4766,14 @@ mod tests {
         let second_pid = second_transport.pid().await.expect("second transport pid");
         assert_ne!(first_pid, second_pid);
 
+        let cancelled_directory =
+            cancel_stop_while_process_is_owned(&second_runtime, &second_transport).await;
         second_runtime.stop().await;
+        assert!(second_runtime.runtime.lock().await.transport.is_none());
+        assert!(
+            !cancelled_directory.exists(),
+            "final stop must remove the cancelled profile"
+        );
         assert!(!second_transport.is_alive());
         assert!(
             first_transport.is_alive(),
@@ -4754,7 +4812,37 @@ mod tests {
         let replacement_pid = replacement.pid().await.expect("replacement pid");
         assert_ne!(replacement_pid, first_pid);
 
+        let cancelled_directory = cancel_stop_while_process_is_owned(&runtime, &replacement).await;
+        let after_cancel = runtime
+            .run(
+                &workspace_str,
+                "list_pages",
+                &[],
+                DEFAULT_BROWSER_COMMAND_TIMEOUT,
+            )
+            .await
+            .expect("a browser operation must finish retained teardown before restarting");
+        assert!(
+            after_cancel.success(),
+            "restart after cancelled stop failed: {after_cancel:?}"
+        );
+        assert!(after_cancel.restarted);
+        assert!(
+            !cancelled_directory.exists(),
+            "restart must remove the retained old profile"
+        );
+        let final_transport = runtime
+            .runtime
+            .lock()
+            .await
+            .transport
+            .clone()
+            .expect("final transport");
+        assert!(!Arc::ptr_eq(&replacement, &final_transport));
+        let final_directory = final_transport.runtime_directory_for_test().to_path_buf();
         runtime.stop().await;
+        assert!(!final_transport.is_alive());
+        assert!(!final_directory.exists());
         assert!(!replacement.is_alive());
         let _ = std::fs::remove_dir_all(workspace);
     }

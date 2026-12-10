@@ -502,9 +502,11 @@ Use read-only mode when mutation is unnecessary. For untrusted code, use a VM or
 
 ## Connection status
 
-Each workspace shows **READY** after a successful connection handshake or tool exchange. Routine requests and a client's repeated initialization do not reopen the setup screen, and an idle ready workspace stays ready. The initial setup display expires if a client never finishes connecting; the main dashboard remains available while other workspaces connect. Restarting the host or explicitly resetting a workspace clears its connection status.
+Each available workspace that is accepting requests shows **READY** after a successful connection handshake or tool exchange. Routine requests and a client's repeated initialization do not reopen the setup screen, and an idle ready workspace stays ready. An unfinished handshake shows **CONNECTING** for up to 15 seconds, then returns to **WAITING**; that timeout does not mean the connection succeeded. While viewing a single workspace, press **A** to return to All workspaces, including during connector setup.
 
-MoonDesk accepts both legacy MCP clients and clients using the `2026-07-28` per-request protocol, including `server/discover`. Connections share a stateless HTTP endpoint, so one client's close request cannot disconnect another client's work.
+Restarting the host or tunnel, including a tunnel restart after changing the ngrok domain, clears connection readiness for every workspace. Rotating one workspace's MCP URL or explicitly resetting that workspace clears only its readiness. Unavailable or draining workspaces do not count as ready; their stored handshake state is retained until a connection reset.
+
+MoonDesk accepts the `2025-11-25` and `2025-06-18` legacy MCP protocols and the `2026-07-28` per-request protocol, including `server/discover`. Headerless legacy compatibility accepts single JSON-RPC messages only; JSON-RPC batches are not supported. Connections share a stateless HTTP endpoint, so one client's close request cannot disconnect another client's work.
 
 ## Reference
 
@@ -572,7 +574,7 @@ Do not disable antivirus protection or exclude the entire MoonDesk directory jus
 | TUI | Ratatui |
 | Tunnel | ngrok |
 | MCP server | Custom implementation |
-| MCP protocol | `2026-07-28` plus legacy `2025-11-25`, `2025-06-18`, and `2025-03-26` |
+| MCP protocol | `2026-07-28` plus legacy `2025-11-25` and `2025-06-18` |
 | Browser runtime | MoonDesk-managed Chrome for Testing + native Rust CDP |
 | Distribution | npm + verified native binaries |
 

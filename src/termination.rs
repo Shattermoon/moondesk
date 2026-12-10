@@ -38,58 +38,44 @@ impl TerminationSignals {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::process_test_support::DescendantFixture;
     use std::path::PathBuf;
     use tokio::time::{Duration, timeout};
 
     const FIXTURE_ENV: &str = "MOONDESK_TEST_TERMINATION_FIXTURE";
 
-    // This test is inert in the ordinary suite. The parent test invokes only
-    // this exact test in a disposable process before sending it a real signal.
+    // Inert in the ordinary suite. Its parent signals only this disposable
+    // executable and observes the separate owned worker and descendant.
     #[tokio::test]
     async fn termination_fixture() {
         let Some(directory) = std::env::var_os(FIXTURE_ENV) else {
             return;
         };
         let directory = PathBuf::from(directory);
+        let fixture = DescendantFixture::from_environment().unwrap();
         let mut signals = TerminationSignals::install().unwrap();
-        let mut command = tokio::process::Command::new("/bin/sh");
-        command.args(["-c", "sleep 30"]);
+        let command = tokio::process::Command::from(fixture.command(false));
         let mut worker = crate::process_runner::spawn_owned_program(command).unwrap();
-        std::fs::write(directory.join("ready"), worker.pid().unwrap().to_string()).unwrap();
+        let witness = fixture.wait_ready_async().await;
+        assert_eq!(worker.pid(), Some(witness.root_pid));
+        std::fs::write(directory.join("ready"), witness.root_pid.to_string()).unwrap();
 
-        // A termination request wins even while the application's foreground
-        // future is idle; cleanup follows without a confirmation keystroke.
         tokio::select! {
             _ = signals.recv() => {},
             _ = tokio::time::sleep(Duration::from_secs(20)) => panic!("signal was not handled"),
         }
-        worker.terminate_tree().await;
-        timeout(Duration::from_secs(3), worker.wait())
+        crate::process_runner::terminate_owned_program(&mut worker)
             .await
-            .unwrap()
             .unwrap();
-        worker.disarm().await;
         std::fs::write(directory.join("cleaned"), "done").unwrap();
     }
 
     struct FixtureCleanup {
         directory: PathBuf,
-        armed: bool,
     }
 
     impl Drop for FixtureCleanup {
         fn drop(&mut self) {
-            if self.armed
-                && let Ok(value) = std::fs::read_to_string(self.directory.join("ready"))
-                && let Ok(pid) = value.parse::<i32>()
-                && pid > 1
-            {
-                // This PID is written only by our disposable fixture and owns
-                // its own group. Never signal the running MoonDesk host.
-                unsafe {
-                    libc::kill(-pid, libc::SIGKILL);
-                }
-            }
             let _ = std::fs::remove_dir_all(&self.directory);
         }
     }
@@ -100,17 +86,20 @@ mod tests {
             let directory =
                 std::env::temp_dir().join(format!("moondesk-termination-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir(&directory).unwrap();
-            let mut cleanup = FixtureCleanup {
+            let _cleanup = FixtureCleanup {
                 directory: directory.clone(),
-                armed: true,
             };
-            let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            let fixture = DescendantFixture::new("termination");
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
                 .args([
                     "--exact",
                     "termination::tests::termination_fixture",
                     "--nocapture",
                 ])
-                .env(FIXTURE_ENV, &directory)
+                .env(FIXTURE_ENV, &directory);
+            fixture.configure_environment(&mut command);
+            let mut child = tokio::process::Command::from(command)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::inherit())
@@ -120,7 +109,7 @@ mod tests {
             let worker_pid = timeout(Duration::from_secs(10), async {
                 loop {
                     if let Ok(value) = std::fs::read_to_string(directory.join("ready"))
-                        && let Ok(pid) = value.parse::<i32>()
+                        && let Ok(pid) = value.parse::<u32>()
                     {
                         break pid;
                     }
@@ -132,7 +121,12 @@ mod tests {
             })
             .await
             .expect("fixture must become ready");
+            let witness = fixture.wait_ready_async().await;
+            assert_eq!(worker_pid, witness.root_pid);
             let fixture_pid = child.id().expect("owned fixture PID");
+            assert_ne!(fixture_pid, witness.root_pid);
+            assert_ne!(fixture_pid, witness.child_pid);
+            let started = std::time::Instant::now();
             assert_eq!(unsafe { libc::kill(fixture_pid as i32, signal) }, 0);
             let status = timeout(Duration::from_secs(10), child.wait())
                 .await
@@ -143,12 +137,8 @@ mod tests {
                 "fixture must return through normal cleanup"
             );
             assert!(directory.join("cleaned").is_file());
-            assert_eq!(
-                unsafe { libc::kill(worker_pid, 0) },
-                -1,
-                "owned worker must be reaped"
-            );
-            cleanup.armed = false;
+            fixture.assert_stopped_async(witness).await;
+            assert!(started.elapsed() < Duration::from_secs(10));
         }
     }
 }

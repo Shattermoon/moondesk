@@ -1468,14 +1468,19 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn git_capture_does_not_join_an_inherited_pipe_forever() {
+        let fixture = crate::process_test_support::DescendantFixture::new("handoff-inherited");
+        let command = fixture.command(true);
         let started = std::time::Instant::now();
-        let error = capture_git_program(
-            synthetic_git_command("sleep 30 & exit 0"),
-            Duration::from_millis(100),
-        )
-        .expect_err("descendant holding stdout must respect the deadline");
+        let operation =
+            std::thread::spawn(move || capture_git_program(command, Duration::from_secs(4)));
+        let witness = fixture.wait_ready();
+        let error = operation
+            .join()
+            .expect("Git capture worker")
+            .expect_err("descendant holding stdout must respect the deadline");
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
-        assert!(started.elapsed() < Duration::from_secs(3));
+        fixture.assert_stopped(witness);
+        assert!(started.elapsed() < Duration::from_secs(8));
     }
 
     #[test]

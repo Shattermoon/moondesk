@@ -12,7 +12,6 @@ pub const SUPPORTED_VERSIONS: &[&str] = &[
     MODERN_PROTOCOL_VERSION,
     LEGACY_PROTOCOL_VERSION,
     "2025-06-18",
-    "2025-03-26",
 ];
 pub const PROTOCOL_VERSION_META: &str = "io.modelcontextprotocol/protocolVersion";
 pub const CLIENT_CAPABILITIES_META: &str = "io.modelcontextprotocol/clientCapabilities";
@@ -152,7 +151,14 @@ pub fn validate_http(headers: &HeaderMap, body: &Value) -> Result<Protocol, Prot
             .as_object()
             .is_some_and(|object| object.contains_key("method"))
             && body.get("id").is_some()
-            && (body.get("result").is_some() != body.get("error").is_some());
+            && (body.get("result").is_some() != body.get("error").is_some())
+            && body.get("error").is_none_or(|error| {
+                error.is_object()
+                    && error
+                        .get("code")
+                        .is_some_and(|code| code.is_i64() || code.is_u64())
+                    && error.get("message").is_some_and(Value::is_string)
+            });
         if valid_response && version_header.is_none_or(is_legacy_version) {
             return Ok(Protocol::Legacy);
         }
@@ -212,8 +218,8 @@ pub fn validate_http(headers: &HeaderMap, body: &Value) -> Result<Protocol, Prot
         || has_modern_envelope
         || version_header.is_some_and(|version| !is_legacy_version(version));
     if !modern {
-        // Older Streamable HTTP clients omit the header. This is the specified
-        // 2025-03-26 compatibility path, not an implicit modern session.
+        // Some legacy clients omit the header. Accept single-message requests
+        // for compatibility without advertising the older batch-capable revision.
         return Ok(Protocol::Legacy);
     }
     if version_value.is_none()
@@ -411,7 +417,11 @@ mod tests {
                 assert_eq!(validate_http(&headers, &body).unwrap(), Protocol::Legacy);
             }
         }
-        assert_eq!(initialize_version(Some("2025-03-26")), "2025-03-26");
+        assert_eq!(
+            initialize_version(Some("2025-03-26")),
+            LEGACY_PROTOCOL_VERSION
+        );
+        assert!(!SUPPORTED_VERSIONS.contains(&"2025-03-26"));
         assert_eq!(
             initialize_version(Some(MODERN_PROTOCOL_VERSION)),
             LEGACY_PROTOCOL_VERSION
@@ -493,6 +503,63 @@ mod tests {
         assert_eq!(
             validate_http(&headers("tools/list"), &body).unwrap(),
             Protocol::Modern
+        );
+    }
+
+    #[test]
+    fn legacy_error_responses_require_a_well_formed_error_object() {
+        for error in [
+            Value::Null,
+            json!(false),
+            json!("failure"),
+            json!([]),
+            json!({}),
+            json!({ "code": -32603 }),
+            json!({ "code": "-32603", "message": "failed" }),
+            json!({ "code": 1.5, "message": "failed" }),
+            json!({ "code": -32603, "message": false }),
+        ] {
+            let body = json!({ "jsonrpc": "2.0", "id": 1, "error": error });
+            assert_eq!(
+                validate_http(&HeaderMap::new(), &body).unwrap_err().code,
+                -32600
+            );
+        }
+        let valid = json!({
+            "jsonrpc": "2.0", "id": 1,
+            "error": { "code": -32603, "message": "failed", "data": { "detail": 1 } }
+        });
+        assert_eq!(
+            validate_http(&HeaderMap::new(), &valid).unwrap(),
+            Protocol::Legacy
+        );
+        let mut both = valid;
+        both["result"] = json!({});
+        assert_eq!(
+            validate_http(&HeaderMap::new(), &both).unwrap_err().code,
+            -32600
+        );
+    }
+
+    #[test]
+    fn batch_only_legacy_revision_is_not_advertised_or_negotiated() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "mcp-protocol-version",
+            HeaderValue::from_static("2025-03-26"),
+        );
+        let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" });
+        let error = validate_http(&headers, &body).unwrap_err();
+        assert_eq!(error.code, -32022);
+        assert_eq!(
+            error.response(&body)["error"]["data"]["requested"],
+            "2025-03-26"
+        );
+        assert_eq!(
+            validate_http(&HeaderMap::new(), &json!([body]))
+                .unwrap_err()
+                .code,
+            -32600
         );
     }
 

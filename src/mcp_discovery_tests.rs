@@ -66,7 +66,7 @@ fn modern_result_metadata_does_not_replace_tool_metadata_or_change_errors() {
 #[test]
 fn legacy_initialize_keeps_legacy_shape_and_negotiates_supported_legacy_versions() {
     for (requested, expected) in [
-        ("2025-03-26", "2025-03-26"),
+        ("2025-03-26", "2025-11-25"),
         ("2025-06-18", "2025-06-18"),
         ("2025-11-25", "2025-11-25"),
         (MODERN_PROTOCOL_VERSION, "2025-11-25"),

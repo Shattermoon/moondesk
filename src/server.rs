@@ -1572,18 +1572,20 @@ async fn resolve_workspace(
     WorkspaceRequestContext,
     Arc<WorkspaceRuntime>,
     WorkspaceRequestLease,
+    uuid::Uuid,
 )> {
-    let (workspace, runtime) = {
-        let app = state.app.lock().await;
+    let (workspace, runtime, generation) = {
+        let mut app = state.app.lock().await;
         let workspace = workspaces::resolve_workspace_by_slug(&app.workspaces, slug)?;
         let runtime = app.workspace_runtimes.get(&workspace.workspace_id)?.clone();
-        (workspace, runtime)
+        let generation = app.workspace_connection_generation(&workspace.workspace_id)?;
+        (workspace, runtime, generation)
     };
     if workspaces::workspace_availability(&workspace.root) == WorkspaceAvailability::Protected {
         return None;
     }
     let lease = runtime.try_acquire()?;
-    Some((workspace, runtime, lease))
+    Some((workspace, runtime, lease, generation))
 }
 
 async fn resolve_workspace_for_cwd(
@@ -2459,6 +2461,58 @@ async fn post_mcp(
     post_mcp_with_request_id(AxumPath(slug), State(s), body_bytes, None, false, false).await
 }
 
+fn record_connection_request_start(
+    app: &mut crate::state::AppState,
+    workspace_id: &WorkspaceId,
+    generation: uuid::Uuid,
+    request_flow_event: &str,
+) -> bool {
+    if !app.workspace_connection_is_current(workspace_id, generation) {
+        return false;
+    }
+    app.apply_server_ui_event(ServerUiEvent::IncrementRequestCount {
+        workspace_id: workspace_id.clone(),
+    });
+    app.apply_server_ui_event(ServerUiEvent::SetRemoteConnected {
+        workspace_id: workspace_id.clone(),
+        connected: true,
+    });
+    app.apply_server_ui_event(ServerUiEvent::RecordFlow {
+        workspace_id: workspace_id.clone(),
+        flow_id: STATELESS_FLOW_ID.to_string(),
+        events: vec![request_flow_event.to_owned()],
+        direction: FlowDirection::Forward,
+    });
+    true
+}
+
+fn record_connection_request_completed(
+    app: &mut crate::state::AppState,
+    workspace_id: &WorkspaceId,
+    generation: uuid::Uuid,
+    req: &JsonRpcRequest,
+    request_flow_event: &str,
+    successful: bool,
+) -> bool {
+    if !app.workspace_connection_is_current(workspace_id, generation) {
+        return false;
+    }
+    if req.id.is_some() {
+        app.apply_server_ui_event(ServerUiEvent::RecordFlow {
+            workspace_id: workspace_id.clone(),
+            flow_id: STATELESS_FLOW_ID.to_string(),
+            events: vec![request_flow_event.to_owned()],
+            direction: FlowDirection::Backward,
+        });
+    }
+    app.apply_server_ui_event(ServerUiEvent::McpRequestCompleted {
+        workspace_id: workspace_id.clone(),
+        method: req.method.clone(),
+        successful,
+    });
+    true
+}
+
 async fn post_mcp_request(
     AxumPath(slug): AxumPath<String>,
     State(s): State<ServerState>,
@@ -2468,7 +2522,9 @@ async fn post_mcp_request(
     worker_gateway: bool,
     headers: HeaderMap,
 ) -> Response<Body> {
-    let Some((workspace, runtime, _request_lease)) = resolve_workspace(&s, &slug).await else {
+    let Some((workspace, runtime, _request_lease, connection_generation)) =
+        resolve_workspace(&s, &slug).await
+    else {
         return not_found_response();
     };
     let (mut body, protocol) = match parse_mcp_http_message(&headers, &body_bytes) {
@@ -2478,12 +2534,6 @@ async fn post_mcp_request(
     // A legacy client response is transport traffic, not evidence of a newly
     // initialized connection. Validate it but do not reset or establish the UI.
     if body.get("method").is_none() {
-        s.app
-            .lock()
-            .await
-            .apply_server_ui_event(ServerUiEvent::IncrementRequestCount {
-                workspace_id: workspace.workspace_id.clone(),
-            });
         return response_with_body(StatusCode::ACCEPTED, "application/json", Body::empty());
     }
     apply_local_ide_core_marker(&mut body, local_ide_core);
@@ -2520,19 +2570,12 @@ async fn post_mcp_request(
     let request_flow_event = request_flow_label(&body);
     if observe_workspace {
         let mut app = s.app.lock().await;
-        app.apply_server_ui_event(ServerUiEvent::IncrementRequestCount {
-            workspace_id: workspace.workspace_id.clone(),
-        });
-        app.apply_server_ui_event(ServerUiEvent::SetRemoteConnected {
-            workspace_id: workspace.workspace_id.clone(),
-            connected: true,
-        });
-        app.apply_server_ui_event(ServerUiEvent::RecordFlow {
-            workspace_id: workspace.workspace_id.clone(),
-            flow_id: STATELESS_FLOW_ID.to_string(),
-            events: vec![request_flow_event.clone()],
-            direction: FlowDirection::Forward,
-        });
+        record_connection_request_start(
+            &mut app,
+            &workspace.workspace_id,
+            connection_generation,
+            &request_flow_event,
+        );
     }
 
     // TUI lifecycle transitions are applied directly, so a full best-effort log
@@ -2589,6 +2632,8 @@ async fn post_mcp_request(
         },
     )
     .await;
+    // A tool-domain error is still a valid MCP result and proves communication.
+    // JSON-RPC errors, rather than result.isError, distinguish a failed exchange.
     let successful = response
         .as_ref()
         .is_some_and(|response| response.result.is_some())
@@ -2644,19 +2689,14 @@ async fn post_mcp_request(
 
     if observe_workspace {
         let mut app = s.app.lock().await;
-        if req.id.is_some() {
-            app.apply_server_ui_event(ServerUiEvent::RecordFlow {
-                workspace_id: workspace.workspace_id.clone(),
-                flow_id: STATELESS_FLOW_ID.to_string(),
-                events: vec![request_flow_event],
-                direction: FlowDirection::Backward,
-            });
-        }
-        app.apply_server_ui_event(ServerUiEvent::McpRequestCompleted {
-            workspace_id: workspace.workspace_id.clone(),
-            method: req.method.clone(),
+        record_connection_request_completed(
+            &mut app,
+            &workspace.workspace_id,
+            connection_generation,
+            &req,
+            &request_flow_event,
             successful,
-        });
+        );
     }
     let log_workspace_id = observe_workspace.then(|| workspace.workspace_id.clone());
     let log_context = if observe_workspace {
@@ -2754,7 +2794,9 @@ fn mcp_method_not_allowed_response() -> Response<Body> {
 }
 
 async fn get_mcp(AxumPath(slug): AxumPath<String>, State(s): State<ServerState>) -> Response<Body> {
-    let Some((_workspace, _runtime, _request_lease)) = resolve_workspace(&s, &slug).await else {
+    let Some((_workspace, _runtime, _request_lease, _connection_generation)) =
+        resolve_workspace(&s, &slug).await
+    else {
         return not_found_response();
     };
     mcp_method_not_allowed_response()
@@ -2764,7 +2806,9 @@ async fn delete_mcp(
     AxumPath(slug): AxumPath<String>,
     State(s): State<ServerState>,
 ) -> Response<Body> {
-    let Some((_workspace, _runtime, _request_lease)) = resolve_workspace(&s, &slug).await else {
+    let Some((_workspace, _runtime, _request_lease, _connection_generation)) =
+        resolve_workspace(&s, &slug).await
+    else {
         return not_found_response();
     };
     mcp_method_not_allowed_response()

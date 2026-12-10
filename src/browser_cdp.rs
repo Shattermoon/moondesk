@@ -642,6 +642,20 @@ impl BrowserCdpTransport {
         self.process.lock().await.pid()
     }
 
+    #[cfg(test)]
+    pub async fn with_shutdown_blocked<T>(
+        &self,
+        future: impl std::future::Future<Output = T>,
+    ) -> T {
+        let _process = self.process.lock().await;
+        future.await
+    }
+
+    #[cfg(test)]
+    pub fn runtime_directory_for_test(&self) -> &Path {
+        &self.runtime_cwd
+    }
+
     pub async fn shutdown(&self) {
         self.alive.store(false, Ordering::Release);
         {

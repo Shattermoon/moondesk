@@ -198,6 +198,11 @@ async fn legacy_handshake_repetition_and_mixed_protocol_requests_do_not_reset_re
         let initialize = body(initialize).await;
         assert_eq!(initialize["result"]["protocolVersion"], "2025-11-25");
         assert!(initialize["result"].get("resultType").is_none());
+        assert_eq!(
+            fixture.ready().await,
+            iteration > 0,
+            "a repeated initialize must preserve READY before the notification"
+        );
         let notification = fixture
             .send(
                 &fixture.workspace_url,
@@ -484,6 +489,189 @@ async fn partial_modern_metadata_never_executes_a_legacy_mutation() {
         app.flows.is_empty(),
         "rejected modern initialize must not start legacy setup"
     );
+}
+
+#[tokio::test]
+async fn a_tool_domain_error_still_establishes_a_working_connection() {
+    let fixture = Fixture::new().await;
+    let rejected = fixture
+        .send(
+            &fixture.workspace_url,
+            modern_body("unknown/method", json!({})),
+            modern_headers("unknown/method", None),
+        )
+        .await;
+    assert_eq!(rejected.status(), StatusCode::NOT_FOUND);
+    assert!(!fixture.ready().await);
+    let missing = fixture
+        .modern(
+            "tools/call",
+            json!({ "name": "read", "arguments": { "path": "missing.txt" } }),
+        )
+        .await;
+    assert_eq!(missing["result"]["isError"], true);
+    assert!(
+        fixture.ready().await,
+        "tool failure is a successful protocol exchange"
+    );
+}
+
+#[tokio::test]
+async fn legacy_responses_are_validated_without_connection_activity() {
+    let fixture = Fixture::new().await;
+    for error in [
+        json!(false),
+        json!({}),
+        json!({ "code": "bad", "message": "failed" }),
+        json!({ "code": 1.5, "message": "failed" }),
+        json!({ "code": -32603, "message": false }),
+    ] {
+        let response = fixture
+            .send(
+                &fixture.workspace_url,
+                json!({ "jsonrpc": "2.0", "id": 1, "error": error }),
+                HeaderMap::new(),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body(response).await["error"]["code"], -32600);
+    }
+    for payload in [
+        json!({ "jsonrpc": "2.0", "id": 1, "result": {} }),
+        json!({ "jsonrpc": "2.0", "id": 1,
+            "error": { "code": -32603, "message": "failed" } }),
+    ] {
+        let response = fixture
+            .send(&fixture.workspace_url, payload, HeaderMap::new())
+            .await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        assert!(response.bytes().await.unwrap().is_empty());
+    }
+    let app = fixture.app.lock().await;
+    assert_eq!(app.request_count, 0);
+    assert!(!app.remote_connected);
+    assert!(!app.workspace_connection_ready(&fixture.workspace_id));
+    assert!(app.flows.is_empty());
+}
+
+#[tokio::test]
+async fn requests_admitted_before_a_connection_reset_cannot_restore_ready_or_flow() {
+    let fixture = Fixture::new().await;
+    let request: JsonRpcRequest = serde_json::from_value(json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}
+    }))
+    .unwrap();
+    for global_reset in [false, true] {
+        let mut app = fixture.app.lock().await;
+        let old_generation = app
+            .workspace_connection_generation(&fixture.workspace_id)
+            .unwrap();
+        assert!(record_connection_request_start(
+            &mut app,
+            &fixture.workspace_id,
+            old_generation,
+            "tools/list"
+        ));
+        let request_count = app.request_count;
+        if global_reset {
+            app.clear_remote_connection_state();
+        } else {
+            app.apply_server_ui_event(ServerUiEvent::SetRemoteConnected {
+                workspace_id: fixture.workspace_id.clone(),
+                connected: false,
+            });
+        }
+        assert!(!record_connection_request_start(
+            &mut app,
+            &fixture.workspace_id,
+            old_generation,
+            "tools/list"
+        ));
+        assert!(!record_connection_request_completed(
+            &mut app,
+            &fixture.workspace_id,
+            old_generation,
+            &request,
+            "tools/list",
+            true
+        ));
+        assert_eq!(app.request_count, request_count);
+        assert!(!app.workspace_connection_ready(&fixture.workspace_id));
+        assert!(!app.remote_connected);
+        assert!(app.flows.iter().all(|flow| !flow.bootstrap_status_active));
+        let new_generation = app
+            .workspace_connection_generation(&fixture.workspace_id)
+            .unwrap();
+        assert_ne!(new_generation, old_generation);
+        assert!(record_connection_request_start(
+            &mut app,
+            &fixture.workspace_id,
+            new_generation,
+            "tools/list"
+        ));
+        assert!(record_connection_request_completed(
+            &mut app,
+            &fixture.workspace_id,
+            new_generation,
+            &request,
+            "tools/list",
+            true
+        ));
+        assert!(app.workspace_connection_ready(&fixture.workspace_id));
+    }
+}
+
+#[tokio::test]
+async fn url_rotation_resets_only_its_workspace_and_rejects_the_old_connection_generation() {
+    let fixture = Fixture::new().await;
+    fixture.modern("ping", json!({})).await;
+    let workspace_b = fixture.root.join("workspace-b");
+    std::fs::create_dir_all(&workspace_b).unwrap();
+    let added = add_workspace(&fixture.app, "Workspace B".into(), workspace_b)
+        .await
+        .unwrap();
+    let second_url = format!("{}/{}/mcp", fixture.base, added.mcp_slug);
+    let second = fixture
+        .send(
+            &second_url,
+            modern_body("ping", json!({})),
+            modern_headers("ping", None),
+        )
+        .await;
+    assert_eq!(second.status(), StatusCode::OK);
+    let old_generation = fixture
+        .app
+        .lock()
+        .await
+        .workspace_connection_generation(&fixture.workspace_id)
+        .unwrap();
+    let slug = crate::state::rotate_workspace_secret(&fixture.app, &fixture.workspace_id)
+        .await
+        .unwrap();
+    {
+        let app = fixture.app.lock().await;
+        assert!(!app.workspace_connection_ready(&fixture.workspace_id));
+        assert!(app.workspace_connection_ready(&added.id));
+        assert!(!app.workspace_connection_is_current(&fixture.workspace_id, old_generation));
+    }
+    let rejected = fixture
+        .send(
+            &fixture.workspace_url,
+            modern_body("ping", json!({})),
+            modern_headers("ping", None),
+        )
+        .await;
+    assert_eq!(rejected.status(), StatusCode::NOT_FOUND);
+    let new_url = format!("{}/{slug}/mcp", fixture.base);
+    let accepted = fixture
+        .send(
+            &new_url,
+            modern_body("ping", json!({})),
+            modern_headers("ping", None),
+        )
+        .await;
+    assert_eq!(accepted.status(), StatusCode::OK);
+    assert!(fixture.ready().await);
 }
 
 #[tokio::test]

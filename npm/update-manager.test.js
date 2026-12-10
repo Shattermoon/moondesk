@@ -821,6 +821,47 @@ test("updated wrapper metadata must match the exact requested version", () => {
   }
 });
 
+test("restart clears lexical and canonical package aliases without evicting sibling modules", async () => {
+  const dir = tempDir();
+  const packageDir = path.join(dir, "package");
+  const aliasDir = path.join(dir, "package-alias");
+  const npmDir = path.join(packageDir, "npm");
+  const realWrapperPath = path.join(npmDir, "moondesk.js");
+  const wrapperPath = path.join(aliasDir, "npm", "moondesk.js");
+  const helperPath = path.join(npmDir, "helper.js");
+  const siblingPath = path.join(dir, "package-other", "keep.js");
+  const wrapperSource = (revision) => [
+    'const helper = require("./helper");',
+    `module.exports.orchestrate = async () => ({ code: 0, signal: null, revision: ${JSON.stringify(revision)}, helper });`,
+    "",
+  ].join("\n");
+  try {
+    fs.mkdirSync(npmDir, { recursive: true });
+    fs.mkdirSync(path.dirname(siblingPath), { recursive: true });
+    fs.symlinkSync(packageDir, aliasDir, process.platform === "win32" ? "junction" : "dir");
+    fs.writeFileSync(helperPath, 'module.exports = "old";\n');
+    fs.writeFileSync(realWrapperPath, wrapperSource("old"));
+    fs.writeFileSync(siblingPath, 'module.exports = { revision: "unrelated-old" };\n');
+    const sibling = require(siblingPath);
+    const siblingCacheKey = require.resolve(siblingPath);
+    const siblingCacheEntry = require.cache[siblingCacheKey];
+    assert.equal((await require(wrapperPath).orchestrate()).helper, "old");
+    assert.equal((await require(realWrapperPath).orchestrate()).revision, "old");
+
+    fs.writeFileSync(helperPath, 'module.exports = "new";\n');
+    fs.writeFileSync(realWrapperPath, wrapperSource("new"));
+    fs.writeFileSync(siblingPath, 'module.exports = { revision: "unrelated-new" };\n');
+    const expected = { code: 0, signal: null, revision: "new", helper: "new" };
+    assert.deepEqual(await restartUpdatedWrapper(wrapperPath, []), expected);
+    assert.deepEqual(await require(realWrapperPath).orchestrate(), expected);
+    assert.equal(require.cache[siblingCacheKey], siblingCacheEntry);
+    assert.equal(require(siblingPath), sibling);
+    assert.equal(sibling.revision, "unrelated-old", "sibling package cache must remain untouched");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("restart re-enters the updated wrapper in the same Node process", async () => {
   const dir = tempDir();
   const npmDir = path.join(dir, "npm");

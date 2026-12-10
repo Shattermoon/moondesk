@@ -17,6 +17,8 @@ mod mcp;
 mod mcp_protocol;
 mod ngrok;
 mod process_runner;
+#[cfg(all(test, unix))]
+mod process_test_support;
 mod server;
 mod state;
 mod terminal_compat;
@@ -282,8 +284,35 @@ struct DashboardWorkspaceRow {
     id: WorkspaceId,
     name: String,
     availability: WorkspaceAvailability,
-    connected: bool,
+    accepting_requests: bool,
+    setup_in_progress: bool,
     connection_ready: bool,
+}
+
+fn workspace_ready_for_display(
+    availability: WorkspaceAvailability,
+    accepting_requests: bool,
+    connection_ready: bool,
+) -> bool {
+    matches!(availability, WorkspaceAvailability::Available)
+        && accepting_requests
+        && connection_ready
+}
+
+impl DashboardWorkspaceRow {
+    fn is_ready(&self) -> bool {
+        workspace_ready_for_display(
+            self.availability,
+            self.accepting_requests,
+            self.connection_ready,
+        )
+    }
+
+    fn is_connecting(&self) -> bool {
+        workspace_ready_for_display(self.availability, self.accepting_requests, true)
+            && !self.connection_ready
+            && self.setup_in_progress
+    }
 }
 
 #[derive(Clone)]
@@ -317,6 +346,29 @@ struct UiSnapshot {
 
 impl UiSnapshot {
     fn from_app(app: &AppState) -> Self {
+        let now_millis = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let workspaces: Vec<DashboardWorkspaceRow> = app
+            .workspaces
+            .iter()
+            .map(|workspace| DashboardWorkspaceRow {
+                id: workspace.id.clone(),
+                name: workspace.name.clone(),
+                availability: workspace_availability(&workspace.root),
+                accepting_requests: app
+                    .workspace_runtimes
+                    .get(&workspace.id)
+                    .is_some_and(|runtime| runtime.accepting_requests()),
+                setup_in_progress: workspace_setup_in_progress(
+                    &app.flows,
+                    &workspace.id,
+                    now_millis,
+                ),
+                connection_ready: app.workspace_connection_ready(&workspace.id),
+            })
+            .collect();
         Self {
             theme: app.theme.clone(),
             mode: app.mode,
@@ -333,25 +385,11 @@ impl UiSnapshot {
             browser_presentation: app.browser_presentation,
             port: app.port,
             workspace_count: app.workspaces.len(),
-            ready_workspace_count: app
-                .workspaces
+            ready_workspace_count: workspaces
                 .iter()
-                .filter(|workspace| app.workspace_connection_ready(&workspace.id))
+                .filter(|workspace| workspace.is_ready())
                 .count(),
-            workspaces: app
-                .workspaces
-                .iter()
-                .map(|workspace| DashboardWorkspaceRow {
-                    id: workspace.id.clone(),
-                    name: workspace.name.clone(),
-                    availability: workspace_availability(&workspace.root),
-                    connected: app
-                        .workspace_runtimes
-                        .get(&workspace.id)
-                        .is_some_and(|runtime| runtime.remote_connected()),
-                    connection_ready: app.workspace_connection_ready(&workspace.id),
-                })
-                .collect(),
+            workspaces,
             workspace_names: app
                 .workspaces
                 .iter()
@@ -369,7 +407,7 @@ impl UiSnapshot {
 
     fn has_ready_connection(&self, filter: &WorkspaceFilter) -> bool {
         self.workspaces.iter().any(|workspace| {
-            workspace.connection_ready
+            workspace.is_ready()
                 && match filter {
                     WorkspaceFilter::All => true,
                     WorkspaceFilter::Workspace(id) => &workspace.id == id,
@@ -480,6 +518,22 @@ fn workspace_filter_from_index(
             .get(index - 1)
             .map(|workspace| WorkspaceFilter::Workspace(workspace.id.clone()))
             .unwrap_or(WorkspaceFilter::All)
+    }
+}
+
+fn clear_workspace_filter_on_key(
+    key: &crossterm::event::KeyEvent,
+    filter: &mut WorkspaceFilter,
+) -> bool {
+    if key.kind == KeyEventKind::Press
+        && key_has_plain_ui_modifiers(key)
+        && matches!(key.code, KeyCode::Char('a' | 'A'))
+        && *filter != WorkspaceFilter::All
+    {
+        *filter = WorkspaceFilter::All;
+        true
+    } else {
+        false
     }
 }
 
@@ -1371,6 +1425,20 @@ fn flow_bootstrap_status_visible(flow: &FlowLane, now_millis: u128) -> bool {
         .is_some_and(|deadline| now_millis < deadline)
 }
 
+fn workspace_setup_in_progress(
+    flows: &[FlowLane],
+    workspace_id: &WorkspaceId,
+    now_millis: u128,
+) -> bool {
+    flows.iter().any(|flow| {
+        &flow.workspace_id == workspace_id
+            && flow.bootstrap_status_active
+            && flow.closing_started_ms.is_none()
+            && !flow_bootstrap_complete(flow)
+            && flow_bootstrap_status_visible(flow, now_millis)
+    })
+}
+
 fn flow_bootstrap_countdown_remaining_seconds(flow: &FlowLane, now_millis: u128) -> Option<u128> {
     let deadline = flow.bootstrap_status_close_deadline_ms?;
     if now_millis >= deadline {
@@ -1496,12 +1564,18 @@ fn flow_bootstrap_status_lines(
             None => "Completed.".to_string(),
         }
     } else {
-        "This panel closes when the connection is ready.".to_string()
+        "Closes on readiness or after 15s.".to_string()
     };
     lines.push(Line::from(Span::styled(
         format!("  {footer_text}"),
         Style::default().fg(palette.muted_fg),
     )));
+    if !bootstrap_complete {
+        lines.push(Line::from(Span::styled(
+            "  Timeout does not mean connected.",
+            Style::default().fg(palette.muted_fg),
+        )));
+    }
     lines
 }
 
@@ -2467,7 +2541,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Attaching another project is a non-interactive client action, so do it
     // before any terminal-profile bootstrap. This keeps `cd project && moondesk`
     // fast on macOS as well as Windows/Linux when a host is already running.
-    if port_hosts_moondesk(port).await {
+    let host_running = tokio::select! {
+        biased;
+        _ = termination.recv() => return Ok(()),
+        running = port_hosts_moondesk(port) => running,
+    };
+    if host_running {
         let attach_root = match bootstrap_workspace_root(
             std::path::Path::new(&workspace_root),
             workspace_root_explicitly_configured,
@@ -2480,7 +2559,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
         };
-        match attach_workspace_to_running_host(port, &attach_root).await {
+        let attached = tokio::select! {
+            biased;
+            _ = termination.recv() => return Ok(()),
+            result = attach_workspace_to_running_host(port, &attach_root) => result,
+        };
+        match attached {
             Ok(result) => {
                 if result.already_registered {
                     println!(
@@ -3569,7 +3653,7 @@ async fn run_prompt(
 struct WorkspaceUiRow {
     config: WorkspaceConfig,
     availability: WorkspaceAvailability,
-    connected: bool,
+    setup_in_progress: bool,
     connection_ready: bool,
     accepting_requests: bool,
     in_flight_requests: usize,
@@ -3577,13 +3661,21 @@ struct WorkspaceUiRow {
 }
 
 impl WorkspaceUiRow {
+    fn is_ready(&self) -> bool {
+        workspace_ready_for_display(
+            self.availability,
+            self.accepting_requests,
+            self.connection_ready,
+        )
+    }
+
     fn status_label(&self) -> &'static str {
         match (self.availability, self.accepting_requests) {
             (WorkspaceAvailability::Protected, _) => "BLOCKED",
             (WorkspaceAvailability::Unavailable, _) => "UNAVAILABLE",
             (_, false) => "DRAINING",
             _ if self.connection_ready => "READY",
-            _ if self.connected => "CONNECTING",
+            _ if self.setup_in_progress => "CONNECTING",
             _ => "WAITING",
         }
     }
@@ -3597,6 +3689,10 @@ async fn workspace_ui_snapshot(
     Vec<WorkspaceUiRow>,
 ) {
     let app = state.lock().await;
+    let now_millis = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
     let public_base = app.ngrok_url.clone().or_else(|| {
         app.ngrok_domain
             .as_ref()
@@ -3610,7 +3706,11 @@ async fn workspace_ui_snapshot(
             WorkspaceUiRow {
                 config: workspace.clone(),
                 availability: workspace_availability(&workspace.root),
-                connected: runtime.is_some_and(|runtime| runtime.remote_connected()),
+                setup_in_progress: workspace_setup_in_progress(
+                    &app.flows,
+                    &workspace.id,
+                    now_millis,
+                ),
                 connection_ready: app.workspace_connection_ready(&workspace.id),
                 accepting_requests: runtime.is_some_and(|runtime| runtime.accepting_requests()),
                 in_flight_requests: runtime.map_or(0, |runtime| runtime.in_flight_requests()),
@@ -4261,7 +4361,7 @@ fn draw_workspaces(f: &mut Frame, view: WorkspacesView<'_>, hit_areas: &mut Work
         ])
         .split(area);
 
-    let ready = rows.iter().filter(|row| row.connection_ready).count();
+    let ready = rows.iter().filter(|row| row.is_ready()).count();
     let header = Paragraph::new(format!(
         "  Workspaces  {} registered · {} ready",
         rows.len(),
@@ -6146,6 +6246,16 @@ async fn run_tui(
                     if matches!(key.code, KeyCode::Char(_)) && !key_has_plain_ui_modifiers(&key) {
                         continue;
                     }
+                    if clear_workspace_filter_on_key(&key, &mut workspace_filter) {
+                        workspace_scroll = 0;
+                        reset_filtered_navigation(
+                            (&mut log_scroll, &mut log_follow_tail),
+                            (&mut command_scroll, &mut command_follow_tail),
+                            (&mut selected_log, &mut selected_command),
+                            (&mut expanded_log, &mut expanded_command),
+                        );
+                        continue;
+                    }
                     match key.code {
                         KeyCode::Char('s' | 'S') => {
                             run_settings(terminal, state.clone(), browser_runtime.clone()).await?;
@@ -7684,10 +7794,13 @@ fn draw_inline_workspaces(
                 WorkspaceAvailability::Unavailable => {
                     ("○", " unavailable", Style::default().fg(palette.muted_fg))
                 }
-                WorkspaceAvailability::Available if workspace.connection_ready => {
+                WorkspaceAvailability::Available if !workspace.accepting_requests => {
+                    ("○", " DRAINING", Style::default().fg(palette.warning_fg))
+                }
+                WorkspaceAvailability::Available if workspace.is_ready() => {
                     ("●", " READY", Style::default().fg(palette.success_fg))
                 }
-                WorkspaceAvailability::Available if workspace.connected => {
+                WorkspaceAvailability::Available if workspace.is_connecting() => {
                     ("○", " CONNECTING", Style::default().fg(palette.warning_fg))
                 }
                 WorkspaceAvailability::Available => {
@@ -7837,7 +7950,15 @@ fn draw_ui(f: &mut Frame, context: UiRenderContext<'_>) {
         .split(area);
 
     // ── Header ──
-    let header = Paragraph::new(if area.width >= 90 {
+    let header = Paragraph::new(if *workspace_filter != WorkspaceFilter::All {
+        if area.width >= 60 {
+            "  MoonDesk  [a] All workspaces"
+        } else if area.width >= 36 {
+            "  [a] All workspaces"
+        } else {
+            "  [a] All"
+        }
+    } else if area.width >= 90 {
         "  MoonDesk - Turns ChatGPT Web into a coding agent"
     } else {
         "  MoonDesk"
@@ -8133,7 +8254,11 @@ fn draw_ui(f: &mut Frame, context: UiRenderContext<'_>) {
         {
             let (label, color) = if app.has_ready_connection(&WorkspaceFilter::All) {
                 ("READY", palette.success_fg)
-            } else if app.remote_connected {
+            } else if app
+                .workspaces
+                .iter()
+                .any(DashboardWorkspaceRow::is_connecting)
+            {
                 ("CONNECTING", palette.warning_fg)
             } else {
                 ("WAITING", palette.muted_fg)
@@ -8198,12 +8323,11 @@ fn draw_ui(f: &mut Frame, context: UiRenderContext<'_>) {
     if show_flow_panel && visible_flow_slots > 0 {
         status_lines.push(Line::from(""));
         if visible_flow_count == 0 {
-            let call_text =
-                if app.remote_connected || app.has_ready_connection(&WorkspaceFilter::All) {
-                    "awaiting request"
-                } else {
-                    "awaiting connection"
-                };
+            let call_text = if app.has_ready_connection(&WorkspaceFilter::All) {
+                "awaiting request"
+            } else {
+                "awaiting connection"
+            };
             let call_line = if compact_flow_layout {
                 vec![
                     Span::styled(flow_row_prefix, Style::default().fg(palette.muted_fg)),
@@ -9101,7 +9225,8 @@ mod tests {
                 id: id.clone(),
                 name: (*name).to_string(),
                 availability: WorkspaceAvailability::Available,
-                connected: *connected,
+                accepting_requests: true,
+                setup_in_progress: false,
                 connection_ready: *connected,
             })
             .collect();
@@ -10030,17 +10155,18 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn folder_picker_cancellation_does_not_wait_for_dialog_exit() {
-        let mut command = tokio::process::Command::new("/bin/sh");
-        command.args(["-c", "sleep 30"]);
-        let result = tokio::time::timeout(
-            std::time::Duration::from_millis(100),
-            super::run_folder_picker_program(command),
-        )
-        .await;
-        assert!(
-            result.is_err(),
-            "synthetic dialog should await its user until cancelled"
-        );
+        let fixture = crate::process_test_support::DescendantFixture::new("folder-picker");
+        let command = tokio::process::Command::from(fixture.command(false));
+        let operation = tokio::spawn(super::run_folder_picker_program(command));
+        let witness = fixture.wait_ready_async().await;
+        let started = std::time::Instant::now();
+        operation.abort();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), operation)
+            .await
+            .expect("picker cancellation must be bounded");
+        assert!(result.unwrap_err().is_cancelled());
+        fixture.assert_stopped_async(witness).await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]
@@ -10679,7 +10805,8 @@ mod tests {
             id: workspace,
             name: "SiteGPT".into(),
             availability: WorkspaceAvailability::Available,
-            connected: true,
+            accepting_requests: true,
+            setup_in_progress: false,
             connection_ready: true,
         }];
         assert!(!reconcile_workspace_filter(&mut filter, &present));
@@ -10927,7 +11054,8 @@ mod tests {
                 id: id.clone(),
                 name: name.clone(),
                 availability: WorkspaceAvailability::Available,
-                connected: *connected,
+                accepting_requests: true,
+                setup_in_progress: false,
                 connection_ready: *connected,
             })
             .collect();
@@ -11447,6 +11575,7 @@ mod tests {
         );
         snapshot.server_running = true;
         snapshot.workspaces[1].connection_ready = false;
+        snapshot.workspaces[1].setup_in_progress = true;
         snapshot.ready_workspace_count = 1;
         let mut flow = test_flow(pending_id.clone(), "pending", "initialize", false);
         flow.bootstrap_status_active = true;
@@ -11492,6 +11621,88 @@ mod tests {
     }
 
     #[test]
+    fn filtered_connection_setup_can_return_to_all_from_every_layout() {
+        let mut snapshot = test_dashboard_snapshot("moondesk-connection-filter-exit");
+        let ready_id = test_workspace_id(1);
+        let pending_id = test_workspace_id(2);
+        configure_dashboard_workspaces(
+            &mut snapshot,
+            &[
+                (ready_id, "Ready project", true),
+                (pending_id.clone(), "Pending project", false),
+            ],
+        );
+        snapshot.server_running = true;
+        snapshot.workspaces[1].setup_in_progress = true;
+        let mut flow = test_flow(pending_id.clone(), "pending", "initialize", false);
+        flow.bootstrap_status_active = true;
+        flow.bootstrap_status_close_deadline_ms = Some(u128::MAX);
+        snapshot.flows = vec![flow];
+
+        for (width, height) in [(160, 45), (80, 24), (60, 20), (40, 15)] {
+            let mut filter = WorkspaceFilter::Workspace(pending_id.clone());
+            let mut filtered = snapshot.clone();
+            apply_workspace_observability_filter(&mut filtered, &filter, &HashMap::new());
+            let pending = render_dashboard(
+                &filtered,
+                width,
+                height,
+                DashboardFocus::Logs,
+                &filter,
+                None,
+                None,
+            );
+            assert!(
+                pending
+                    .text
+                    .lines()
+                    .nth(1)
+                    .expect("header")
+                    .contains("[a] All workspaces")
+            );
+            assert_settings_entry_is_visible(&pending, width);
+            if width == 160 {
+                assert!(pending.text.contains("Connector setup in progress"));
+                assert!(pending.text.contains("Closes on readiness or after 15s."));
+                assert!(pending.text.contains("Timeout does not mean connected."));
+                assert!(pending.dashboard_hits.workspaces.is_none());
+            }
+
+            for modifiers in [
+                KeyModifiers::CONTROL,
+                KeyModifiers::ALT,
+                KeyModifiers::SUPER,
+            ] {
+                assert!(!super::clear_workspace_filter_on_key(
+                    &KeyEvent::new(KeyCode::Char('a'), modifiers),
+                    &mut filter
+                ));
+                assert_eq!(filter, WorkspaceFilter::Workspace(pending_id.clone()));
+            }
+            assert!(super::clear_workspace_filter_on_key(
+                &KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT),
+                &mut filter
+            ));
+            assert_eq!(filter, WorkspaceFilter::All);
+            let all = render_dashboard(
+                &snapshot,
+                width,
+                height,
+                DashboardFocus::Logs,
+                &filter,
+                None,
+                None,
+            );
+            assert!(!all.text.contains("Connector setup in progress"));
+            assert_settings_entry_is_visible(&all, width);
+            if width == 160 {
+                assert!(all.dashboard_hits.workspaces.is_some());
+                assert!(all.text.contains("Ready project READY"));
+            }
+        }
+    }
+
+    #[test]
     fn connection_setup_keeps_settings_accessible_in_every_mode_and_compact_size() {
         let mut snapshot = test_dashboard_snapshot("moondesk-pending-connection-settings");
         snapshot.server_running = true;
@@ -11521,8 +11732,34 @@ mod tests {
         }
     }
 
+    async fn render_workspace_manager(state: &super::SharedState) -> String {
+        let (current_theme, _, rows) = super::workspace_ui_snapshot(state).await;
+        let backend = TestBackend::new(160, 40);
+        let mut terminal = Terminal::new(backend).expect("create manage workspaces terminal");
+        let mut hits = WorkspaceHitAreas::default();
+        terminal
+            .draw(|frame| {
+                super::draw_workspaces(
+                    frame,
+                    super::WorkspacesView {
+                        current_theme,
+                        rows: &rows,
+                        selected: 0,
+                        selected_url: None,
+                        reveal_url: false,
+                        message: None,
+                        confirm_rotate: false,
+                        confirm_remove: false,
+                    },
+                    &mut hits,
+                );
+            })
+            .expect("render manage workspaces");
+        settings_fixture_text(terminal.backend().buffer())
+    }
+
     #[tokio::test]
-    async fn workspace_status_views_distinguish_contact_from_legacy_readiness() {
+    async fn workspace_status_views_distinguish_contact_expiry_and_legacy_readiness() {
         use super::state::ServerUiEvent;
         let workspace = std::env::temp_dir().join(format!(
             "moondesk-workspace-status-{}",
@@ -11543,10 +11780,11 @@ mod tests {
         let workspace_id = app.workspaces[0].id.clone();
         let state = std::sync::Arc::new(tokio::sync::Mutex::new(app));
 
-        for (method, status, ready_count) in [
-            (None, "WAITING", 0),
-            (Some("initialize"), "CONNECTING", 0),
-            (Some("notifications/initialized"), "READY", 1),
+        for (method, expire_setup, status, ready_count) in [
+            (None, false, "WAITING", 0),
+            (Some("initialize"), false, "CONNECTING", 0),
+            (None, true, "WAITING", 0),
+            (Some("notifications/initialized"), false, "READY", 1),
         ] {
             if let Some(method) = method {
                 let mut app = state.lock().await;
@@ -11574,16 +11812,45 @@ mod tests {
                     successful: true,
                 });
             }
-            let mut snapshot = {
+            if expire_setup {
+                let mut app = state.lock().await;
+                for flow in &mut app.flows {
+                    flow.bootstrap_status_close_deadline_ms = Some(0);
+                }
+                assert!(
+                    app.remote_connected,
+                    "observed contact remains separate from readiness"
+                );
+            }
+            let snapshot = {
                 let app = state.lock().await;
                 UiSnapshot::from_app(&app)
             };
             assert_eq!(snapshot.ready_workspace_count, ready_count);
-            // Inspect the normal dashboard after its bounded setup panel expires;
-            // the underlying handshake/readiness state remains unchanged.
-            for flow in &mut snapshot.flows {
-                flow.bootstrap_status_close_deadline_ms = Some(0);
-            }
+
+            // The selector uses the same view model even while the setup panel covers it.
+            let mut terminal =
+                Terminal::new(TestBackend::new(55, 10)).expect("create inline workspaces terminal");
+            let mut hits = DashboardHitAreas::default();
+            let mut scroll = 0;
+            let mut visible = 0;
+            terminal
+                .draw(|frame| {
+                    let area = frame.area();
+                    super::draw_inline_workspaces(
+                        frame,
+                        &snapshot,
+                        area,
+                        &WorkspaceFilter::All,
+                        true,
+                        (&mut scroll, &mut visible),
+                        &mut hits,
+                    );
+                })
+                .expect("render inline workspaces");
+            let inline = settings_fixture_text(terminal.backend().buffer());
+            assert!(inline.contains(&format!("Fixture {status}")));
+
             let dashboard = render_dashboard(
                 &snapshot,
                 160,
@@ -11593,8 +11860,122 @@ mod tests {
                 None,
                 None,
             );
-            assert!(dashboard.text.contains(&format!("Fixture {status}")));
+            assert_eq!(
+                dashboard.text.contains("Connector setup in progress"),
+                status == "CONNECTING"
+            );
             assert_settings_entry_is_visible(&dashboard, 160);
+            if status != "CONNECTING" {
+                assert!(dashboard.text.contains(&format!("Fixture {status}")));
+                let compact = render_dashboard(
+                    &snapshot,
+                    100,
+                    40,
+                    DashboardFocus::Logs,
+                    &WorkspaceFilter::All,
+                    None,
+                    None,
+                );
+                assert!(
+                    compact
+                        .text
+                        .contains(&format!("1 registered · {ready_count} ready · [w] manage"))
+                );
+                assert!(
+                    compact
+                        .text
+                        .lines()
+                        .any(|line| line.contains("Remote") && line.contains(status))
+                );
+            }
+
+            let text = render_workspace_manager(&state).await;
+            assert!(text.contains(&format!("1 registered · {ready_count} ready")));
+            assert!(text.contains(&format!("[{status}]")));
+            assert!(
+                text.lines()
+                    .any(|line| line.contains("Connector") && line.contains(status))
+            );
+        }
+        let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    #[tokio::test]
+    async fn workspace_ready_counts_exclude_draining_and_unavailable_roots() {
+        use super::state::ServerUiEvent;
+        let workspace = std::env::temp_dir().join(format!(
+            "moondesk-workspace-ready-count-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&workspace).expect("create readiness fixture");
+        let mut app = AppState::new_for_test(
+            3200,
+            workspace.to_string_lossy().into_owned(),
+            workspace.join("config.toml"),
+        )
+        .expect("create readiness app");
+        app.mode = super::Mode::Computer;
+        app.server_running = true;
+        app.is_returning_user = true;
+        app.workspaces[0].name = "Fixture".into();
+        let workspace_id = app.workspaces[0].id.clone();
+        app.apply_server_ui_event(ServerUiEvent::McpRequestCompleted {
+            workspace_id: workspace_id.clone(),
+            method: "tools/list".into(),
+            successful: true,
+        });
+        let state = std::sync::Arc::new(tokio::sync::Mutex::new(app));
+
+        for (stage, status, ready_count) in [
+            (0, "READY", 1),
+            (1, "DRAINING", 0),
+            (2, "READY", 1),
+            (3, "UNAVAILABLE", 0),
+        ] {
+            {
+                let app = state.lock().await;
+                let runtime = app
+                    .workspace_runtimes
+                    .get(&workspace_id)
+                    .expect("workspace runtime");
+                if stage == 1 {
+                    runtime.revoke();
+                }
+                if stage == 2 {
+                    runtime.enable();
+                }
+                assert!(
+                    app.workspace_connection_ready(&workspace_id),
+                    "display eligibility must not erase RPC readiness"
+                );
+            }
+            if stage == 3 {
+                std::fs::remove_dir_all(&workspace).expect("make fixture root unavailable");
+            }
+            let snapshot = {
+                let app = state.lock().await;
+                UiSnapshot::from_app(&app)
+            };
+            assert_eq!(snapshot.ready_workspace_count, ready_count);
+            assert_eq!(
+                snapshot.has_ready_connection(&WorkspaceFilter::All),
+                ready_count == 1
+            );
+            let dashboard = render_dashboard(
+                &snapshot,
+                160,
+                45,
+                DashboardFocus::Workspaces,
+                &WorkspaceFilter::All,
+                None,
+                None,
+            );
+            let row_status = if status == "UNAVAILABLE" {
+                "unavailable"
+            } else {
+                status
+            };
+            assert!(dashboard.text.contains(&format!("Fixture {row_status}")));
             let compact = render_dashboard(
                 &snapshot,
                 100,
@@ -11609,37 +11990,27 @@ mod tests {
                     .text
                     .contains(&format!("1 registered · {ready_count} ready · [w] manage"))
             );
-
-            let (current_theme, _, rows) = super::workspace_ui_snapshot(&state).await;
-            let backend = TestBackend::new(160, 40);
-            let mut terminal = Terminal::new(backend).expect("create manage workspaces terminal");
-            let mut hits = WorkspaceHitAreas::default();
-            terminal
-                .draw(|frame| {
-                    super::draw_workspaces(
-                        frame,
-                        super::WorkspacesView {
-                            current_theme,
-                            rows: &rows,
-                            selected: 0,
-                            selected_url: None,
-                            reveal_url: false,
-                            message: None,
-                            confirm_rotate: false,
-                            confirm_remove: false,
-                        },
-                        &mut hits,
-                    );
-                })
-                .expect("render manage workspaces");
-            let text = settings_fixture_text(terminal.backend().buffer());
-            assert!(text.contains(&format!("1 registered · {ready_count} ready")));
-            assert!(text.contains(&format!("[{status}]")));
+            let remote = if ready_count == 1 { "READY" } else { "WAITING" };
             assert!(
-                text.lines()
+                compact
+                    .text
+                    .lines()
+                    .any(|line| line.contains("Remote") && line.contains(remote))
+            );
+            let manager = render_workspace_manager(&state).await;
+            assert!(manager.contains(&format!("1 registered · {ready_count} ready")));
+            assert!(manager.contains(&format!("[{status}]")));
+            assert!(
+                manager
+                    .lines()
                     .any(|line| line.contains("Connector") && line.contains(status))
             );
         }
+        assert!(!super::workspace_ready_for_display(
+            WorkspaceAvailability::Protected,
+            true,
+            true
+        ));
         let _ = std::fs::remove_dir_all(workspace);
     }
 

@@ -215,7 +215,7 @@ test("termination prevents an update restart even if native exited with the upda
 test("Unix launcher TERM and HUP wait for owned native and worker cleanup", {
   skip: process.platform === "win32",
   timeout: 60_000,
-}, async () => {
+}, async (t) => {
   for (const signal of ["SIGTERM", "SIGHUP"]) {
     const dir = tempDir();
     const gate = path.join(dir, "finish-cleanup");
@@ -304,6 +304,7 @@ test("Unix launcher TERM and HUP wait for owned native and worker cleanup", {
         })]);
       } finally { clearTimeout(timer); }
     };
+    let bodyFailed = false;
     try {
       const ready = await bounded(observe("ready"), "fixture readiness timed out");
       assert.ok(launcher.pid > 0);
@@ -321,14 +322,31 @@ test("Unix launcher TERM and HUP wait for owned native and worker cleanup", {
         assert.throws(() => process.kill(pid, 0), error => error.code === "ESRCH",
           "owned descendant must be reaped before launcher completes");
       }
+    } catch (error) {
+      bodyFailed = true;
+      throw error;
     } finally {
-      if (!closed && launcher.pid > 0) {
-        try { process.kill(-launcher.pid, "SIGKILL"); } catch (error) {
-          if (error.code !== "ESRCH") throw error;
+      const cleanupErrors = [];
+      try {
+        if (!closed && launcher.pid > 0) {
+          try { process.kill(-launcher.pid, "SIGKILL"); } catch (error) {
+            if (error.code !== "ESRCH") cleanupErrors.push(error);
+          }
+          await bounded(completed, "fixture emergency cleanup timed out", 2000);
         }
-        await bounded(completed, "fixture emergency cleanup timed out", 2000).catch(() => {});
+      } catch (error) {
+        cleanupErrors.push(error);
+      } finally {
+        try { fs.rmSync(dir, {recursive:true, force:true}); } catch (error) {
+          cleanupErrors.push(error);
+        }
       }
-      fs.rmSync(dir, {recursive:true, force:true});
+      for (const error of cleanupErrors) {
+        t.diagnostic(`Signal fixture cleanup (${signal}): ${error.stack || error.message || String(error)}`);
+      }
+      if (!bodyFailed && cleanupErrors.length) {
+        throw new AggregateError(cleanupErrors, "Signal fixture cleanup failed");
+      }
     }
   }
 });

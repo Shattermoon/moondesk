@@ -68,7 +68,7 @@ moondesk browser evaluate_script "() => ({title: document.title, href: location.
 
 Use `moondesk browser <command> --help` when a command's positional arguments or flags are unclear.
 
-Shift uppercases ASCII letters in key chords (`Shift+a` types `A`). Other printable characters are sent literally; pass the desired Unicode character or symbol directly.
+Shift uppercases ASCII letters in key chords (`Shift+a` types `A`). Other printable characters are sent literally. For a literal `+`, use `moondesk browser type_text --text=+`, since `+` separates the components of a key chord.
 
 ## Scripted flows
 

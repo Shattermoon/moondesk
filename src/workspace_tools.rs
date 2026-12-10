@@ -662,9 +662,14 @@ struct SearchProgramOutput {
 
 fn run_search_program(
     command: ProcessCommand,
-    deadline: std::time::Duration,
+    deadline: std::time::Instant,
     mut on_line: impl FnMut(String, bool, bool) -> Result<bool, SearchBackendError> + Send,
 ) -> Result<SearchProgramOutput, SearchBackendError> {
+    if std::time::Instant::now() >= deadline {
+        return Err(SearchBackendError::Failed(
+            "Search process timed out".into(),
+        ));
+    }
     // The public search API is synchronous. A scoped worker keeps its borrowed
     // streaming callback valid without nesting a runtime on an async caller.
     std::thread::scope(|scope| {
@@ -675,6 +680,11 @@ fn run_search_program(
                     .build()
                     .map_err(|error| SearchBackendError::Failed(error.to_string()))?;
                 runtime.block_on(async {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(SearchBackendError::Failed(
+                            "Search process timed out".into(),
+                        ));
+                    }
                     let mut child = crate::process_runner::spawn_owned_program(
                         tokio::process::Command::from(command),
                     )
@@ -685,6 +695,14 @@ fn run_search_program(
                             SearchBackendError::Failed(error.to_string())
                         }
                     })?;
+                    if std::time::Instant::now() >= deadline {
+                        crate::process_runner::terminate_owned_program(&mut child)
+                            .await
+                            .map_err(|error| SearchBackendError::Failed(error.to_string()))?;
+                        return Err(SearchBackendError::Failed(
+                            "Search process timed out".into(),
+                        ));
+                    }
                     drop(child.take_stdin());
                     let stdout = child.take_stdout().ok_or_else(|| {
                         SearchBackendError::Failed("Search stdout unavailable".into())
@@ -692,44 +710,46 @@ fn run_search_program(
                     let stderr = child.take_stderr().ok_or_else(|| {
                         SearchBackendError::Failed("Search stderr unavailable".into())
                     })?;
-                    let result = tokio::time::timeout(deadline, async {
-                        let consume_stdout = async {
-                            let mut reader = tokio::io::BufReader::new(stdout);
-                            while let Some((line, binary, truncated)) =
-                                read_bounded_search_line_async(&mut reader)
-                                    .await
-                                    .map_err(SearchBackendError::Failed)?
-                            {
-                                if !on_line(line, binary, truncated)? {
-                                    child.terminate_tree().await;
-                                    break;
+                    let result =
+                        tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), async {
+                            let consume_stdout = async {
+                                let mut reader = tokio::io::BufReader::new(stdout);
+                                while let Some((line, binary, truncated)) =
+                                    read_bounded_search_line_async(&mut reader)
+                                        .await
+                                        .map_err(SearchBackendError::Failed)?
+                                {
+                                    if !on_line(line, binary, truncated)? {
+                                        child.terminate_tree().await;
+                                        break;
+                                    }
                                 }
-                            }
-                            child
-                                .wait()
+                                child
+                                    .wait()
+                                    .await
+                                    .map_err(|error| SearchBackendError::Failed(error.to_string()))
+                            };
+                            let consume_stderr = async {
+                                crate::process_runner::read_program_output(
+                                    stderr,
+                                    crate::process_runner::ProgramOutputLimit::Truncate(
+                                        MAX_SEARCH_RESPONSE_BYTES,
+                                    ),
+                                )
                                 .await
+                                .map(|(bytes, _)| bytes)
                                 .map_err(|error| SearchBackendError::Failed(error.to_string()))
-                        };
-                        let consume_stderr = async {
-                            crate::process_runner::read_program_output(
-                                stderr,
-                                crate::process_runner::ProgramOutputLimit::Truncate(
-                                    MAX_SEARCH_RESPONSE_BYTES,
-                                ),
-                            )
-                            .await
-                            .map(|(bytes, _)| bytes)
-                            .map_err(|error| SearchBackendError::Failed(error.to_string()))
-                        };
-                        let (status, stderr) = tokio::try_join!(consume_stdout, consume_stderr)?;
-                        Ok(SearchProgramOutput { status, stderr })
-                    })
-                    .await
-                    .unwrap_or_else(|_| {
-                        Err(SearchBackendError::Failed(
-                            "Search process timed out".into(),
-                        ))
-                    });
+                            };
+                            let (status, stderr) =
+                                tokio::try_join!(consume_stdout, consume_stderr)?;
+                            Ok(SearchProgramOutput { status, stderr })
+                        })
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(SearchBackendError::Failed(
+                                "Search process timed out".into(),
+                            ))
+                        });
                     if result.is_err() {
                         crate::process_runner::terminate_owned_program(&mut child)
                             .await
@@ -863,7 +883,7 @@ fn search_text_rg(
     let mut oversized_record_seen = false;
     let output = run_search_program(
         command,
-        SEARCH_PROGRAM_TIMEOUT,
+        std::time::Instant::now() + SEARCH_PROGRAM_TIMEOUT,
         |line, _, scan_truncated| {
             if scan_truncated {
                 oversized_record_seen = true;
@@ -973,12 +993,8 @@ fn search_text_grep(
         command.arg("--").arg(options.pattern).arg(file);
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
 
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            return Err(SearchBackendError::Failed("grep search timed out".into()));
-        }
         let mut file_matches = 0_usize;
-        let output = run_search_program(command, remaining, |line, _, scan_truncated| {
+        let output = run_search_program(command, deadline, |line, _, scan_truncated| {
             bounded_long_line_seen |= scan_truncated;
             if line == "--" {
                 return Ok(true);
@@ -1416,23 +1432,141 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
+struct MoveStagingDirectory {
+    path: PathBuf,
+    preserve: bool,
+}
+
+impl MoveStagingDirectory {
+    fn create(destination: &Path) -> Result<Self, String> {
+        let parent = destination
+            .parent()
+            .ok_or_else(|| "Destination has no parent directory".to_string())?;
+        for _ in 0..8 {
+            let path = parent.join(format!(".moondesk-move-{}", uuid::Uuid::new_v4()));
+            match fs::create_dir(&path) {
+                Ok(()) => {
+                    return Ok(Self {
+                        path,
+                        preserve: false,
+                    });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        Err("Could not create a unique move staging directory".into())
+    }
+}
+
+impl Drop for MoveStagingDirectory {
+    fn drop(&mut self) {
+        if !self.preserve {
+            // Only this exclusively created staging directory belongs to this
+            // attempt. The destination may belong to a concurrent operation.
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+fn move_entry_exists(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn publish_staged_move(
+    staging: &mut MoveStagingDirectory,
+    candidate: &Path,
+    destination: &Path,
+    overwrite: bool,
+) -> Result<(), String> {
+    if !move_entry_exists(destination)? {
+        return fs::rename(candidate, destination).map_err(|error| error.to_string());
+    }
+    if !overwrite {
+        return Err(format!(
+            "Destination already exists: {}",
+            destination.display()
+        ));
+    }
+
+    // Keep the previous destination recoverable until the replacement has
+    // actually been published, including Windows directory-overwrite failures.
+    let backup = staging.path.join("previous");
+    fs::rename(destination, &backup).map_err(|error| error.to_string())?;
+    if let Err(error) = fs::rename(candidate, destination) {
+        let rollback = match move_entry_exists(destination) {
+            Ok(false) => fs::rename(&backup, destination).map_err(|error| error.to_string()),
+            Ok(true) => Err("another path appeared at the destination".to_string()),
+            Err(error) => Err(error),
+        };
+        if let Err(rollback_error) = rollback {
+            staging.preserve = true;
+            return Err(format!(
+                "Move publication failed: {error}; could not restore the previous destination: {rollback_error}. The previous destination is preserved at {}",
+                backup.display()
+            ));
+        }
+        return Err(error.to_string());
+    }
+    Ok(())
+}
+
+fn move_across_filesystems_with_copy(
+    src: &Path,
+    dst: &Path,
+    overwrite: bool,
+    copy: impl FnOnce(&Path, &Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let source_is_directory = fs::symlink_metadata(src)
+        .map_err(|error| error.to_string())?
+        .file_type()
+        .is_dir();
+    let mut staging = MoveStagingDirectory::create(dst)?;
+    let candidate = staging.path.join("entry");
+
+    // A failed copy can only leave data inside our private staging directory;
+    // the source and any existing/concurrently created destination stay intact.
+    copy(src, &candidate)?;
+    publish_staged_move(&mut staging, &candidate, dst, overwrite)?;
+    if source_is_directory {
+        fs::remove_dir_all(src).map_err(|error| error.to_string())?;
+    } else {
+        fs::remove_file(src).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
 fn move_with_rename(
     src: &Path,
     dst: &Path,
+    overwrite: bool,
     rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<(), String> {
+    if !overwrite && move_entry_exists(dst)? {
+        return Err(format!("Destination already exists: {}", dst.display()));
+    }
     match rename(src, dst) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
-            let meta = fs::symlink_metadata(src).map_err(|error| error.to_string())?;
-            if meta.file_type().is_dir() {
-                copy_dir_recursive(src, dst)?;
-                fs::remove_dir_all(src).map_err(|error| error.to_string())?;
-            } else {
-                copy_file(src, dst)?;
-                fs::remove_file(src).map_err(|error| error.to_string())?;
-            }
-            Ok(())
+            move_across_filesystems_with_copy(src, dst, overwrite, |src, dst| {
+                if fs::symlink_metadata(src)
+                    .map_err(|error| error.to_string())?
+                    .file_type()
+                    .is_dir()
+                {
+                    copy_dir_recursive(src, dst)
+                } else {
+                    copy_file(src, dst)
+                }
+            })
+        }
+        Err(_) if overwrite && move_entry_exists(dst)? => {
+            let mut staging = MoveStagingDirectory::create(dst)?;
+            publish_staged_move(&mut staging, src, dst, true)
         }
         Err(error) => Err(error.to_string()),
     }
@@ -1477,22 +1611,14 @@ pub fn move_path(
         }
     }
 
-    if dst.exists() {
-        if !overwrite {
-            return Err(format!(
-                "Destination already exists: {} (set overwrite=true)",
-                dst.display()
-            ));
-        }
-        let meta = fs::symlink_metadata(&dst).map_err(|e| e.to_string())?;
-        if meta.file_type().is_dir() {
-            fs::remove_dir_all(&dst).map_err(|e| e.to_string())?;
-        } else {
-            fs::remove_file(&dst).map_err(|e| e.to_string())?;
-        }
+    if move_entry_exists(&dst)? && !overwrite {
+        return Err(format!(
+            "Destination already exists: {} (set overwrite=true)",
+            dst.display()
+        ));
     }
 
-    move_with_rename(&src, &dst, |from, to| fs::rename(from, to))?;
+    move_with_rename(&src, &dst, overwrite, |from, to| fs::rename(from, to))?;
 
     Ok(format!(
         "moved {} -> {}",
@@ -1593,7 +1719,7 @@ mod tests {
         let mut lines = Vec::new();
         let output = run_search_program(
             synthetic_search_command(script),
-            std::time::Duration::from_secs(10),
+            std::time::Instant::now() + std::time::Duration::from_secs(10),
             |line, _, _| {
                 lines.push(line);
                 Ok(true)
@@ -1615,7 +1741,7 @@ mod tests {
         let started = std::time::Instant::now();
         let output = run_search_program(
             synthetic_search_command(script),
-            std::time::Duration::from_secs(10),
+            std::time::Instant::now() + std::time::Duration::from_secs(10),
             |line, _, _| {
                 lines.push(line);
                 Ok(false)
@@ -1630,17 +1756,59 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn search_stream_deadline_covers_inherited_pipes() {
+        let fixture = crate::process_test_support::DescendantFixture::new("search-inherited");
+        let command = fixture.command(true);
         let started = std::time::Instant::now();
-        let error = run_search_program(
-            synthetic_search_command("sleep 30 & exit 0"),
-            std::time::Duration::from_millis(100),
-            |_, _, _| Ok(true),
+        let deadline = started + std::time::Duration::from_secs(4);
+        let operation =
+            std::thread::spawn(move || run_search_program(command, deadline, |_, _, _| Ok(true)));
+        let witness = fixture.wait_ready();
+        let error = operation.join().expect("search worker").unwrap_err();
+        assert!(
+            matches!(error, SearchBackendError::Failed(message) if message.contains("timed out"))
+        );
+        fixture.assert_stopped(witness);
+        assert!(started.elapsed() < std::time::Duration::from_secs(8));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn search_stream_cutoff_reaps_a_distinct_live_descendant() {
+        let fixture = crate::process_test_support::DescendantFixture::new("search-cutoff");
+        let started = std::time::Instant::now();
+        let mut witness = None;
+        let output = run_search_program(
+            fixture.command(false),
+            started + std::time::Duration::from_secs(5),
+            |line, _, _| {
+                assert_eq!(line, "ready");
+                witness = Some(fixture.wait_ready());
+                Ok(false)
+            },
         )
+        .unwrap();
+        assert!(!output.status.success());
+        fixture.assert_stopped(witness.expect("cutoff must observe a live descendant"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn expired_search_deadline_does_not_launch_a_program() {
+        let marker = test_workspace("expired-search-marker");
+        #[cfg(windows)]
+        let script = "[System.IO.File]::WriteAllText($env:MOON_SEARCH_START_MARKER, 'started')";
+        #[cfg(not(windows))]
+        let script = "printf started > \"$MOON_SEARCH_START_MARKER\"";
+        let mut command = synthetic_search_command(script);
+        command.env("MOON_SEARCH_START_MARKER", &marker);
+        let error = run_search_program(command, std::time::Instant::now(), |_, _, _| {
+            panic!("expired search must not invoke its callback");
+        })
         .unwrap_err();
         assert!(
             matches!(error, SearchBackendError::Failed(message) if message.contains("timed out"))
         );
-        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        assert!(!marker.exists(), "expired work must not start a subprocess");
     }
 
     #[test]
@@ -1671,9 +1839,12 @@ mod tests {
         #[cfg(not(any(windows, unix)))]
         let native_error = 18;
         for (source, destination) in [("source-file", "dest-file"), ("source-dir", "dest-dir")] {
-            move_with_rename(&root.join(source), &root.join(destination), |_, _| {
-                Err(std::io::Error::from_raw_os_error(native_error))
-            })
+            move_with_rename(
+                &root.join(source),
+                &root.join(destination),
+                false,
+                |_, _| Err(std::io::Error::from_raw_os_error(native_error)),
+            )
             .unwrap();
             assert!(!root.join(source).exists());
         }
@@ -1682,6 +1853,81 @@ mod tests {
             fs::read(root.join("dest-dir/nested")).unwrap(),
             b"directory payload"
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_cross_volume_copy_preserves_source_destination_and_allows_retry() {
+        let root = test_workspace("cross-volume-copy-failure");
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("source");
+        let destination = root.join("destination");
+        fs::write(&source, b"complete source").unwrap();
+        fs::write(&destination, b"previous destination").unwrap();
+
+        let error =
+            move_across_filesystems_with_copy(&source, &destination, true, |_, candidate| {
+                fs::write(candidate, b"partial").unwrap();
+                Err("synthetic copy failed".into())
+            })
+            .unwrap_err();
+        assert!(error.contains("synthetic copy failed"));
+        assert_eq!(fs::read(&source).unwrap(), b"complete source");
+        assert_eq!(fs::read(&destination).unwrap(), b"previous destination");
+        assert_eq!(
+            fs::read_dir(&root).unwrap().count(),
+            2,
+            "failed staging data must be removed"
+        );
+
+        move_across_filesystems_with_copy(&source, &destination, true, |source, candidate| {
+            fs::copy(source, candidate)
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        })
+        .unwrap();
+        assert!(!source.exists());
+        assert_eq!(fs::read(&destination).unwrap(), b"complete source");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_cross_volume_copy_preserves_a_concurrently_created_destination() {
+        let root = test_workspace("cross-volume-concurrent-destination");
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("source");
+        let destination = root.join("destination");
+        fs::write(&source, b"complete source").unwrap();
+        move_across_filesystems_with_copy(&source, &destination, false, |_, candidate| {
+            fs::write(candidate, b"partial").unwrap();
+            fs::write(&destination, b"concurrent destination").unwrap();
+            Err("synthetic copy failed".into())
+        })
+        .unwrap_err();
+        assert_eq!(fs::read(&source).unwrap(), b"complete source");
+        assert_eq!(fs::read(&destination).unwrap(), b"concurrent destination");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_move_publication_restores_previous_destination() {
+        let root = test_workspace("move-publication-rollback");
+        fs::create_dir_all(&root).unwrap();
+        let destination = root.join("destination");
+        fs::write(&destination, b"previous destination").unwrap();
+        let staging_path;
+        {
+            let mut staging = MoveStagingDirectory::create(&destination).unwrap();
+            staging_path = staging.path.clone();
+            let absent_candidate = staging.path.join("absent");
+            assert!(
+                publish_staged_move(&mut staging, &absent_candidate, &destination, true).is_err()
+            );
+            assert_eq!(fs::read(&destination).unwrap(), b"previous destination");
+        }
+        assert!(!staging_path.exists());
         fs::remove_dir_all(root).unwrap();
     }
 

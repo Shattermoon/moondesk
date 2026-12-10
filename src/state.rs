@@ -996,6 +996,7 @@ pub struct AppState {
     pub workspaces: Vec<WorkspaceConfig>,
     pub workspace_runtimes: HashMap<WorkspaceId, Arc<WorkspaceRuntime>>,
     connection_progress: HashMap<WorkspaceId, WorkspaceConnectionProgress>,
+    connection_generations: HashMap<WorkspaceId, uuid::Uuid>,
     workspace_mutation_lock: Arc<Mutex<()>>,
     pub ngrok_domain: Option<String>,
     ngrok_authtoken: Option<String>,
@@ -1646,6 +1647,7 @@ impl AppState {
             workspaces: config.workspaces,
             workspace_runtimes,
             connection_progress: HashMap::new(),
+            connection_generations: HashMap::new(),
             workspace_mutation_lock: Arc::new(Mutex::new(())),
             ngrok_domain: config.ngrok_domain.clone(),
             ngrok_authtoken,
@@ -1772,6 +1774,32 @@ impl AppState {
         self.connection_progress.get(workspace_id) == Some(&WorkspaceConnectionProgress::Ready)
     }
 
+    /// Admission tokens prevent requests from an old URL/tunnel generation
+    /// from recreating readiness after a reset. A new token is allocated lazily.
+    pub fn workspace_connection_generation(
+        &mut self,
+        workspace_id: &WorkspaceId,
+    ) -> Option<uuid::Uuid> {
+        if !self.workspace_runtimes.contains_key(workspace_id) {
+            return None;
+        }
+        Some(
+            *self
+                .connection_generations
+                .entry(workspace_id.clone())
+                .or_insert_with(uuid::Uuid::new_v4),
+        )
+    }
+
+    pub fn workspace_connection_is_current(
+        &self,
+        workspace_id: &WorkspaceId,
+        generation: uuid::Uuid,
+    ) -> bool {
+        self.workspace_runtimes.contains_key(workspace_id)
+            && self.connection_generations.get(workspace_id) == Some(&generation)
+    }
+
     fn dismiss_workspace_bootstrap(&mut self, workspace_id: &WorkspaceId) {
         for flow in &mut self.flows {
             if &flow.workspace_id == workspace_id {
@@ -1822,6 +1850,7 @@ impl AppState {
     }
 
     fn reset_workspace_connection_progress(&mut self, workspace_id: &WorkspaceId) {
+        self.connection_generations.remove(workspace_id);
         self.connection_progress.remove(workspace_id);
         let flow_ids = self
             .flows
@@ -1835,6 +1864,7 @@ impl AppState {
     }
 
     pub fn clear_remote_connection_state(&mut self) {
+        self.connection_generations.clear();
         self.connection_progress.clear();
         self.flow_bootstrap_progress.clear();
         let flow_ids = self
@@ -1852,6 +1882,7 @@ impl AppState {
     }
 
     fn purge_workspace_observability(&mut self, workspace_id: &WorkspaceId) {
+        self.connection_generations.remove(workspace_id);
         self.connection_progress.remove(workspace_id);
         self.logs
             .retain(|entry| entry.workspace_id.as_ref() != Some(workspace_id));
@@ -2363,8 +2394,45 @@ impl AppState {
     }
 }
 
+async fn owned_config_operation<T, F, Fut>(
+    state: &SharedState,
+    operation: F,
+) -> Result<T, tokio::task::JoinError>
+where
+    T: Send + 'static,
+    F: FnOnce(SharedState) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = T> + Send + 'static,
+{
+    let mutation_lock = { state.lock().await.workspace_mutation_lock.clone() };
+    // Acquire ownership before spawning: a final flush cannot overtake a
+    // cancelled caller whose transaction has already started.
+    let guard = mutation_lock.lock_owned().await;
+    let state = state.clone();
+    tokio::spawn(async move {
+        let _guard = guard;
+        operation(state).await
+    })
+    .await
+}
+
 async fn persist_workspace_registry(config: AppConfig, path: PathBuf) -> Result<(), String> {
-    match tokio::task::spawn_blocking(move || config.save_to_path(&path)).await {
+    persist_workspace_registry_with_commit_hook(config, path, || {}).await
+}
+
+async fn persist_workspace_registry_with_commit_hook<F>(
+    config: AppConfig,
+    path: PathBuf,
+    before_commit: F,
+) -> Result<(), String>
+where
+    F: FnOnce() + Send + 'static,
+{
+    match tokio::task::spawn_blocking(move || {
+        before_commit();
+        config.save_to_path(&path)
+    })
+    .await
+    {
         Ok(result) => {
             result.map_err(|error| format!("failed to persist workspace registry: {error}"))
         }
@@ -2429,8 +2497,20 @@ pub async fn add_workspace(
     name: String,
     root: PathBuf,
 ) -> Result<WorkspaceConfig, AddWorkspaceError> {
-    let mutation_lock = { state.lock().await.workspace_mutation_lock.clone() };
-    let _mutation_guard = mutation_lock.lock().await;
+    owned_config_operation(state, move |state| async move {
+        add_workspace_owned(&state, name, root).await
+    })
+    .await
+    .map_err(|error| {
+        AddWorkspaceError::Persistence(format!("workspace mutation task failed: {error}"))
+    })?
+}
+
+async fn add_workspace_owned(
+    state: &SharedState,
+    name: String,
+    root: PathBuf,
+) -> Result<WorkspaceConfig, AddWorkspaceError> {
     let (slug, mut proposed) = {
         let app = state.lock().await;
         (
@@ -2471,8 +2551,19 @@ pub async fn rename_workspace(
     workspace_id: &WorkspaceId,
     name: String,
 ) -> Result<(), String> {
-    let mutation_lock = { state.lock().await.workspace_mutation_lock.clone() };
-    let _mutation_guard = mutation_lock.lock().await;
+    let workspace_id = workspace_id.clone();
+    owned_config_operation(state, move |state| async move {
+        rename_workspace_owned(&state, &workspace_id, name).await
+    })
+    .await
+    .map_err(|error| format!("workspace mutation task failed: {error}"))?
+}
+
+async fn rename_workspace_owned(
+    state: &SharedState,
+    workspace_id: &WorkspaceId,
+    name: String,
+) -> Result<(), String> {
     let normalized = workspaces::normalize_workspace_name(&name)?;
     let mut proposed = { state.lock().await.workspaces.clone() };
     let workspace = proposed
@@ -2499,8 +2590,33 @@ pub async fn rotate_workspace_secret(
     state: &SharedState,
     workspace_id: &WorkspaceId,
 ) -> Result<String, String> {
-    let mutation_lock = { state.lock().await.workspace_mutation_lock.clone() };
-    let _mutation_guard = mutation_lock.lock().await;
+    rotate_workspace_secret_with_commit_hook(state, workspace_id, || {}).await
+}
+
+async fn rotate_workspace_secret_with_commit_hook<F>(
+    state: &SharedState,
+    workspace_id: &WorkspaceId,
+    before_commit: F,
+) -> Result<String, String>
+where
+    F: FnOnce() + Send + 'static,
+{
+    let workspace_id = workspace_id.clone();
+    owned_config_operation(state, move |state| async move {
+        rotate_workspace_secret_owned(&state, &workspace_id, before_commit).await
+    })
+    .await
+    .map_err(|error| format!("workspace rotation task failed: {error}"))?
+}
+
+async fn rotate_workspace_secret_owned<F>(
+    state: &SharedState,
+    workspace_id: &WorkspaceId,
+    before_commit: F,
+) -> Result<String, String>
+where
+    F: FnOnce() + Send + 'static,
+{
     let (slug, mut proposed) = {
         let app = state.lock().await;
         (
@@ -2519,10 +2635,14 @@ pub async fn rotate_workspace_secret(
         app.workspace_registry_snapshot(proposed.clone())
     };
 
-    persist_workspace_registry(config, path).await?;
+    persist_workspace_registry_with_commit_hook(config, path, before_commit).await?;
 
     let mut app = state.lock().await;
     app.workspaces = proposed;
+    app.apply_server_ui_event(ServerUiEvent::SetRemoteConnected {
+        workspace_id: workspace_id.clone(),
+        connected: false,
+    });
     app.sync_primary_workspace_compatibility_fields();
     app.config_dirty = true;
     Ok(slug)
@@ -2532,8 +2652,18 @@ pub async fn remove_workspace(
     state: &SharedState,
     workspace_id: &WorkspaceId,
 ) -> Result<(), String> {
-    let mutation_lock = { state.lock().await.workspace_mutation_lock.clone() };
-    let _mutation_guard = mutation_lock.lock().await;
+    let workspace_id = workspace_id.clone();
+    owned_config_operation(state, move |state| async move {
+        remove_workspace_owned(&state, &workspace_id).await
+    })
+    .await
+    .map_err(|error| format!("workspace removal task failed: {error}"))?
+}
+
+async fn remove_workspace_owned(
+    state: &SharedState,
+    workspace_id: &WorkspaceId,
+) -> Result<(), String> {
     let (runtime, command_jobs, worker_broker, managed_chat_broker, proposed) = {
         let app = state.lock().await;
         if app.workspaces.len() <= 1 {
@@ -2719,11 +2849,24 @@ async fn flush_config_with_commit_hook<F>(
 where
     F: FnOnce() + Send + 'static,
 {
+    owned_config_operation(state, move |state| async move {
+        flush_config_owned(&state, force, before_commit).await
+    })
+    .await
+    .map_err(|error| std::io::Error::other(format!("config operation task failed: {error}")))?
+}
+
+async fn flush_config_owned<F>(
+    state: &SharedState,
+    force: bool,
+    before_commit: F,
+) -> std::io::Result<bool>
+where
+    F: FnOnce() + Send + 'static,
+{
     // Serialize generic settings/usage flushes with workspace registry mutations.
     // Otherwise an older snapshot could finish after a secret/root update and
     // overwrite the newly persisted workspace registry.
-    let mutation_lock = { state.lock().await.workspace_mutation_lock.clone() };
-    let _mutation_guard = mutation_lock.lock().await;
     let config_missing = if force {
         false
     } else {
@@ -3173,6 +3316,134 @@ mod tests {
 
         let _ = std::fs::remove_file(config_path);
         let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    fn controlled_config_commit() -> (
+        impl FnOnce() + Send + 'static,
+        tokio::sync::oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let hook = move || {
+            let _ = started_tx.send(());
+            release_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("release controlled writer");
+        };
+        (hook, started_rx, release_tx)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_rotation_finishes_publication_before_final_flush() {
+        let (app, workspace, config_path) = test_app("cancelled-rotation");
+        let workspace_id = app.workspaces[0].id.clone();
+        let old_slug = app.workspaces[0].mcp_slug.clone();
+        let state = Arc::new(Mutex::new(app));
+        let (hook, started, release) = controlled_config_commit();
+        let task_state = state.clone();
+        let rotation = tokio::spawn(async move {
+            rotate_workspace_secret_with_commit_hook(&task_state, &workspace_id, hook).await
+        });
+        tokio::time::timeout(Duration::from_secs(5), started)
+            .await
+            .unwrap()
+            .unwrap();
+        rotation.abort();
+        assert!(rotation.await.unwrap_err().is_cancelled());
+        let final_state = state.clone();
+        let mut final_flush = tokio::spawn(async move { flush_config(&final_state, false).await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut final_flush)
+                .await
+                .is_err()
+        );
+        release.send(()).unwrap();
+        assert!(final_flush.await.unwrap().unwrap());
+        let slug = state.lock().await.workspaces[0].mcp_slug.clone();
+        assert_ne!(slug, old_slug);
+        assert_eq!(
+            AppConfig::load_from_path(&config_path).unwrap().workspaces[0].mcp_slug,
+            slug
+        );
+        let _ = fs::remove_file(config_path);
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_flush_cannot_overwrite_the_newer_final_snapshot() {
+        let (mut app, workspace, config_path) = test_app("cancelled-config-flush");
+        app.theme = "paper".into();
+        app.mark_config_dirty();
+        let state = Arc::new(Mutex::new(app));
+        let (hook, started, release) = controlled_config_commit();
+        let task_state = state.clone();
+        let flush =
+            tokio::spawn(
+                async move { flush_config_with_commit_hook(&task_state, false, hook).await },
+            );
+        tokio::time::timeout(Duration::from_secs(5), started)
+            .await
+            .unwrap()
+            .unwrap();
+        flush.abort();
+        assert!(flush.await.unwrap_err().is_cancelled());
+        {
+            let mut app = state.lock().await;
+            app.theme = "neon".into();
+            app.mark_config_dirty();
+        }
+        let final_state = state.clone();
+        let mut final_flush = tokio::spawn(async move { flush_config(&final_state, false).await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut final_flush)
+                .await
+                .is_err()
+        );
+        release.send(()).unwrap();
+        assert!(final_flush.await.unwrap().unwrap());
+        assert_eq!(
+            AppConfig::load_from_path(&config_path).unwrap().theme,
+            "neon"
+        );
+        assert!(!state.lock().await.config_dirty);
+        let _ = fs::remove_file(config_path);
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_failed_flush_restores_dirty_state_for_retry() {
+        let (mut app, workspace, config_path) = test_app("cancelled-config-write-failure");
+        app.theme = "paper".into();
+        app.mark_config_dirty();
+        let state = Arc::new(Mutex::new(app));
+        let (hook, started, release) = controlled_config_commit();
+        let task_state = state.clone();
+        let flush = tokio::spawn(async move {
+            flush_config_with_commit_hook(&task_state, false, move || {
+                hook();
+                panic!("controlled blocking writer failure");
+            })
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), started)
+            .await
+            .unwrap()
+            .unwrap();
+        flush.abort();
+        assert!(flush.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
+        let mutation_lock = { state.lock().await.workspace_mutation_lock.clone() };
+        let guard = mutation_lock.lock().await;
+        assert!(state.lock().await.config_dirty);
+        drop(guard);
+        assert!(flush_config(&state, false).await.unwrap());
+        assert_eq!(
+            AppConfig::load_from_path(&config_path).unwrap().theme,
+            "paper"
+        );
+        let _ = fs::remove_file(config_path);
+        let _ = fs::remove_dir_all(workspace);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4108,6 +4379,10 @@ toolMode = "multiTools"
             });
             assert!(!app.flows[0].bootstrap_status_active);
             complete_mcp_request(&mut app, &id, "initialize", true);
+            assert!(
+                app.workspace_connection_ready(&id),
+                "repeated initialize must preserve READY before the notification"
+            );
             complete_mcp_request(&mut app, &id, "notifications/initialized", true);
             assert!(app.workspace_connection_ready(&id));
             assert!(!app.flows[0].bootstrap_status_active);

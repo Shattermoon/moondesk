@@ -1024,7 +1024,7 @@ fn push_browser_facade_tools(tools: &mut Vec<Value>, read_only: bool) {
                 "file_path": { "type": "string" },
                 "dialog_action": { "type": "string", "enum": ["accept", "dismiss"], "description": "dialog only: accept or dismiss the active JavaScript dialog." },
                 "prompt_text": { "type": "string", "description": "dialog only: optional prompt response text used when accepting a prompt dialog." },
-                "include_snapshot": { "type": "boolean" },
+                "include_snapshot": { "type": "boolean", "description": "Include an accessibility snapshot after click, fill, fill_form, hover, drag, or upload only (default false). Unsupported for other actions." },
                 "dbl_click": { "type": "boolean" },
                 "verbose": { "type": "boolean" },
                 "timeout_ms": { "type": "integer", "minimum": 1, "maximum": MAX_BROWSER_TIMEOUT_MS, "description": "Maximum browser operation runtime in milliseconds. Omit it to use MoonDesk's default timeout." }
@@ -1044,7 +1044,7 @@ fn push_browser_facade_tools(tools: &mut Vec<Value>, read_only: bool) {
                 "x": { "type": "number" },
                 "y": { "type": "number" },
                 "dbl_click": { "type": "boolean" },
-                "include_snapshot": { "type": "boolean" },
+                "include_snapshot": { "type": "boolean", "description": "Include an accessibility snapshot after click or keypress only (default false). Unsupported for screenshot, type, and scroll." },
                 "text": { "type": "string", "maxLength": MAX_BROWSER_ARG_BYTES },
                 "submit_key": { "type": "string" },
                 "key": { "type": "string" },
@@ -1078,6 +1078,30 @@ fn push_browser_facade_tools(tools: &mut Vec<Value>, read_only: bool) {
         },
         "annotations": { "readOnlyHint": read_only, "openWorldHint": true, "destructiveHint": !read_only }
     }));
+
+    if read_only {
+        for (name, allowed) in [
+            ("browser_tabs", &["action", "timeout_ms"][..]),
+            (
+                "browser_dom",
+                &["action", "text", "verbose", "timeout_ms"][..],
+            ),
+            (
+                "browser_cua",
+                &["action", "full_page", "quality", "timeout_ms"][..],
+            ),
+            ("browser_viewport", &["action", "timeout_ms"][..]),
+        ] {
+            if let Some(properties) = tools
+                .iter_mut()
+                .find(|tool| tool["name"] == name)
+                .and_then(|tool| tool.pointer_mut("/inputSchema/properties"))
+                .and_then(Value::as_object_mut)
+            {
+                properties.retain(|key, _| allowed.contains(&key.as_str()));
+            }
+        }
+    }
 }
 
 async fn handle_tools_list(
@@ -3838,7 +3862,14 @@ where
     let mut output = String::new();
     let mut previous_stream: Option<&str> = None;
     for (stream, text) in events {
+        if text.is_empty() {
+            continue;
+        }
         if previous_stream != Some(stream) {
+            // Reads can split a line; only separate labels when the stream changes.
+            if !output.is_empty() && !output.ends_with('\n') {
+                output.push('\n');
+            }
             match (previous_stream, stream) {
                 (_, "stderr") => output.push_str("[stderr]\n"),
                 (Some("stderr"), _) => output.push_str("[stdout]\n"),
@@ -3847,9 +3878,6 @@ where
             previous_stream = Some(stream);
         }
         output.push_str(text);
-        if !text.ends_with('\n') {
-            output.push('\n');
-        }
     }
     output
 }
@@ -5251,7 +5279,12 @@ fn browser_facade_argument_keys(
         return Err(format!("{tool_name} arguments must be an object"));
     };
     if let Some(key) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
-        return Err(format!("{tool_name} contains unknown argument '{key}'"));
+        return Err(match arguments.get("action").and_then(Value::as_str) {
+            Some(action) => {
+                format!("{tool_name} argument '{key}' is unsupported for action '{action}'")
+            }
+            None => format!("{tool_name} contains unknown argument '{key}'"),
+        });
     }
     Ok(())
 }
@@ -5681,11 +5714,15 @@ async fn handle_browser_dom(
     if action == "fill_form" {
         if let Err(error) = browser_facade_argument_keys(
             &arguments,
-            &["action", "elements", "include_snapshot"],
+            &["action", "elements", "include_snapshot", "timeout_ms"],
             "browser_dom",
         ) {
             return tool_error_response(req, error);
         }
+        let timeout_ms = match browser_facade_timeout_ms(&arguments) {
+            Ok(timeout) => timeout,
+            Err(error) => return tool_error_response(req, error),
+        };
         let proxy = browser_facade_proxy_request(
             req,
             "fill_form",
@@ -5694,12 +5731,13 @@ async fn handle_browser_dom(
                 "includeSnapshot": arguments.get("include_snapshot").cloned().unwrap_or(Value::Bool(false)),
             }),
         );
-        return handle_connector_fill_form(
+        return handle_connector_fill_form_with_timeout(
             &proxy,
             browser_session,
             workspace_root,
             tool_mode,
             browser_runtime,
+            std::time::Duration::from_millis(timeout_ms),
         )
         .await;
     }
@@ -5989,11 +6027,15 @@ async fn handle_browser_cua(
     if action == "screenshot" {
         if let Err(error) = browser_facade_argument_keys(
             &arguments,
-            &["action", "full_page", "quality"],
+            &["action", "full_page", "quality", "timeout_ms"],
             "browser_cua",
         ) {
             return tool_error_response(req, error);
         }
+        let timeout_ms = match browser_facade_timeout_ms(&arguments) {
+            Ok(timeout) => timeout,
+            Err(error) => return tool_error_response(req, error),
+        };
         let mut screenshot_arguments = Map::new();
         if let Some(value) = arguments.get("full_page") {
             screenshot_arguments.insert("full_page".to_string(), value.clone());
@@ -6003,7 +6045,14 @@ async fn handle_browser_cua(
         }
         let proxy =
             browser_facade_proxy_request(req, "view_page", Value::Object(screenshot_arguments));
-        return handle_view_page(&proxy, browser_session, workspace_root, browser_runtime).await;
+        return handle_view_page_with_timeout(
+            &proxy,
+            browser_session,
+            workspace_root,
+            browser_runtime,
+            std::time::Duration::from_millis(timeout_ms),
+        )
+        .await;
     }
 
     let timeout_ms = match browser_facade_timeout_ms(&arguments) {
@@ -6379,6 +6428,25 @@ async fn handle_connector_fill_form(
     tool_mode: ToolMode,
     browser_runtime: &Option<Arc<BrowserRuntime>>,
 ) -> JsonRpcResponse {
+    handle_connector_fill_form_with_timeout(
+        req,
+        browser_session,
+        workspace_root,
+        tool_mode,
+        browser_runtime,
+        DEFAULT_BROWSER_COMMAND_TIMEOUT,
+    )
+    .await
+}
+
+async fn handle_connector_fill_form_with_timeout(
+    req: &JsonRpcRequest,
+    browser_session: &BrowserSessionKey,
+    workspace_root: &str,
+    tool_mode: ToolMode,
+    browser_runtime: &Option<Arc<BrowserRuntime>>,
+    timeout: std::time::Duration,
+) -> JsonRpcResponse {
     if tool_mode.read_only() {
         return tool_error_response(
             req,
@@ -6458,7 +6526,7 @@ async fn handle_connector_fill_form(
             workspace_root,
             &parsed,
             include_snapshot,
-            DEFAULT_BROWSER_COMMAND_TIMEOUT,
+            timeout,
         )
         .await
     {
@@ -6870,6 +6938,23 @@ async fn handle_view_page(
     workspace_root: &str,
     browser_runtime: &Option<Arc<BrowserRuntime>>,
 ) -> JsonRpcResponse {
+    handle_view_page_with_timeout(
+        req,
+        browser_session,
+        workspace_root,
+        browser_runtime,
+        DEFAULT_BROWSER_COMMAND_TIMEOUT,
+    )
+    .await
+}
+
+async fn handle_view_page_with_timeout(
+    req: &JsonRpcRequest,
+    browser_session: &BrowserSessionKey,
+    workspace_root: &str,
+    browser_runtime: &Option<Arc<BrowserRuntime>>,
+    timeout: std::time::Duration,
+) -> JsonRpcResponse {
     let Some(runtime) = browser_runtime else {
         return tool_error_response(
             req,
@@ -6924,7 +7009,7 @@ async fn handle_view_page(
             "take_screenshot",
             &cli_args,
             &temp_path,
-            DEFAULT_BROWSER_COMMAND_TIMEOUT,
+            timeout,
         )
         .await
     {
@@ -14324,6 +14409,247 @@ mod tests {
         );
     }
 
+    #[test]
+    fn command_output_events_preserve_contiguous_fragments() {
+        assert_eq!(
+            format_command_output_events([("stdout", "FRAG_"), ("stdout", "MENT\n")]),
+            "FRAG_MENT\n"
+        );
+        assert_eq!(
+            format_command_output_events([("stderr", "FRAG_"), ("stderr", "MENT")]),
+            "[stderr]\nFRAG_MENT"
+        );
+    }
+
+    #[test]
+    fn command_output_events_preserve_crlf_partial_and_empty_events() {
+        assert_eq!(
+            format_command_output_events([
+                ("stdout", ""),
+                ("stdout", "first\r"),
+                ("stdout", "\nsecond"),
+                ("stderr", ""),
+                ("stdout", " 🚀"),
+                ("stdout", ""),
+            ]),
+            "first\r\nsecond 🚀"
+        );
+        assert_eq!(
+            format_command_output_events([("stderr", ""), ("stdout", "")]),
+            ""
+        );
+    }
+
+    #[test]
+    fn command_output_events_keep_stream_labels_at_transitions() {
+        assert_eq!(
+            format_command_output_events([
+                ("stdout", "out"),
+                ("stderr", "err"),
+                ("stderr", "or\r\n"),
+                ("stdout", "done"),
+            ]),
+            "out\n[stderr]\nerror\r\n[stdout]\ndone"
+        );
+        assert_eq!(
+            format_command_output_events([("stderr", "warning\n"), ("stdout", "done\n")]),
+            "[stderr]\nwarning\n[stdout]\ndone\n"
+        );
+    }
+
+    #[test]
+    fn browser_facade_timeout_defaults_and_bounds_are_explicit() {
+        assert_eq!(
+            browser_facade_timeout_ms(&json!({})).expect("default facade timeout"),
+            DEFAULT_BROWSER_COMMAND_TIMEOUT.as_millis() as u64
+        );
+        for timeout in [1, 37, MAX_BROWSER_TIMEOUT_MS] {
+            assert_eq!(
+                browser_facade_timeout_ms(&json!({ "timeout_ms": timeout }))
+                    .expect("valid facade timeout"),
+                timeout
+            );
+        }
+        for timeout in [
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!("37"),
+            Value::Null,
+            json!(true),
+            json!(MAX_BROWSER_TIMEOUT_MS + 1),
+        ] {
+            assert!(
+                browser_facade_timeout_ms(&json!({ "timeout_ms": timeout })).is_err(),
+                "invalid timeout must be rejected: {timeout}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn browser_facade_proxy_actions_validate_timeout_before_dispatch() {
+        let workspace = TestTempDir::new("moondesk-browser-proxy-timeouts");
+        let root = workspace.path().to_string_lossy().into_owned();
+        let session = BrowserSessionKey::workspace_fallback(&WorkspaceId::test_default());
+        let runtime = Arc::new(BrowserRuntime::standalone());
+        let browser_runtime = Some(runtime.clone());
+
+        for timeout in [json!(0), json!("37"), json!(MAX_BROWSER_TIMEOUT_MS + 1)] {
+            for (tool, arguments) in [
+                (
+                    "browser_cua",
+                    json!({ "action": "screenshot", "timeout_ms": timeout }),
+                ),
+                (
+                    "browser_dom",
+                    json!({
+                        "action": "fill_form",
+                        "elements": [{ "uid": "1_1", "value": "synthetic" }],
+                        "timeout_ms": timeout
+                    }),
+                ),
+            ] {
+                let response = handle_browser_facade_tool(
+                    &tool_call_request(tool, arguments),
+                    tool,
+                    &session,
+                    &root,
+                    ToolMode::MultiTools,
+                    &browser_runtime,
+                )
+                .await;
+                assert!(
+                    result_text(&response).contains("timeout_ms must be an integer between"),
+                    "{tool}: {}",
+                    result_text(&response)
+                );
+                assert_eq!(response.id, Some(json!("req-tool")));
+            }
+        }
+
+        for timeout in [None, Some(37), Some(MAX_BROWSER_TIMEOUT_MS)] {
+            for (tool, mut arguments, expected_error) in [
+                (
+                    "browser_cua",
+                    json!({ "action": "screenshot", "quality": 0 }),
+                    "quality must be between",
+                ),
+                (
+                    "browser_dom",
+                    json!({ "action": "fill_form", "elements": [] }),
+                    "fill_form elements must contain between",
+                ),
+            ] {
+                if let Some(timeout) = timeout {
+                    arguments["timeout_ms"] = json!(timeout);
+                }
+                let response = handle_browser_facade_tool(
+                    &tool_call_request(tool, arguments),
+                    tool,
+                    &session,
+                    &root,
+                    ToolMode::MultiTools,
+                    &browser_runtime,
+                )
+                .await;
+                assert!(
+                    result_text(&response).contains(expected_error),
+                    "{tool} must accept its timeout before validating payload: {}",
+                    result_text(&response)
+                );
+            }
+        }
+        assert!(
+            !runtime.is_running().await,
+            "invalid input must not launch Chromium"
+        );
+    }
+
+    #[test]
+    fn browser_facade_argument_errors_identify_the_selected_action() {
+        for (tool, action, allowed) in [
+            (
+                "browser_cua",
+                "screenshot",
+                &["action", "full_page", "quality", "timeout_ms"][..],
+            ),
+            (
+                "browser_dom",
+                "snapshot",
+                &["action", "verbose", "timeout_ms"][..],
+            ),
+        ] {
+            let error = browser_facade_argument_keys(
+                &json!({ "action": action, "include_snapshot": false }),
+                allowed,
+                tool,
+            )
+            .expect_err("snapshot option is unsupported for this action");
+            assert!(
+                error.contains(&format!(
+                    "argument 'include_snapshot' is unsupported for action '{action}'"
+                )),
+                "{error}"
+            );
+        }
+        assert!(
+            browser_facade_argument_keys(&json!({ "unknown": true }), &[], "browser_state")
+                .expect_err("unknown ambient-state field")
+                .contains("unknown argument 'unknown'")
+        );
+    }
+
+    #[test]
+    fn browser_facade_read_only_catalog_omits_mutation_arguments() {
+        let mut tools = Vec::new();
+        push_browser_facade_tools(&mut tools, true);
+        for (name, allowed) in [
+            ("browser_tabs", &["action", "timeout_ms"][..]),
+            (
+                "browser_dom",
+                &["action", "text", "verbose", "timeout_ms"][..],
+            ),
+            (
+                "browser_cua",
+                &["action", "full_page", "quality", "timeout_ms"][..],
+            ),
+            ("browser_viewport", &["action", "timeout_ms"][..]),
+        ] {
+            let properties = tools
+                .iter()
+                .find(|tool| tool["name"] == name)
+                .and_then(|tool| tool.pointer("/inputSchema/properties"))
+                .and_then(Value::as_object)
+                .expect("read-only facade properties");
+            assert_eq!(properties.len(), allowed.len(), "{name}: {properties:?}");
+            for key in allowed {
+                assert!(properties.contains_key(*key), "{name} must expose {key}");
+            }
+        }
+
+        let mut writable = Vec::new();
+        push_browser_facade_tools(&mut writable, false);
+        for (name, actions) in [
+            ("browser_cua", &["click", "keypress"][..]),
+            (
+                "browser_dom",
+                &["click", "fill", "fill_form", "hover", "drag", "upload"][..],
+            ),
+        ] {
+            let description = writable
+                .iter()
+                .find(|tool| tool["name"] == name)
+                .and_then(|tool| {
+                    tool.pointer("/inputSchema/properties/include_snapshot/description")
+                })
+                .and_then(Value::as_str)
+                .expect("action-specific snapshot option description");
+            for action in actions {
+                assert!(description.contains(action), "{name}: {description}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn browser_facade_state_is_ambient_and_does_not_start_chromium() {
         use crate::state::AppState;
@@ -14963,6 +15289,282 @@ mod tests {
         runtime.stop().await;
         let _ = std::fs::remove_file(config_path);
         let _ = std::fs::remove_dir_all(workspace_root);
+    }
+
+    #[cfg(windows)]
+    fn assert_browser_facade_proxy_timeouts<'a>(
+        workspace_root_str: &'a str,
+        browser_session: &'a BrowserSessionKey,
+        command_jobs: &'a CommandJobManager,
+        runtime: &'a Arc<BrowserRuntime>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>> {
+        // Keep the concurrent browser futures on the heap without changing their polling order.
+        Box::pin(async move {
+            let runtime_option = Some(runtime.clone());
+            for (timeout, value) in [(None, "facade-default"), (Some(20_000), "facade-explicit")] {
+                let snapshot = handle_tools_call(
+                    &tool_call_request("browser_dom", json!({ "action": "snapshot" })),
+                    workspace_root_str,
+                    Mode::Both,
+                    ToolMode::MultiTools,
+                    false,
+                    command_jobs,
+                    &runtime_option,
+                )
+                .await;
+                let snapshot_stdout = browser_stdout(&snapshot);
+                let uid = snapshot_stdout
+                    .lines()
+                    .find(|line| line.contains("textbox \"first\""))
+                    .and_then(|line| line.trim().strip_prefix("uid="))
+                    .and_then(|line| line.split_whitespace().next())
+                    .expect("fresh facade form UID");
+                let mut arguments = json!({
+                    "action": "fill_form",
+                    "elements": [{ "uid": uid, "value": value }],
+                    "include_snapshot": true,
+                });
+                if let Some(timeout) = timeout {
+                    arguments["timeout_ms"] = json!(timeout);
+                }
+                let response = handle_tools_call(
+                    &tool_call_request("browser_dom", arguments),
+                    workspace_root_str,
+                    Mode::Both,
+                    ToolMode::MultiTools,
+                    false,
+                    command_jobs,
+                    &runtime_option,
+                )
+                .await;
+                assert_ne!(
+                    response
+                        .result
+                        .as_ref()
+                        .and_then(|result| result.get("isError"))
+                        .and_then(Value::as_bool),
+                    Some(true),
+                    "facade fill_form failed with timeout {timeout:?}: {}",
+                    result_text(&response)
+                );
+                assert!(
+                    browser_stdout(&response).contains(value),
+                    "requested snapshot must show the filled value: {}",
+                    browser_stdout(&response)
+                );
+                let verify = handle_tools_call(
+                    &tool_call_request(
+                        "evaluate_script",
+                        json!({ "function": "() => document.querySelector('[aria-label=first]').value" }),
+                    ),
+                    workspace_root_str,
+                    Mode::Both,
+                    ToolMode::MultiTools,
+                    false,
+                    command_jobs,
+                    &runtime_option,
+                )
+                .await;
+                assert!(
+                    browser_stdout(&verify).contains(value),
+                    "{}",
+                    browser_stdout(&verify)
+                );
+            }
+
+            let install_timeout_holder = handle_tools_call(
+                &tool_call_request(
+                    "evaluate_script",
+                    json!({
+                        "function": "() => { document.querySelector('[aria-label=first]').oninput = function() { if (this.value.startsWith('holding-')) { const until = performance.now() + 200; while (performance.now() < until) {} } }; }"
+                    }),
+                ),
+                workspace_root_str,
+                Mode::Both,
+                ToolMode::MultiTools,
+                false,
+                command_jobs,
+                &runtime_option,
+            )
+            .await;
+            assert_ne!(
+                install_timeout_holder
+                    .result
+                    .as_ref()
+                    .and_then(|result| result.get("isError"))
+                    .and_then(Value::as_bool),
+                Some(true),
+                "install synthetic operation holder: {}",
+                result_text(&install_timeout_holder)
+            );
+            for (tool, action, held_value) in [
+                ("browser_cua", "screenshot", "holding-screenshot"),
+                ("browser_dom", "fill_form", "holding-fill-form"),
+            ] {
+                let snapshot = handle_tools_call(
+                    &tool_call_request("browser_dom", json!({ "action": "snapshot" })),
+                    workspace_root_str,
+                    Mode::Both,
+                    ToolMode::MultiTools,
+                    false,
+                    command_jobs,
+                    &runtime_option,
+                )
+                .await;
+                let snapshot_stdout = browser_stdout(&snapshot);
+                let uid = snapshot_stdout
+                    .lines()
+                    .find(|line| line.contains("textbox \"first\""))
+                    .and_then(|line| line.trim().strip_prefix("uid="))
+                    .and_then(|line| line.split_whitespace().next())
+                    .expect("fresh timeout fixture UID");
+                let mut arguments = json!({ "action": action, "timeout_ms": 25 });
+                if action == "fill_form" {
+                    arguments["elements"] = json!([{ "uid": uid, "value": "must-not-appear" }]);
+                }
+                let request = tool_call_request(tool, arguments);
+                let holder_elements = [(uid.to_string(), held_value.to_string())];
+                // This specialized call acquires the operation lock before its first pending await.
+                // Poll it first so the facade's deadline expires while queued, not during a mutation.
+                let holder = Box::pin(runtime.fill_form_for_session(
+                    browser_session,
+                    workspace_root_str,
+                    &holder_elements,
+                    false,
+                    DEFAULT_BROWSER_COMMAND_TIMEOUT,
+                ));
+                let queued = Box::pin(handle_browser_facade_tool(
+                    &request,
+                    tool,
+                    browser_session,
+                    workspace_root_str,
+                    ToolMode::MultiTools,
+                    &runtime_option,
+                ));
+                let (holder, response) = tokio::join!(biased; holder, queued);
+                assert!(holder.expect("operation holder result").success());
+                assert!(
+                    result_text(&response).contains("timed out after 25 ms total"),
+                    "{tool} must forward the requested deadline: {}",
+                    result_text(&response)
+                );
+                assert_eq!(response.id, request.id);
+                let value = handle_tools_call(
+                    &tool_call_request(
+                        "evaluate_script",
+                        json!({ "function": "() => document.querySelector('[aria-label=first]').value" }),
+                    ),
+                    workspace_root_str,
+                    Mode::Both,
+                    ToolMode::MultiTools,
+                    false,
+                    command_jobs,
+                    &runtime_option,
+                )
+                .await;
+                assert!(
+                    browser_stdout(&value).contains(held_value),
+                    "queued {action} must not run after its timeout: {}",
+                    browser_stdout(&value)
+                );
+            }
+        })
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "serialized Windows browser facade timeout smoke"]
+    async fn windows_view_page_returns_native_mcp_image_content_with_facade_timeouts() {
+        use crate::state::AppState;
+        use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+        use tokio::sync::Mutex;
+
+        let workspace = TestTempDir::new("moondesk-browser-facade-timeouts");
+        let workspace_root = workspace.path().to_string_lossy().into_owned();
+        let app = AppState::new_for_test(
+            0,
+            workspace_root.clone(),
+            workspace.path().join("config.toml"),
+        )
+        .expect("create isolated facade timeout app");
+        let runtime = Arc::new(BrowserRuntime::new(Arc::new(Mutex::new(app))));
+        let browser_runtime = Some(runtime.clone());
+        let session = BrowserSessionKey::workspace_fallback(&WorkspaceId::test_default());
+        let jobs = CommandJobManager::new();
+
+        let navigate = handle_tools_call(
+            &tool_call_request(
+                "browser_navigate",
+                json!({
+                    "action": "goto",
+                    "url": "data:text/html,<title>Facade timeout fixture</title><input aria-label='first'>",
+                }),
+            ),
+            &workspace_root,
+            Mode::Both,
+            ToolMode::MultiTools,
+            false,
+            &jobs,
+            &browser_runtime,
+        )
+        .await;
+        assert_ne!(
+            navigate
+                .result
+                .as_ref()
+                .and_then(|result| result.get("isError"))
+                .and_then(Value::as_bool),
+            Some(true),
+            "open isolated timeout form: {}",
+            result_text(&navigate)
+        );
+
+        let screenshot = handle_tools_call(
+            &tool_call_request(
+                "browser_cua",
+                json!({ "action": "screenshot", "timeout_ms": 20_000 }),
+            ),
+            &workspace_root,
+            Mode::Both,
+            ToolMode::MultiTools,
+            false,
+            &jobs,
+            &browser_runtime,
+        )
+        .await;
+        let result = screenshot
+            .result
+            .as_ref()
+            .expect("facade screenshot result");
+        assert_ne!(
+            result.get("isError").and_then(Value::as_bool),
+            Some(true),
+            "{}",
+            result_text(&screenshot)
+        );
+        let content = result["content"]
+            .as_array()
+            .and_then(|content| content.first())
+            .expect("native screenshot content");
+        assert_eq!(content["type"], "image");
+        let bytes = BASE64_STANDARD
+            .decode(content["data"].as_str().expect("native image data"))
+            .expect("decode screenshot bytes");
+        let image = image::load_from_memory(&bytes).expect("decode actual screenshot pixels");
+        assert!(image.width() > 0 && image.height() > 0);
+        assert_eq!(
+            result["structuredContent"]["width"].as_u64(),
+            Some(u64::from(image.width()))
+        );
+        assert_eq!(
+            result["structuredContent"]["height"].as_u64(),
+            Some(u64::from(image.height()))
+        );
+
+        assert_browser_facade_proxy_timeouts(&workspace_root, &session, &jobs, &runtime).await;
+
+        runtime.stop().await;
+        assert!(!runtime.is_running().await, "owned test browser must stop");
     }
 
     #[cfg(windows)]
@@ -16506,7 +17108,10 @@ mod tests {
         );
 
         let facade_screenshot = handle_tools_call(
-            &tool_call_request("browser_cua", json!({ "action": "screenshot" })),
+            &tool_call_request(
+                "browser_cua",
+                json!({ "action": "screenshot", "timeout_ms": 20_000 }),
+            ),
             &workspace_root_str,
             Mode::Both,
             ToolMode::MultiTools,

@@ -4295,7 +4295,20 @@ async fn handle_run_command(
     }
 
     if let Some(intercept) = command::detect_move_path_intercept(&effective_command) {
-        return handle_run_command_move_path_intercept(req, workspace_root, &cwd, &intercept);
+        let run_move =
+            || handle_run_command_move_path_intercept(req, workspace_root, &cwd, &intercept);
+        // Keep this request's admission lease until the move finishes, including on cancellation,
+        // while letting other runtime tasks progress instead of detaching the move.
+        return if tokio::runtime::Handle::try_current().is_ok_and(|handle| {
+            matches!(
+                handle.runtime_flavor(),
+                tokio::runtime::RuntimeFlavor::MultiThread
+            )
+        }) {
+            tokio::task::block_in_place(run_move)
+        } else {
+            run_move()
+        };
     }
 
     let (output_id, output_paths) = match command_jobs

@@ -218,6 +218,187 @@ async fn legacy_handshake_repetition_does_not_reset_ready() {
 }
 
 #[tokio::test]
+async fn rejected_initialized_request_cannot_establish_readiness() {
+    let fixture = Fixture::new().await;
+    fixture
+        .request(
+            "initialize",
+            json!({ "protocolVersion": "2025-11-25", "capabilities": {} }),
+        )
+        .await;
+    assert!(!fixture.ready().await);
+
+    for already_ready in [false, true] {
+        let rejected = fixture
+            .send(
+                &fixture.workspace_url,
+                request_body("notifications/initialized", json!({})),
+                HeaderMap::new(),
+            )
+            .await;
+        assert_eq!(rejected.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body(rejected).await["error"]["code"], -32603);
+        assert_eq!(
+            fixture.ready().await,
+            already_ready,
+            "an initialized request rejected for having an id cannot establish readiness"
+        );
+        {
+            let app = fixture.app.lock().await;
+            if already_ready {
+                assert!(
+                    app.flows.iter().all(|flow| !flow.bootstrap_status_active),
+                    "a rejected initialized request cannot reopen setup"
+                );
+            } else {
+                assert!(
+                    app.flows.iter().all(|flow| {
+                        flow.bootstrap_completed_steps < crate::state::flow_bootstrap_steps_total()
+                    }),
+                    "a rejected initialized request cannot complete the setup display"
+                );
+            }
+        }
+
+        let notification = fixture
+            .send(
+                &fixture.workspace_url,
+                json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+                HeaderMap::new(),
+            )
+            .await;
+        assert_eq!(notification.status(), StatusCode::ACCEPTED);
+        assert!(notification.bytes().await.unwrap().is_empty());
+        assert!(fixture.ready().await);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn queued_move_keeps_other_workspaces_responsive_and_retains_its_request_lease() {
+    let fixture = Fixture::new().await;
+    let workspace_b = fixture.root.join("workspace-b");
+    std::fs::create_dir_all(&workspace_b).unwrap();
+    let added = add_workspace(&fixture.app, "Workspace B".into(), workspace_b)
+        .await
+        .unwrap();
+    let (slug, root, runtime, command_jobs) = {
+        let app = fixture.app.lock().await;
+        let workspace = &app.workspaces[0];
+        (
+            workspace.mcp_slug.clone(),
+            workspace.root.to_string_lossy().into_owned(),
+            app.workspace_runtimes[&workspace.id].clone(),
+            app.command_jobs.clone(),
+        )
+    };
+    let (ui_events, _ui_receiver) = ui_event_channel();
+    let server_state = ServerState {
+        app: fixture.app.clone(),
+        browser_runtime: None,
+        command_jobs,
+        ui_events,
+        host_control_token: Arc::from("test-queued-move-host-token"),
+    };
+    let move_lock = crate::workspace_tools::workspace_move_lock_for_test(&root).unwrap();
+    let owner_lock = Arc::clone(&move_lock);
+    let (locked_sender, locked_receiver) = tokio::sync::oneshot::channel();
+    let (ping_sender, ping_receiver) = std::sync::mpsc::channel();
+    let (responsive_sender, responsive_receiver) = tokio::sync::oneshot::channel();
+    let (release_sender, release_receiver) = std::sync::mpsc::channel();
+    let owner = std::thread::spawn(move || {
+        let _guard = owner_lock.lock().unwrap();
+        let _ = locked_sender.send(());
+        // A native watchdog releases the lock even when the sole Tokio worker
+        // is blocked, so the regression fails without hanging the test process.
+        let responsive = ping_receiver
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or(false);
+        let _ = responsive_sender.send(responsive);
+        if responsive {
+            let _ = release_receiver.recv_timeout(Duration::from_secs(10));
+        }
+    });
+    locked_receiver.await.unwrap();
+
+    let move_state = server_state.clone();
+    let request = tokio::spawn(async move {
+        post_mcp(
+            AxumPath(slug),
+            State(move_state),
+            Bytes::from(
+                request_body(
+                    "tools/call",
+                    json!({
+                        "name": "run_command",
+                        "arguments": { "command": "mv fixture.txt moved.txt" }
+                    }),
+                )
+                .to_string(),
+            ),
+        )
+        .await
+    });
+    let reached_move_lock = tokio::time::timeout(Duration::from_secs(5), async {
+        while Arc::strong_count(&move_lock) < 3 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .is_ok();
+    let ping = tokio::spawn(async move {
+        let response = post_mcp(
+            AxumPath(added.mcp_slug),
+            State(server_state),
+            Bytes::from(request_body("ping", json!({})).to_string()),
+        )
+        .await;
+        let _ = ping_sender.send(response.status() == StatusCode::OK);
+    });
+    let responsive = responsive_receiver.await.unwrap();
+    let lease_retained = if responsive && reached_move_lock {
+        runtime.revoke();
+        request.abort();
+        tokio::task::yield_now().await;
+        runtime.in_flight_requests() == 1 && !request.is_finished()
+    } else {
+        false
+    };
+    let _ = release_sender.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(10), request)
+        .await
+        .expect("the admitted move must finish after its lock is released");
+    tokio::time::timeout(Duration::from_secs(10), ping)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::task::spawn_blocking(move || owner.join().unwrap())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), runtime.wait_for_drain())
+        .await
+        .expect("completed move must release the workspace admission lease");
+
+    assert!(
+        reached_move_lock,
+        "the move must reach the contested workspace lock"
+    );
+    assert!(
+        responsive,
+        "a queued move cannot block another workspace's ping"
+    );
+    assert!(
+        lease_retained,
+        "cancellation cannot release an unfinished move's lease"
+    );
+    assert_eq!(runtime.in_flight_requests(), 0);
+    assert!(!std::path::Path::new(&root).join("fixture.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(std::path::Path::new(&root).join("moved.txt")).unwrap(),
+        "café 界"
+    );
+}
+
+#[tokio::test]
 async fn unsupported_discovery_preserves_the_legacy_fallback_sequence() {
     let fixture = Fixture::new().await;
     for already_ready in [false, true] {

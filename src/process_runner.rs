@@ -793,6 +793,44 @@ pub async fn terminate_owned_program(child: &mut SpawnedProcess) -> io::Result<(
     }
 }
 
+#[derive(Debug)]
+struct ProgramFailureWithCleanup {
+    primary: io::Error,
+    cleanup: io::Error,
+}
+
+impl std::fmt::Display for ProgramFailureWithCleanup {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{}; cleanup also failed: {}",
+            self.primary, self.cleanup
+        )
+    }
+}
+
+impl std::error::Error for ProgramFailureWithCleanup {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.primary)
+    }
+}
+
+pub(crate) fn preserve_program_error(primary: io::Error, cleanup: io::Result<()>) -> io::Error {
+    match cleanup {
+        Ok(()) => primary,
+        Err(cleanup) => io::Error::new(
+            primary.kind(),
+            ProgramFailureWithCleanup { primary, cleanup },
+        ),
+    }
+}
+
+pub(crate) fn program_cleanup_failed(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<ProgramFailureWithCleanup>())
+}
+
 async fn write_program_input(
     mut stdin: impl tokio::io::AsyncWrite + Unpin,
     input: &[u8],
@@ -868,12 +906,17 @@ pub async fn capture_owned_program(
     })
     .await;
     // Cleanup keeps its separate bound and cannot grant more capture time.
-    if result.is_err() {
-        terminate_owned_program(&mut child).await?;
-    } else {
-        child.disarm().await;
+    // Preserve the primary failure, while keeping incomplete cleanup observable.
+    match result {
+        Err(primary) => Err(preserve_program_error(
+            primary,
+            terminate_owned_program(&mut child).await,
+        )),
+        Ok(output) => {
+            child.disarm().await;
+            Ok(output)
+        }
     }
-    result
 }
 
 /// Preserve synchronous tool callers without nesting a Tokio runtime in an
@@ -936,6 +979,42 @@ mod bounded_program_tests {
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert_eq!(error.to_string(), "synthetic capture failure");
+    }
+
+    #[test]
+    fn capture_failure_retains_primary_kind_and_reports_failed_cleanup() {
+        for kind in [
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::InvalidData,
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::NotConnected,
+        ] {
+            let error = preserve_program_error(
+                io::Error::new(kind, "primary capture failure"),
+                Err(io::Error::other("secondary cleanup failure")),
+            );
+            assert_eq!(error.kind(), kind);
+            assert_eq!(
+                error.to_string(),
+                "primary capture failure; cleanup also failed: secondary cleanup failure"
+            );
+            assert!(program_cleanup_failed(&error));
+            let details = error
+                .get_ref()
+                .unwrap()
+                .downcast_ref::<ProgramFailureWithCleanup>()
+                .unwrap();
+            assert_eq!(details.primary.kind(), kind);
+            assert_eq!(details.cleanup.kind(), io::ErrorKind::Other);
+        }
+    }
+
+    #[test]
+    fn capture_failure_is_unchanged_when_cleanup_succeeds() {
+        let error = preserve_program_error(io::Error::from_raw_os_error(5), Ok(()));
+        assert_eq!(error.raw_os_error(), Some(5));
+        assert!(!program_cleanup_failed(&error));
     }
 
     #[tokio::test]

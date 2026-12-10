@@ -2555,6 +2555,14 @@ async fn post_mcp_with_request_id(
             );
         }
     };
+    // Preserve the legacy error response before it can advance setup state.
+    if req.method == "notifications/initialized" && req.id.is_some() {
+        return jsonrpc_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            -32603,
+            "Internal error: request did not produce a JSON-RPC response",
+        );
+    }
     if req.method == "tools/call"
         && let Err(retry_after) = runtime.check_tool_invocation()
     {

@@ -195,6 +195,24 @@ struct ResolvedSearchTextOptions<'a> {
 enum SearchBackendError {
     Unavailable,
     Failed(String),
+    CleanupFailed(String),
+}
+
+fn preserve_search_error(
+    primary: SearchBackendError,
+    cleanup: std::io::Result<()>,
+) -> SearchBackendError {
+    match cleanup {
+        Ok(()) => primary,
+        Err(cleanup) => {
+            let message = match primary {
+                SearchBackendError::Unavailable => "Search program unavailable".into(),
+                SearchBackendError::Failed(message)
+                | SearchBackendError::CleanupFailed(message) => message,
+            };
+            SearchBackendError::CleanupFailed(format!("{message}; cleanup also failed: {cleanup}"))
+        }
+    }
 }
 
 enum SearchMatcher {
@@ -623,16 +641,20 @@ pub fn search_text(
         no_ignore: options.no_ignore,
     };
 
-    if command_available("rg") {
+    if command_available("rg")? {
         return search_text_rg(&root, &start, resolved).map_err(|e| match e {
             SearchBackendError::Unavailable => "ripgrep disappeared while running search".into(),
-            SearchBackendError::Failed(message) => message,
+            SearchBackendError::Failed(message) | SearchBackendError::CleanupFailed(message) => {
+                message
+            }
         });
     }
-    if command_available("grep") {
+    if command_available("grep")? {
         match search_text_grep(&root, &start, resolved) {
             Ok(output) => return Ok(output),
             Err(SearchBackendError::Unavailable) => {}
+            // Do not turn incomplete process cleanup into a successful fallback.
+            Err(SearchBackendError::CleanupFailed(message)) => return Err(message),
             Err(SearchBackendError::Failed(message)) => {
                 return search_text_rust(
                     &root,
@@ -727,11 +749,9 @@ fn run_search_program(
                         }
                     })?;
                     if std::time::Instant::now() >= deadline {
-                        crate::process_runner::terminate_owned_program(&mut child)
-                            .await
-                            .map_err(|error| SearchBackendError::Failed(error.to_string()))?;
-                        return Err(SearchBackendError::Failed(
-                            "Search process timed out".into(),
+                        return Err(preserve_search_error(
+                            SearchBackendError::Failed("Search process timed out".into()),
+                            crate::process_runner::terminate_owned_program(&mut child).await,
                         ));
                     }
                     drop(child.take_stdin());
@@ -774,13 +794,16 @@ fn run_search_program(
                         Ok(SearchProgramOutput { status, stderr })
                     })
                     .await;
-                    if result.is_err() {
-                        crate::process_runner::terminate_owned_program(&mut child)
-                            .await
-                            .map_err(|error| SearchBackendError::Failed(error.to_string()))?;
-                    } else {
-                        child.disarm().await;
-                    }
+                    let result = match result {
+                        Err(primary) => Err(preserve_search_error(
+                            primary,
+                            crate::process_runner::terminate_owned_program(&mut child).await,
+                        )),
+                        Ok(output) => {
+                            child.disarm().await;
+                            Ok(output)
+                        }
+                    };
                     finish_search_before_deadline(deadline, result)
                 })
             })
@@ -834,15 +857,24 @@ async fn read_bounded_search_line_async<R: tokio::io::AsyncBufRead + Unpin>(
     )))
 }
 
-fn command_available(program: &str) -> bool {
+fn command_probe_available<T>(result: std::io::Result<T>) -> Result<bool, String> {
+    match result {
+        Ok(_) => Ok(true),
+        Err(error) if crate::process_runner::program_cleanup_failed(&error) => {
+            Err(format!("Search program probe failed: {error}"))
+        }
+        Err(_) => Ok(false),
+    }
+}
+
+fn command_available(program: &str) -> Result<bool, String> {
     let mut command = ProcessCommand::new(program);
     command.arg("--version");
-    crate::process_runner::capture_owned_program_blocking(
+    command_probe_available(crate::process_runner::capture_owned_program_blocking(
         command,
         std::time::Duration::from_secs(5),
         crate::process_runner::ProgramOutputLimit::Truncate(0),
-    )
-    .is_ok()
+    ))
 }
 
 fn search_text_rg(
@@ -1440,6 +1472,32 @@ fn copy_file(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn copy_symlink(src: &Path, dst: &Path) -> Result<(), String> {
+    let target = fs::read_link(src).map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, dst).map_err(|error| error.to_string())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt as _;
+        let file_type = fs::symlink_metadata(src)
+            .map_err(|error| error.to_string())?
+            .file_type();
+        if file_type.is_symlink_dir() {
+            std::os::windows::fs::symlink_dir(target, dst)
+        } else {
+            std::os::windows::fs::symlink_file(target, dst)
+        }
+        .map_err(|error| error.to_string())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target, dst);
+        Err("Copying symbolic links is unsupported on this platform".into())
+    }
+}
+
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     fs::create_dir_all(dst).map_err(|e| e.to_string())?;
     for entry_res in fs::read_dir(src).map_err(|e| e.to_string())? {
@@ -1447,7 +1505,10 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
         let src_path = entry.path();
         let dst_path = dst.join(entry.file_name());
         let ft = entry.file_type().map_err(|e| e.to_string())?;
-        if ft.is_dir() {
+        if ft.is_symlink() {
+            // Copy the entry, not bytes from a possibly out-of-workspace target.
+            copy_symlink(&src_path, &dst_path)?;
+        } else if ft.is_dir() {
             copy_dir_recursive(&src_path, &dst_path)?;
         } else {
             copy_file(&src_path, &dst_path)?;
@@ -1456,30 +1517,210 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn move_rename_or_copy(
-    src: &Path,
-    dst: &Path,
-    rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
-) -> Result<(), String> {
-    match rename(src, dst) {
-        Ok(_) => {}
-        Err(e) => {
-            // Cross-device rename fallback.
-            if e.kind() == std::io::ErrorKind::CrossesDevices {
-                let meta = fs::symlink_metadata(src).map_err(|err| err.to_string())?;
-                if meta.file_type().is_dir() {
-                    copy_dir_recursive(src, dst)?;
-                    fs::remove_dir_all(src).map_err(|err| err.to_string())?;
-                } else {
-                    copy_file(src, dst)?;
-                    fs::remove_file(src).map_err(|err| err.to_string())?;
+fn copy_move_entry(src: &Path, dst: &Path) -> Result<(), String> {
+    let file_type = fs::symlink_metadata(src)
+        .map_err(|error| error.to_string())?
+        .file_type();
+    if file_type.is_symlink() {
+        copy_symlink(src, dst)
+    } else if file_type.is_dir() {
+        copy_dir_recursive(src, dst)
+    } else {
+        copy_file(src, dst)
+    }
+}
+
+struct MoveRecoveryDirectory {
+    path: PathBuf,
+    preserve: bool,
+}
+
+impl MoveRecoveryDirectory {
+    fn create(destination: &Path) -> Result<Self, String> {
+        let parent = destination
+            .parent()
+            .ok_or_else(|| "Destination has no parent directory".to_string())?;
+        for _ in 0..8 {
+            let path = parent.join(format!(".moondesk-move-{}", uuid::Uuid::new_v4()));
+            let builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            let builder = {
+                use std::os::unix::fs::DirBuilderExt as _;
+                let mut builder = builder;
+                builder.mode(0o700);
+                builder
+            };
+            match builder.create(&path) {
+                Ok(()) => {
+                    return Ok(Self {
+                        path,
+                        preserve: false,
+                    });
                 }
-            } else {
-                return Err(e.to_string());
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error.to_string()),
             }
         }
+        Err("Could not create move recovery directory".into())
     }
-    Ok(())
+
+    fn finish(&mut self) -> Result<(), String> {
+        self.preserve = true;
+        fs::remove_dir_all(&self.path).map_err(|error| {
+            format!(
+                "Move completed, but recovery cleanup failed: {error}. Inspect {}",
+                self.path.display()
+            )
+        })
+    }
+}
+
+impl Drop for MoveRecoveryDirectory {
+    fn drop(&mut self) {
+        if !self.preserve {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+// Rollback must not replace an entry that appeared while the move was failing.
+// This stricter operation is only for recovery; ordinary directory moves keep
+// their existing native-rename support even on filesystems without rename flags.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
+fn restore_move_backup(backup: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+    let from = CString::new(backup.as_os_str().as_bytes())
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+    let to = CString::new(destination.as_os_str().as_bytes())
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // SAFETY: both paths are valid NUL-terminated buffers for this call.
+    let outcome = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    // SAFETY: both paths are valid NUL-terminated buffers for this call.
+    let outcome = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    if outcome == 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    if matches!(
+        error.raw_os_error(),
+        Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)
+    ) {
+        restore_move_backup_with_link(backup, destination)
+    } else {
+        Err(error)
+    }
+}
+
+#[cfg(not(windows))]
+fn restore_move_backup_with_link(backup: &Path, destination: &Path) -> std::io::Result<()> {
+    if !fs::symlink_metadata(backup)?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "This filesystem cannot exclusively restore this entry type; recovery is retained",
+        ));
+    }
+    fs::hard_link(backup, destination)?;
+    fs::remove_file(backup)
+}
+
+#[cfg(windows)]
+fn restore_move_backup(backup: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    fn wide_path(path: &Path) -> std::io::Result<Vec<u16>> {
+        let mut wide = std::path::absolute(path)?
+            .as_os_str()
+            .encode_wide()
+            .collect::<Vec<_>>();
+        if wide.contains(&0) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Move path contains NUL",
+            ));
+        }
+        if !wide.starts_with(&[92, 92, 63, 92]) && !wide.starts_with(&[92, 92, 46, 92]) {
+            wide = if wide.starts_with(&[92, 92]) {
+                let mut prefix = r"\\?\UNC\".encode_utf16().collect::<Vec<_>>();
+                prefix.extend_from_slice(&wide[2..]);
+                prefix
+            } else {
+                let mut prefix = r"\\?\".encode_utf16().collect::<Vec<_>>();
+                prefix.extend_from_slice(&wide);
+                prefix
+            };
+        }
+        wide.push(0);
+        Ok(wide)
+    }
+    let from = wide_path(backup)?;
+    let to = wide_path(destination)?;
+    // SAFETY: both paths are NUL-terminated and remain live. No replacing flags.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(
+    windows,
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+)))]
+fn restore_move_backup(backup: &Path, destination: &Path) -> std::io::Result<()> {
+    restore_move_backup_with_link(backup, destination)
+}
+
+fn move_entry_exists(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+type WorkspaceMoveLock = std::sync::Mutex<()>;
+type WorkspaceMoveLocks = std::collections::HashMap<PathBuf, std::sync::Weak<WorkspaceMoveLock>>;
+
+fn workspace_move_lock(root: &Path) -> Result<std::sync::Arc<WorkspaceMoveLock>, String> {
+    static LOCKS: std::sync::LazyLock<std::sync::Mutex<WorkspaceMoveLocks>> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new(WorkspaceMoveLocks::new()));
+    let mut locks = LOCKS
+        .lock()
+        .map_err(|_| "Move lock registry failed".to_string())?;
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    let entry = locks.entry(root.to_path_buf()).or_default();
+    if let Some(lock) = entry.upgrade() {
+        return Ok(lock);
+    }
+    let lock = std::sync::Arc::new(WorkspaceMoveLock::new(()));
+    *entry = std::sync::Arc::downgrade(&lock);
+    Ok(lock)
+}
+
+#[cfg(test)]
+pub(crate) fn workspace_move_lock_for_test(
+    workspace_root: &str,
+) -> Result<std::sync::Arc<std::sync::Mutex<()>>, String> {
+    workspace_move_lock(&workspace_root_path(workspace_root)?)
 }
 
 pub fn move_path(
@@ -1489,7 +1730,33 @@ pub fn move_path(
     overwrite: bool,
     create_dirs: bool,
 ) -> Result<String, String> {
+    move_path_with_operations(
+        workspace_root,
+        from,
+        to,
+        overwrite,
+        create_dirs,
+        |source, destination| fs::rename(source, destination),
+        copy_move_entry,
+    )
+}
+
+fn move_path_with_operations(
+    workspace_root: &str,
+    from: &str,
+    to: &str,
+    overwrite: bool,
+    create_dirs: bool,
+    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+    mut copy: impl FnMut(&Path, &Path) -> Result<(), String>,
+) -> Result<String, String> {
+    // Serialize this workspace's moves without blocking unrelated workspaces
+    // or making promises about mutations by other programs.
     let root = workspace_root_path(workspace_root)?;
+    let move_lock = workspace_move_lock(&root)?;
+    let _operation = move_lock
+        .lock()
+        .map_err(|_| "Move operation lock failed".to_string())?;
     let src = resolve_target_path(workspace_root, from)?;
     let dst = resolve_target_path(workspace_root, to)?;
 
@@ -1499,15 +1766,17 @@ pub fn move_path(
     if dst == root {
         return Err("Refusing to overwrite the workspace root.".to_string());
     }
-
     if !src.exists() {
         return Err(format!("Source path not found: {}", src.display()));
     }
-
     if src == dst {
         return Ok("source and destination are the same path".into());
     }
-
+    if src.starts_with(&dst) || dst.starts_with(&src) {
+        return Err(
+            "Source and destination paths overlap; neither directory can contain the other.".into(),
+        );
+    }
     if let Some(parent) = dst.parent()
         && !parent.exists()
     {
@@ -1520,24 +1789,95 @@ pub fn move_path(
             ));
         }
     }
+    let destination_exists = move_entry_exists(&dst)?;
+    if destination_exists && !overwrite {
+        return Err(format!(
+            "Destination already exists: {} (set overwrite=true)",
+            dst.display()
+        ));
+    }
+    let cross_device = if !destination_exists {
+        match rename(&src, &dst) {
+            Ok(()) => {
+                return Ok(format!(
+                    "moved {} -> {}",
+                    to_workspace_relative(&root, &src),
+                    to_workspace_relative(&root, &dst)
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => true,
+            Err(error) => return Err(error.to_string()),
+        }
+    } else {
+        false
+    };
+    let source_is_directory = fs::symlink_metadata(&src)
+        .map_err(|error| error.to_string())?
+        .file_type()
+        .is_dir();
+    let mut recovery = MoveRecoveryDirectory::create(&dst)?;
+    let backup = recovery.path.join("previous");
+    let candidate = recovery.path.join("entry");
+    if destination_exists {
+        // Keep the original even if a filesystem reports an error after rename.
+        recovery.preserve = true;
+        fs::rename(&dst, &backup).map_err(|error| {
+            format!(
+                "Could not preserve the previous destination: {error}. Inspect recovery at {}",
+                recovery.path.display()
+            )
+        })?;
+    }
 
-    if dst.exists() {
-        if !overwrite {
+    let mut copy_published = false;
+    let result = (|| -> Result<(), String> {
+        if !cross_device {
+            match rename(&src, &dst) {
+                Ok(()) => return Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {}
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        // Partial copies stay private, leaving the source and backup complete.
+        copy(&src, &candidate)?;
+        if !overwrite && move_entry_exists(&dst)? {
+            return Err(format!("Destination already exists: {}", dst.display()));
+        }
+        rename(&candidate, &dst).map_err(|error| error.to_string())?;
+        copy_published = true;
+        if source_is_directory {
+            fs::remove_dir_all(&src).map_err(|error| error.to_string())
+        } else {
+            fs::remove_file(&src).map_err(|error| error.to_string())
+        }
+    })();
+    if let Err(error) = result {
+        if copy_published {
+            recovery.preserve = destination_exists;
+            let recovery_note = if destination_exists {
+                format!("; previous destination retained at {}", backup.display())
+            } else {
+                String::new()
+            };
             return Err(format!(
-                "Destination already exists: {} (set overwrite=true)",
+                "Destination contains the complete copy, but source cleanup failed: {error}. Inspect source {}; destination {}{recovery_note}",
+                src.display(),
                 dst.display()
             ));
         }
-        let meta = fs::symlink_metadata(&dst).map_err(|e| e.to_string())?;
-        if meta.file_type().is_dir() {
-            fs::remove_dir_all(&dst).map_err(|e| e.to_string())?;
-        } else {
-            fs::remove_file(&dst).map_err(|e| e.to_string())?;
+        if destination_exists && let Err(restore_error) = restore_move_backup(&backup, &dst) {
+            recovery.preserve = true;
+            return Err(format!(
+                "Move failed: {error}; could not restore the previous destination: {restore_error}. Recovery retained at {} (previous destination: {}; copied source: {})",
+                recovery.path.display(),
+                backup.display(),
+                candidate.display()
+            ));
         }
+        recovery.preserve = false;
+        return Err(error);
     }
-
-    move_rename_or_copy(&src, &dst, |from, to| fs::rename(from, to))?;
-
+    recovery.finish()?;
     Ok(format!(
         "moved {} -> {}",
         to_workspace_relative(&root, &src),
@@ -1626,6 +1966,28 @@ mod tests {
             command.args(["-c", script]);
             command
         }
+    }
+
+    #[test]
+    fn search_command_probe_preserves_availability_and_cleanup_failures() {
+        assert!(command_probe_available(Ok(())).unwrap());
+        assert!(
+            !command_probe_available(Err::<(), _>(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "backend missing"
+            )))
+            .unwrap()
+        );
+        let primary = std::io::Error::new(std::io::ErrorKind::NotFound, "backend missing");
+        let error = crate::process_runner::preserve_program_error(
+            primary,
+            Err(std::io::Error::other("secondary cleanup failure")),
+        );
+        let message = command_probe_available(Err::<(), _>(error)).unwrap_err();
+        assert_eq!(
+            message,
+            "Search program probe failed: backend missing; cleanup also failed: secondary cleanup failure"
+        );
     }
 
     #[test]
@@ -1771,6 +2133,26 @@ mod tests {
     }
 
     #[test]
+    fn search_failure_retains_primary_error_and_failed_cleanup() {
+        let error = preserve_search_error(
+            SearchBackendError::Failed("invalid search result".into()),
+            Err(std::io::Error::other("secondary cleanup failure")),
+        );
+        let error =
+            finish_search_before_deadline::<()>(std::time::Instant::now(), Err(error)).unwrap_err();
+        assert!(matches!(error, SearchBackendError::CleanupFailed(message)
+                if message == "invalid search result; cleanup also failed: secondary cleanup failure"));
+
+        let error =
+            preserve_search_error(SearchBackendError::Failed("reader failed".into()), Ok(()));
+        assert!(matches!(error, SearchBackendError::Failed(message) if message == "reader failed"));
+        assert!(matches!(
+            preserve_search_error(SearchBackendError::Unavailable, Ok(())),
+            SearchBackendError::Unavailable
+        ));
+    }
+
+    #[test]
     fn expired_search_deadline_does_not_launch_a_program() {
         let marker = test_workspace("expired-search-marker");
         #[cfg(windows)]
@@ -1809,66 +2191,555 @@ mod tests {
     #[cfg(unix)]
     const NATIVE_CROSS_DEVICE_ERROR: i32 = libc::EXDEV;
 
+    fn retained_move_recovery(root: &Path) -> PathBuf {
+        let paths = fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(".moondesk-move-"))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(paths.len(), 1);
+        paths[0].clone()
+    }
+
     #[cfg(any(windows, unix))]
     #[test]
     fn cross_device_file_move_copies_before_removing_source() {
-        let root = test_workspace("cross-device-file-move");
-        fs::create_dir_all(&root).unwrap();
-        let source = root.join("source");
-        let destination = root.join("destination");
-        fs::write(&source, b"file payload").unwrap();
-
-        move_rename_or_copy(&source, &destination, |_, _| {
-            Err(std::io::Error::from_raw_os_error(NATIVE_CROSS_DEVICE_ERROR))
-        })
-        .unwrap();
-
-        assert!(!source.exists());
-        assert_eq!(fs::read(&destination).unwrap(), b"file payload");
-        fs::remove_dir_all(root).unwrap();
+        for existing_destination in [false, true] {
+            let root = test_workspace("cross-device-file-move");
+            fs::create_dir_all(&root).unwrap();
+            let source = root.join("source");
+            let destination = root.join("destination");
+            fs::write(&source, b"file payload").unwrap();
+            if existing_destination {
+                fs::write(&destination, b"previous destination").unwrap();
+            }
+            move_path_with_operations(
+                &root.to_string_lossy(),
+                "source",
+                "destination",
+                existing_destination,
+                false,
+                |from, to| {
+                    if from == source {
+                        Err(std::io::Error::from_raw_os_error(NATIVE_CROSS_DEVICE_ERROR))
+                    } else {
+                        fs::rename(from, to)
+                    }
+                },
+                copy_move_entry,
+            )
+            .unwrap();
+            assert!(!source.exists());
+            assert_eq!(fs::read(&destination).unwrap(), b"file payload");
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[cfg(any(windows, unix))]
     #[test]
     fn cross_device_directory_move_copies_nested_contents_before_removing_source() {
-        let root = test_workspace("cross-device-directory-move");
-        let source = root.join("source");
-        let destination = root.join("destination");
-        fs::create_dir_all(source.join("nested")).unwrap();
-        fs::write(source.join("nested/payload"), b"directory payload").unwrap();
+        for existing_destination in [false, true] {
+            let root = test_workspace("cross-device-directory-move");
+            let source = root.join("source");
+            let destination = root.join("destination");
+            fs::create_dir_all(source.join("nested")).unwrap();
+            fs::write(source.join("nested/payload"), b"directory payload").unwrap();
+            if existing_destination {
+                fs::create_dir_all(&destination).unwrap();
+                fs::write(destination.join("previous"), b"previous destination").unwrap();
+            }
+            move_path_with_operations(
+                &root.to_string_lossy(),
+                "source",
+                "destination",
+                existing_destination,
+                false,
+                |from, to| {
+                    if from == source {
+                        Err(std::io::Error::from_raw_os_error(NATIVE_CROSS_DEVICE_ERROR))
+                    } else {
+                        fs::rename(from, to)
+                    }
+                },
+                copy_move_entry,
+            )
+            .unwrap();
+            assert!(!source.exists());
+            assert_eq!(
+                fs::read(destination.join("nested/payload")).unwrap(),
+                b"directory payload"
+            );
+            assert!(!destination.join("previous").exists());
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
 
-        move_rename_or_copy(&source, &destination, |_, _| {
-            Err(std::io::Error::from_raw_os_error(NATIVE_CROSS_DEVICE_ERROR))
-        })
-        .unwrap();
-
-        assert!(!source.exists());
-        assert_eq!(
-            fs::read(destination.join("nested/payload")).unwrap(),
-            b"directory payload"
+    #[test]
+    fn native_directory_move_preserves_overwrite_and_no_overwrite_behavior() {
+        let root = test_workspace("native-directory-move");
+        fs::create_dir_all(root.join("source/nested")).unwrap();
+        fs::create_dir_all(root.join("destination")).unwrap();
+        fs::write(root.join("source/nested/payload"), b"source contents").unwrap();
+        fs::write(root.join("destination/previous"), b"previous contents").unwrap();
+        assert!(
+            move_path(
+                &root.to_string_lossy(),
+                "source",
+                "destination",
+                false,
+                false
+            )
+            .is_err()
         );
+        assert_eq!(
+            fs::read(root.join("destination/previous")).unwrap(),
+            b"previous contents"
+        );
+        move_path(
+            &root.to_string_lossy(),
+            "source",
+            "destination",
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(!root.join("source").exists());
+        assert!(!root.join("destination/previous").exists());
+        assert_eq!(
+            fs::read(root.join("destination/nested/payload")).unwrap(),
+            b"source contents"
+        );
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn non_cross_device_rename_error_leaves_source_and_destination_unchanged() {
+    fn non_cross_device_rename_error_preserves_existing_source_and_destination() {
         let root = test_workspace("move-unrelated-rename-error");
         fs::create_dir_all(&root).unwrap();
         let source = root.join("source");
         let destination = root.join("destination");
         fs::write(&source, b"source payload").unwrap();
-
-        let error = move_rename_or_copy(&source, &destination, |_, _| {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "injected rename denial",
-            ))
-        })
+        fs::write(&destination, b"previous destination").unwrap();
+        let error = move_path_with_operations(
+            &root.to_string_lossy(),
+            "source",
+            "destination",
+            true,
+            false,
+            |_, _| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected rename denial",
+                ))
+            },
+            copy_move_entry,
+        )
         .unwrap_err();
-
         assert_eq!(error, "injected rename denial");
         assert_eq!(fs::read(&source).unwrap(), b"source payload");
+        assert_eq!(fs::read(&destination).unwrap(), b"previous destination");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn failed_cross_device_copy_preserves_existing_source_and_destination() {
+        let root = test_workspace("move-copy-failure");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("source"), b"complete source").unwrap();
+        fs::write(root.join("destination"), b"previous destination").unwrap();
+        let error = move_path_with_operations(
+            &root.to_string_lossy(),
+            "source",
+            "destination",
+            true,
+            false,
+            |_, _| Err(std::io::Error::from_raw_os_error(NATIVE_CROSS_DEVICE_ERROR)),
+            |_, candidate| {
+                fs::write(candidate, b"partial copy").map_err(|error| error.to_string())?;
+                Err("injected copy failure".into())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error, "injected copy failure");
+        assert_eq!(fs::read(root.join("source")).unwrap(), b"complete source");
+        assert_eq!(
+            fs::read(root.join("destination")).unwrap(),
+            b"previous destination"
+        );
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn failed_move_publication_retains_backup_when_destination_becomes_occupied() {
+        let root = test_workspace("move-publication-collision");
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("source");
+        let destination = root.join("destination");
+        fs::write(&source, b"complete source").unwrap();
+        fs::write(&destination, b"previous destination").unwrap();
+        let error = move_path_with_operations(
+            &root.to_string_lossy(),
+            "source",
+            "destination",
+            true,
+            false,
+            |from, to| {
+                if from == source {
+                    Err(std::io::Error::from_raw_os_error(NATIVE_CROSS_DEVICE_ERROR))
+                } else {
+                    fs::write(to, b"concurrent destination")?;
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "injected publication failure",
+                    ))
+                }
+            },
+            copy_move_entry,
+        )
+        .unwrap_err();
+        assert!(error.contains("Recovery retained"));
+        assert_eq!(fs::read(&source).unwrap(), b"complete source");
+        assert_eq!(fs::read(&destination).unwrap(), b"concurrent destination");
+        let recovery = retained_move_recovery(&root);
+        assert_eq!(
+            fs::read(recovery.join("previous")).unwrap(),
+            b"previous destination"
+        );
+        assert_eq!(
+            fs::read(recovery.join("entry")).unwrap(),
+            b"complete source"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_directory_move_does_not_replace_new_empty_directory_during_rollback() {
+        let root = test_workspace("move-directory-rollback-collision");
+        fs::create_dir_all(root.join("source")).unwrap();
+        fs::create_dir_all(root.join("destination")).unwrap();
+        fs::write(root.join("source/payload"), b"source contents").unwrap();
+        fs::write(root.join("destination/previous"), b"previous contents").unwrap();
+        let error = move_path_with_operations(
+            &root.to_string_lossy(),
+            "source",
+            "destination",
+            true,
+            false,
+            |_, destination| {
+                fs::create_dir(destination)?;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected rename failure",
+                ))
+            },
+            copy_move_entry,
+        )
+        .unwrap_err();
+        assert!(error.contains("Recovery retained"));
+        assert_eq!(
+            fs::read(root.join("source/payload")).unwrap(),
+            b"source contents"
+        );
+        assert_eq!(fs::read_dir(root.join("destination")).unwrap().count(), 0);
+        let recovery = retained_move_recovery(&root);
+        assert_eq!(
+            fs::read(recovery.join("previous/previous")).unwrap(),
+            b"previous contents"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_link_fallback_refuses_symlinks_without_following_the_target() {
+        use std::os::unix::fs::symlink;
+        let root = test_workspace("move-link-recovery-symlink");
+        fs::create_dir_all(&root).unwrap();
+        let outside = root.join("outside");
+        let backup = root.join("backup");
+        let destination = root.join("destination");
+        fs::write(&outside, b"outside contents").unwrap();
+        symlink(&outside, &backup).unwrap();
+        let error = restore_move_backup_with_link(&backup, &destination).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+        assert!(
+            fs::symlink_metadata(&backup)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         assert!(!destination.exists());
+        assert_eq!(fs::read(&outside).unwrap(), b"outside contents");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cross_device_directory_move_preserves_external_symlink_without_copying_target() {
+        use std::os::unix::fs::symlink;
+        let root = test_workspace("move-copy-symlink");
+        let workspace = root.join("workspace");
+        let source = workspace.join("source");
+        fs::create_dir_all(&source).unwrap();
+        let outside = root.join("outside");
+        fs::write(&outside, b"outside contents").unwrap();
+        symlink(&outside, source.join("link")).unwrap();
+        move_path_with_operations(
+            &workspace.to_string_lossy(),
+            "source",
+            "destination",
+            false,
+            false,
+            |from, to| {
+                if from == source {
+                    Err(std::io::Error::from_raw_os_error(NATIVE_CROSS_DEVICE_ERROR))
+                } else {
+                    fs::rename(from, to)
+                }
+            },
+            copy_move_entry,
+        )
+        .unwrap();
+        let copied_link = workspace.join("destination/link");
+        assert!(
+            fs::symlink_metadata(&copied_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_link(copied_link).unwrap(), outside);
+        assert_eq!(fs::read(&outside).unwrap(), b"outside contents");
+        assert!(!source.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_cross_device_source_cleanup_retains_complete_copy_and_previous_destination() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        let root = test_workspace("move-source-cleanup-failure");
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("source");
+        fs::write(&source, b"complete source").unwrap();
+        fs::write(root.join("destination"), b"previous destination").unwrap();
+        let locked = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&source)
+            .unwrap();
+        let error = move_path_with_operations(
+            &root.to_string_lossy(),
+            "source",
+            "destination",
+            true,
+            false,
+            |from, to| {
+                if from == source {
+                    Err(std::io::Error::from_raw_os_error(NATIVE_CROSS_DEVICE_ERROR))
+                } else {
+                    fs::rename(from, to)
+                }
+            },
+            copy_move_entry,
+        )
+        .unwrap_err();
+        assert!(error.contains("source cleanup failed"));
+        assert_eq!(fs::read(&source).unwrap(), b"complete source");
+        assert_eq!(
+            fs::read(root.join("destination")).unwrap(),
+            b"complete source"
+        );
+        let recovery = retained_move_recovery(&root);
+        assert_eq!(
+            fs::read(recovery.join("previous")).unwrap(),
+            b"previous destination"
+        );
+        drop(locked);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn move_blocked_in_one_workspace_does_not_block_another_workspace() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let root = test_workspace("move-workspace-isolation");
+        let workspace_a = root.join("workspace-a");
+        let workspace_b = root.join("workspace-b");
+        fs::create_dir_all(&workspace_a).unwrap();
+        fs::create_dir_all(&workspace_b).unwrap();
+        fs::write(workspace_a.join("source"), b"workspace a").unwrap();
+        fs::write(workspace_b.join("source"), b"workspace b").unwrap();
+        let (entered, ready) = mpsc::sync_channel(1);
+        let (release, resume) = mpsc::sync_channel(1);
+        let (complete, finished) = mpsc::sync_channel(1);
+        let independent = std::thread::scope(|scope| {
+            let workspace_a = &workspace_a;
+            let slow = scope.spawn(move || {
+                move_path_with_operations(
+                    &workspace_a.to_string_lossy(),
+                    "source",
+                    "destination",
+                    false,
+                    false,
+                    |from, to| {
+                        entered.send(()).map_err(std::io::Error::other)?;
+                        resume
+                            .recv_timeout(Duration::from_secs(30))
+                            .map_err(std::io::Error::other)?;
+                        fs::rename(from, to)
+                    },
+                    copy_move_entry,
+                )
+            });
+            ready.recv_timeout(Duration::from_secs(10)).unwrap();
+            let workspace_b = &workspace_b;
+            let other = scope.spawn(move || {
+                let result = move_path(
+                    &workspace_b.to_string_lossy(),
+                    "source",
+                    "destination",
+                    false,
+                    false,
+                );
+                let _ = complete.send(result);
+            });
+            let independent = finished.recv_timeout(Duration::from_secs(10));
+            // Release before asserting, so a failed isolation check cannot hang.
+            release.send(()).unwrap();
+            slow.join().unwrap().unwrap();
+            other.join().unwrap();
+            independent
+        });
+        independent
+            .expect("an unrelated workspace must complete while the first move is blocked")
+            .unwrap();
+        assert_eq!(
+            fs::read(workspace_a.join("destination")).unwrap(),
+            b"workspace a"
+        );
+        assert_eq!(
+            fs::read(workspace_b.join("destination")).unwrap(),
+            b"workspace b"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn simultaneous_moondesk_moves_preserve_no_overwrite_behavior() {
+        use std::sync::{Arc, Barrier};
+        let root = test_workspace("move-concurrent-requests");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("first"), b"first source").unwrap();
+        fs::write(root.join("second"), b"second source").unwrap();
+        let barrier = Arc::new(Barrier::new(3));
+        let outcomes = std::thread::scope(|scope| {
+            let first_barrier = Arc::clone(&barrier);
+            let first_root = &root;
+            let first = scope.spawn(move || {
+                first_barrier.wait();
+                move_path(
+                    &first_root.to_string_lossy(),
+                    "first",
+                    "destination",
+                    false,
+                    false,
+                )
+            });
+            let second_barrier = Arc::clone(&barrier);
+            let second_root = &root;
+            let second = scope.spawn(move || {
+                second_barrier.wait();
+                move_path(
+                    &second_root.to_string_lossy(),
+                    "second",
+                    "destination",
+                    false,
+                    false,
+                )
+            });
+            barrier.wait();
+            (first.join().unwrap(), second.join().unwrap())
+        });
+        assert_ne!(outcomes.0.is_ok(), outcomes.1.is_ok());
+        if outcomes.0.is_ok() {
+            assert!(!root.join("first").exists());
+            assert_eq!(fs::read(root.join("second")).unwrap(), b"second source");
+            assert_eq!(fs::read(root.join("destination")).unwrap(), b"first source");
+        } else {
+            assert!(!root.join("second").exists());
+            assert_eq!(fs::read(root.join("first")).unwrap(), b"first source");
+            assert_eq!(
+                fs::read(root.join("destination")).unwrap(),
+                b"second source"
+            );
+        }
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn move_path_rejects_overlapping_directories_without_removing_data() {
+        for (source, destination) in [("parent", "parent/child"), ("parent/child", "parent")] {
+            let root = test_workspace("move-overlapping-directories");
+            fs::create_dir_all(root.join("parent/child")).unwrap();
+            fs::write(root.join("parent/keep"), b"parent contents").unwrap();
+            fs::write(root.join("parent/child/payload"), b"child contents").unwrap();
+
+            assert!(move_path(&root.to_string_lossy(), source, destination, true, false).is_err());
+            assert_eq!(
+                fs::read(root.join("parent/keep")).unwrap(),
+                b"parent contents"
+            );
+            assert_eq!(
+                fs::read(root.join("parent/child/payload")).unwrap(),
+                b"child contents"
+            );
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn move_path_preserves_existing_destination_when_source_is_locked() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let root = test_workspace("move-locked-source");
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("source");
+        let destination = root.join("destination");
+        fs::write(&source, b"source contents").unwrap();
+        fs::write(&destination, b"previous destination").unwrap();
+        let locked = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&source)
+            .unwrap();
+
+        assert!(
+            move_path(
+                &root.to_string_lossy(),
+                "source",
+                "destination",
+                true,
+                false
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&source).unwrap(), b"source contents");
+        assert_eq!(fs::read(&destination).unwrap(), b"previous destination");
+        drop(locked);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -2047,7 +2918,7 @@ mod tests {
 
     #[test]
     fn grep_search_backend_marks_truncated_when_an_extra_match_exists() {
-        if !command_available("grep") {
+        if !command_available("grep").expect("probe grep availability") {
             return;
         }
 
@@ -2095,7 +2966,7 @@ mod tests {
 
     #[test]
     fn grep_search_backend_marks_bounded_long_lines_as_truncated() {
-        if !command_available("grep") {
+        if !command_available("grep").expect("probe grep availability") {
             return;
         }
 
@@ -2135,7 +3006,7 @@ mod tests {
 
     #[test]
     fn grep_search_backend_does_not_mark_exact_limit_as_truncated() {
-        if !command_available("grep") {
+        if !command_available("grep").expect("probe grep availability") {
             return;
         }
 

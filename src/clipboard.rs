@@ -137,19 +137,22 @@ async fn paste_from_commands(commands: impl IntoIterator<Item = Command>) -> Opt
             // A successful backend owns the selection, even if its contents are
             // empty or not UTF-8. Never replace it with a different X11 selection.
             Ok(output) => return decode_paste(output),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound
-                        | io::ErrorKind::PermissionDenied
-                        | io::ErrorKind::NotConnected
-                ) => {}
+            Err(error) if clipboard_backend_unavailable(&error) => {}
             // Rejected/oversized output, timeout, or cleanup failure ends this
             // paste attempt. Only an unavailable backend permits fallback.
             Err(_) => return None,
         }
     }
     None
+}
+
+#[cfg(any(test, all(not(target_os = "macos"), not(target_os = "windows"))))]
+fn clipboard_backend_unavailable(error: &io::Error) -> bool {
+    !crate::process_runner::program_cleanup_failed(error)
+        && matches!(
+            error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied | io::ErrorKind::NotConnected
+        )
 }
 
 fn decode_paste(bytes: Vec<u8>) -> Option<String> {
@@ -208,6 +211,38 @@ mod tests {
         );
         assert_eq!(decode_paste(vec![0xff]), None);
         assert_eq!(decode_paste(Vec::new()), None);
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[tokio::test]
+    #[ignore = "writes the real clipboard; requires explicit opt-in on a disposable CI runner"]
+    async fn native_clipboard_roundtrip_preserves_text() {
+        // Refuse before even reading the clipboard unless this disposable CI
+        // invocation explicitly opted in. Never run against a user's desktop.
+        assert!(
+            std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+                && std::env::var("MOONDESK_TEST_NATIVE_CLIPBOARD").as_deref() == Ok("1"),
+            "native clipboard smoke requires explicit opt-in on a disposable GitHub Actions runner"
+        );
+
+        for (name, text) in [
+            ("unicode", "café e\u{301} 界 👩🏽‍💻\r\nline two\n  "),
+            ("replacement", "replacement 界\n"),
+            ("empty", ""),
+        ] {
+            assert!(
+                copy(text).await,
+                "native clipboard copy failed for the {name} fixture"
+            );
+            let actual = paste().await;
+            let expected = (!text.is_empty()).then_some(text);
+            // Do not print clipboard contents even if another process changes
+            // the selection between the native write and read.
+            assert!(
+                actual.as_deref() == expected,
+                "native clipboard contents did not match the {name} fixture"
+            );
+        }
     }
 
     #[tokio::test]
@@ -319,6 +354,26 @@ mod tests {
             !marker.exists(),
             "an empty selection still belongs to its successful backend"
         );
+    }
+
+    #[test]
+    fn cleanup_failure_never_allows_clipboard_backend_fallback() {
+        for kind in [
+            io::ErrorKind::NotFound,
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::NotConnected,
+        ] {
+            assert!(clipboard_backend_unavailable(&io::Error::new(
+                kind,
+                "backend unavailable"
+            )));
+            let error = crate::process_runner::preserve_program_error(
+                io::Error::new(kind, "backend unavailable"),
+                Err(io::Error::other("secondary cleanup failure")),
+            );
+            assert_eq!(error.kind(), kind);
+            assert!(!clipboard_backend_unavailable(&error));
+        }
     }
 
     #[tokio::test]

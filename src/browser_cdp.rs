@@ -637,7 +637,7 @@ impl BrowserCdpTransport {
         }
     }
 
-    #[cfg(all(test, windows))]
+    #[cfg(test)]
     pub async fn pid(&self) -> Option<u32> {
         self.process.lock().await.pid()
     }

@@ -17,13 +17,19 @@ const POLL_LIMIT: Duration = Duration::from_secs(3);
 static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 
 const ROOT_SCRIPT: &str = r#"
-printf '%s\n' "$$" > "$MOON_TEST_DESCENDANT_DIR/root.pid"
+test -d "$MOON_TEST_DESCENDANT_DIR" || exit 0
+printf '%s\n' "$$" > "$MOON_TEST_DESCENDANT_DIR/root.pid" || exit 91
+test ! -e "$MOON_TEST_DESCENDANT_DIR/stop" || exit 0
 /bin/sh -c '
-    printf "%s\n" "$$" > "$MOON_TEST_DESCENDANT_DIR/child.pid"
-    while :; do /bin/sleep 1; done
+    printf "%s\n" "$$" > "$MOON_TEST_DESCENDANT_DIR/child.pid" || exit 91
+    while [ -d "$MOON_TEST_DESCENDANT_DIR" ] && [ ! -e "$MOON_TEST_DESCENDANT_DIR/stop" ]; do
+        /bin/sleep 1
+    done
 ' "$MOON_TEST_DESCENDANT_NONCE" &
 fixture_child=$!
 while [ ! -s "$MOON_TEST_DESCENDANT_DIR/child.pid" ]; do
+    test -d "$MOON_TEST_DESCENDANT_DIR" || exit 0
+    test ! -e "$MOON_TEST_DESCENDANT_DIR/stop" || exit 0
     kill -0 "$fixture_child" 2>/dev/null || exit 91
     /bin/sleep 0.01
 done
@@ -297,27 +303,105 @@ impl Drop for DescendantFixture {
         if !self.owns_directory {
             return;
         }
-        if let Some(root_pid) = self.marker_pid("root.pid")
-            && root_pid != std::process::id()
-        {
-            let candidates = [Some(root_pid), self.marker_pid("child.pid")];
-            let owned_group = candidates.into_iter().flatten().any(|pid| {
-                self.inspect_process(pid)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|identity| {
-                        identity.pgid == root_pid
-                            && !identity.zombie
-                            && identity.description.contains(&self.nonce)
-                    })
-            });
-            if owned_group {
-                // Current nonce-labelled process identity proves group ownership.
-                unsafe {
-                    libc::kill(-(root_pid as i32), libc::SIGKILL);
+        // This independent stop request also works when a regression prevented
+        // the production owner from creating a private process group.
+        let _ = fs::write(self.directory.join("stop"), b"stop");
+        let deadline = Instant::now() + POLL_LIMIT;
+        loop {
+            let root_pid = self.marker_pid("root.pid");
+            let candidates = [root_pid, self.marker_pid("child.pid")];
+            let mut live_owned_process = false;
+            let mut private_group = false;
+            for pid in candidates.into_iter().flatten() {
+                match self.inspect_process(pid) {
+                    Ok(Some(identity))
+                        if !identity.zombie && identity.description.contains(&self.nonce) =>
+                    {
+                        live_owned_process = true;
+                        private_group |= root_pid.is_some_and(|root| {
+                            root != std::process::id() && identity.pgid == root
+                        });
+                    }
+                    Err(_) => live_owned_process = true,
+                    _ => {}
                 }
             }
+            if private_group {
+                if let Some(root_pid) = root_pid {
+                    // Never signal an inherited test-runner group: a live
+                    // nonce-labelled member must prove PGID == our root PID.
+                    unsafe {
+                        libc::kill(-(root_pid as i32), libc::SIGKILL);
+                    }
+                }
+                break;
+            }
+            if !live_owned_process || Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
         }
+        // Fixture loops also stop if this directory disappears, including a
+        // child that had not yet written its PID when cleanup began.
         let _ = fs::remove_dir_all(&self.directory);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cooperative_cleanup_does_not_require_a_private_process_group() {
+        let fixture = DescendantFixture::new("inherited-group-cleanup");
+        let inspection_directory = DescendantFixture::new("cleanup-observer");
+        let observer = DescendantFixture {
+            directory: inspection_directory.directory.clone(),
+            nonce: fixture.nonce.clone(),
+            owns_directory: false,
+        };
+        let mut command = fixture.command(false);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // Deliberately omit process_group: the fixture must never signal the
+        // inherited test-runner group even when that ownership assertion fails.
+        let mut root = command.spawn().unwrap();
+        let deadline = Instant::now() + POLL_LIMIT;
+        let witness = loop {
+            if let Some(witness) = fixture.witness()
+                && let Some(identity) = fixture.inspect_process(witness.child_pid).unwrap()
+                && !identity.zombie
+                && identity.description.contains(&fixture.nonce)
+            {
+                assert_eq!(witness.root_pid, root.id());
+                assert_eq!(identity.pgid, unsafe { libc::getpgrp() } as u32);
+                assert_ne!(identity.pgid, witness.root_pid);
+                break witness;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "inherited-group fixture must start"
+            );
+            thread::sleep(Duration::from_millis(10));
+        };
+        drop(fixture);
+        observer.assert_stopped(witness);
+        let deadline = Instant::now() + POLL_LIMIT;
+        loop {
+            if let Some(status) = root.try_wait().unwrap() {
+                assert!(
+                    status.success(),
+                    "cooperative stop must let the shell exit normally"
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "cooperative fixture root must be reaped"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 }

@@ -2565,7 +2565,11 @@ async fn post_mcp_request(
 
     // Gateway discovery uses a fallback workspace only to build the tool catalog.
     // It must not mark that unrelated workspace connected before a Worker claims it.
-    let observe_workspace = !worker_gateway || req.method == "tools/call";
+    // A modern initialized notification is acknowledged for compatibility but
+    // cannot advance the legacy setup flow or establish connection activity.
+    let observe_workspace = (!worker_gateway || req.method == "tools/call")
+        && !(protocol == crate::mcp_protocol::Protocol::Modern
+            && req.method == "notifications/initialized");
     let request_summary = summarize_request(&body);
     let request_flow_event = request_flow_label(&body);
     if observe_workspace {

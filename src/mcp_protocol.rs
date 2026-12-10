@@ -216,6 +216,8 @@ pub fn validate_http(headers: &HeaderMap, body: &Value) -> Result<Protocol, Prot
     });
     let modern = method == "server/discover"
         || has_modern_envelope
+        || headers.contains_key("mcp-method")
+        || headers.contains_key("mcp-name")
         || version_header.is_some_and(|version| !is_legacy_version(version));
     if !modern {
         // Some legacy clients omit the header. Accept single-message requests
@@ -472,6 +474,25 @@ mod tests {
             assert_eq!(
                 validate_http(&HeaderMap::new(), &body).unwrap_err().code,
                 -32602
+            );
+        }
+    }
+
+    #[test]
+    fn modern_routing_headers_require_a_complete_request_envelope() {
+        let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" });
+        for name in ["mcp-method", "mcp-name"] {
+            let mut partial = HeaderMap::new();
+            partial.insert(name, HeaderValue::from_static("ping"));
+            assert_eq!(validate_http(&partial, &body).unwrap_err().code, -32602);
+            assert_eq!(
+                validate_http(
+                    &partial,
+                    &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+                )
+                .unwrap(),
+                Protocol::Legacy,
+                "routing headers must not change the separate notification path"
             );
         }
     }

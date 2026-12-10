@@ -1471,13 +1471,17 @@ mod tests {
         let fixture = crate::process_test_support::DescendantFixture::new("handoff-inherited");
         let command = fixture.command(true);
         let started = std::time::Instant::now();
-        let operation =
-            std::thread::spawn(move || capture_git_program(command, Duration::from_secs(4)));
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let operation = std::thread::spawn(move || {
+            let result = capture_git_program(command, Duration::from_secs(4));
+            let _ = sender.send(result);
+        });
         let witness = fixture.wait_ready();
-        let error = operation
-            .join()
-            .expect("Git capture worker")
-            .expect_err("descendant holding stdout must respect the deadline");
+        let result = receiver
+            .recv_timeout(Duration::from_secs(6).saturating_sub(started.elapsed()))
+            .expect("independent watchdog must bound the Git capture worker");
+        operation.join().expect("Git capture worker");
+        let error = result.expect_err("descendant holding stdout must respect the deadline");
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
         fixture.assert_stopped(witness);
         assert!(started.elapsed() < Duration::from_secs(8));

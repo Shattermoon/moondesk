@@ -133,7 +133,9 @@ async fn paste_from_commands(commands: impl IntoIterator<Item = Command>) -> Opt
             Err(error)
                 if matches!(
                     error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotConnected
+                    io::ErrorKind::NotFound
+                        | io::ErrorKind::PermissionDenied
+                        | io::ErrorKind::NotConnected
                 ) => {}
             // Rejected/oversized output, timeout, or cleanup failure ends this
             // paste attempt. Only an unavailable backend permits fallback.
@@ -315,6 +317,31 @@ mod tests {
         assert_eq!(result.as_deref(), Some("fallback"));
         assert!(marker.is_file());
         std::fs::remove_file(marker).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn non_executable_clipboard_backend_allows_fallback() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        struct Cleanup(Vec<std::path::PathBuf>);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                for path in &self.0 {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+
+        let marker = fallback_marker();
+        let blocked = marker.with_extension("non-executable");
+        let _cleanup = Cleanup(vec![blocked.clone(), marker.clone()]);
+        std::fs::write(&blocked, "#!/bin/sh\nprintf unexpected").unwrap();
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let result =
+            paste_from_commands([Command::new(&blocked), fallback_marker_command(&marker)]).await;
+        assert_eq!(result.as_deref(), Some("fallback"));
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), "ran");
     }
 
     #[cfg(unix)]

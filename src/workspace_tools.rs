@@ -660,6 +660,25 @@ struct SearchProgramOutput {
     stderr: Vec<u8>,
 }
 
+async fn search_before_deadline<T>(
+    deadline: std::time::Instant,
+    operation: impl std::future::Future<Output = Result<T, SearchBackendError>>,
+) -> Result<T, SearchBackendError> {
+    let result = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), operation).await;
+    // Tokio accepts an immediately ready future even after its deadline.
+    // A completed search still has to satisfy this operation's total budget.
+    if std::time::Instant::now() >= deadline {
+        return Err(SearchBackendError::Failed(
+            "Search process timed out".into(),
+        ));
+    }
+    result.unwrap_or_else(|_| {
+        Err(SearchBackendError::Failed(
+            "Search process timed out".into(),
+        ))
+    })
+}
+
 fn run_search_program(
     command: ProcessCommand,
     deadline: std::time::Instant,
@@ -710,52 +729,50 @@ fn run_search_program(
                     let stderr = child.take_stderr().ok_or_else(|| {
                         SearchBackendError::Failed("Search stderr unavailable".into())
                     })?;
-                    let result =
-                        tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), async {
-                            let consume_stdout = async {
-                                let mut reader = tokio::io::BufReader::new(stdout);
-                                while let Some((line, binary, truncated)) =
-                                    read_bounded_search_line_async(&mut reader)
-                                        .await
-                                        .map_err(SearchBackendError::Failed)?
-                                {
-                                    if !on_line(line, binary, truncated)? {
-                                        child.terminate_tree().await;
-                                        break;
-                                    }
-                                }
-                                child
-                                    .wait()
+                    let result = search_before_deadline(deadline, async {
+                        let consume_stdout = async {
+                            let mut reader = tokio::io::BufReader::new(stdout);
+                            while let Some((line, binary, truncated)) =
+                                read_bounded_search_line_async(&mut reader)
                                     .await
-                                    .map_err(|error| SearchBackendError::Failed(error.to_string()))
-                            };
-                            let consume_stderr = async {
-                                crate::process_runner::read_program_output(
-                                    stderr,
-                                    crate::process_runner::ProgramOutputLimit::Truncate(
-                                        MAX_SEARCH_RESPONSE_BYTES,
-                                    ),
-                                )
+                                    .map_err(SearchBackendError::Failed)?
+                            {
+                                if !on_line(line, binary, truncated)? {
+                                    child.terminate_tree().await;
+                                    break;
+                                }
+                            }
+                            child
+                                .wait()
                                 .await
-                                .map(|(bytes, _)| bytes)
                                 .map_err(|error| SearchBackendError::Failed(error.to_string()))
-                            };
-                            let (status, stderr) =
-                                tokio::try_join!(consume_stdout, consume_stderr)?;
-                            Ok(SearchProgramOutput { status, stderr })
-                        })
-                        .await
-                        .unwrap_or_else(|_| {
-                            Err(SearchBackendError::Failed(
-                                "Search process timed out".into(),
-                            ))
-                        });
+                        };
+                        let consume_stderr = async {
+                            crate::process_runner::read_program_output(
+                                stderr,
+                                crate::process_runner::ProgramOutputLimit::Truncate(
+                                    MAX_SEARCH_RESPONSE_BYTES,
+                                ),
+                            )
+                            .await
+                            .map(|(bytes, _)| bytes)
+                            .map_err(|error| SearchBackendError::Failed(error.to_string()))
+                        };
+                        let (status, stderr) = tokio::try_join!(consume_stdout, consume_stderr)?;
+                        Ok(SearchProgramOutput { status, stderr })
+                    })
+                    .await;
                     if result.is_err() {
                         crate::process_runner::terminate_owned_program(&mut child)
                             .await
                             .map_err(|error| SearchBackendError::Failed(error.to_string()))?;
                     } else {
                         child.disarm().await;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err(SearchBackendError::Failed(
+                            "Search process timed out".into(),
+                        ));
                     }
                     result
                 })
@@ -1469,6 +1486,176 @@ impl Drop for MoveStagingDirectory {
     }
 }
 
+// These operations must refuse an existing entry atomically. A preceding
+// existence check cannot protect a concurrent publisher or rollback destination.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
+fn rename_move_entry_noreplace(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let source = CString::new(source.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "source path contains a NUL byte",
+        )
+    })?;
+    let destination = CString::new(destination.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "destination path contains a NUL byte",
+        )
+    })?;
+    // SAFETY: both paths are valid NUL-terminated buffers for this call.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let outcome = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            source.as_ptr(),
+            libc::AT_FDCWD,
+            destination.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let outcome =
+        unsafe { libc::renamex_np(source.as_ptr(), destination.as_ptr(), libc::RENAME_EXCL) };
+    if outcome == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+fn windows_move_path(path: &Path) -> std::io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+
+    // Match std's support for long paths without following the final entry.
+    let absolute = std::path::absolute(path)?;
+    let mut wide = absolute.as_os_str().encode_wide().collect::<Vec<_>>();
+    if wide.contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "move path contains a NUL byte",
+        ));
+    }
+    if !wide.starts_with(&[92, 92, 63, 92]) && !wide.starts_with(&[92, 92, 46, 92]) {
+        wide = if wide.starts_with(&[92, 92]) {
+            let mut prefix = r"\\?\UNC\".encode_utf16().collect::<Vec<_>>();
+            prefix.extend_from_slice(&wide[2..]);
+            prefix
+        } else {
+            let mut prefix = r"\\?\".encode_utf16().collect::<Vec<_>>();
+            prefix.extend_from_slice(&wide);
+            prefix
+        };
+    }
+    wide.push(0);
+    Ok(wide)
+}
+
+#[cfg(windows)]
+fn rename_move_entry_noreplace(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    let source = windows_move_path(source)?;
+    let destination = windows_move_path(destination)?;
+    // No REPLACE_EXISTING or COPY_ALLOWED: publication is one same-volume,
+    // non-replacing rename, including when the entry is a directory.
+    // SAFETY: both paths are NUL-terminated and live for the duration of the call.
+    if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), 0) } != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(
+    windows,
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+)))]
+fn rename_move_entry_noreplace(_source: &Path, _destination: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "atomic non-replacing move is unsupported on this platform",
+    ))
+}
+
+type MoveEntryIdentity = (u64, u128);
+
+#[cfg(unix)]
+fn move_entry_identity(path: &Path) -> std::io::Result<Option<MoveEntryIdentity>> {
+    use std::os::unix::fs::MetadataExt;
+
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some((metadata.dev(), u128::from(metadata.ino())))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(windows)]
+fn move_entry_identity(path: &Path) -> std::io::Result<Option<MoveEntryIdentity>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_ID_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdInfo,
+        GetFileInformationByHandle, GetFileInformationByHandleEx,
+    };
+
+    let file = match fs::OpenOptions::new()
+        .access_mode(0)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut info = FILE_ID_INFO::default();
+    // SAFETY: the owned handle remains live and info is a correctly sized buffer.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            std::ptr::from_mut(&mut info).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    } != 0
+    {
+        return Ok(Some((
+            info.VolumeSerialNumber,
+            u128::from_le_bytes(info.FileId.Identifier),
+        )));
+    }
+    // Older filesystems may expose only the legacy volume/file-index pair.
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the owned handle remains live and info is a valid output buffer.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Ok(Some((
+        u64::from(info.dwVolumeSerialNumber),
+        u128::from(index),
+    )))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn move_entry_identity(_path: &Path) -> std::io::Result<Option<MoveEntryIdentity>> {
+    Ok(None)
+}
+
 fn move_entry_exists(path: &Path) -> Result<bool, String> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
@@ -1483,8 +1670,24 @@ fn publish_staged_move(
     destination: &Path,
     overwrite: bool,
 ) -> Result<(), String> {
+    publish_staged_move_with_rename(
+        staging,
+        candidate,
+        destination,
+        overwrite,
+        rename_move_entry_noreplace,
+    )
+}
+
+fn publish_staged_move_with_rename(
+    staging: &mut MoveStagingDirectory,
+    candidate: &Path,
+    destination: &Path,
+    overwrite: bool,
+    mut rename_noreplace: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), String> {
     if !move_entry_exists(destination)? {
-        return fs::rename(candidate, destination).map_err(|error| error.to_string());
+        return rename_noreplace(candidate, destination).map_err(|error| error.to_string());
     }
     if !overwrite {
         return Err(format!(
@@ -1496,14 +1699,11 @@ fn publish_staged_move(
     // Keep the previous destination recoverable until the replacement has
     // actually been published, including Windows directory-overwrite failures.
     let backup = staging.path.join("previous");
-    fs::rename(destination, &backup).map_err(|error| error.to_string())?;
-    if let Err(error) = fs::rename(candidate, destination) {
-        let rollback = match move_entry_exists(destination) {
-            Ok(false) => fs::rename(&backup, destination).map_err(|error| error.to_string()),
-            Ok(true) => Err("another path appeared at the destination".to_string()),
-            Err(error) => Err(error),
-        };
-        if let Err(rollback_error) = rollback {
+    rename_noreplace(destination, &backup).map_err(|error| error.to_string())?;
+    if let Err(error) = rename_noreplace(candidate, destination) {
+        // Never restore over a concurrently created destination, even if it
+        // appeared between publication failure and this rollback attempt.
+        if let Err(rollback_error) = rename_noreplace(&backup, destination) {
             staging.preserve = true;
             return Err(format!(
                 "Move publication failed: {error}; could not restore the previous destination: {rollback_error}. The previous destination is preserved at {}",
@@ -1549,8 +1749,32 @@ fn move_with_rename(
     if !overwrite && move_entry_exists(dst)? {
         return Err(format!("Destination already exists: {}", dst.display()));
     }
+    let original_identity = move_entry_identity(src).map_err(|error| error.to_string())?;
+    let same_file_error = || {
+        format!(
+            "Source and destination refer to the same file: {} -> {}",
+            src.display(),
+            dst.display()
+        )
+    };
+    if original_identity.is_some()
+        && move_entry_identity(dst).map_err(|error| error.to_string())? == original_identity
+    {
+        return Err(same_file_error());
+    }
     match rename(src, dst) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            // Unix rename may return success without removing either hardlink.
+            // Check only the original identity: a different file concurrently
+            // created at the old source path must remain untouched and valid.
+            if original_identity.is_some()
+                && move_entry_identity(src).ok().flatten() == original_identity
+                && move_entry_identity(dst).ok().flatten() == original_identity
+            {
+                return Err(same_file_error());
+            }
+            Ok(())
+        }
         Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
             move_across_filesystems_with_copy(src, dst, overwrite, |src, dst| {
                 if fs::symlink_metadata(src)
@@ -1618,7 +1842,13 @@ pub fn move_path(
         ));
     }
 
-    move_with_rename(&src, &dst, overwrite, |from, to| fs::rename(from, to))?;
+    move_with_rename(&src, &dst, overwrite, |from, to| {
+        if overwrite {
+            fs::rename(from, to)
+        } else {
+            rename_move_entry_noreplace(from, to)
+        }
+    })?;
 
     Ok(format!(
         "moved {} -> {}",
@@ -1760,10 +1990,20 @@ mod tests {
         let command = fixture.command(true);
         let started = std::time::Instant::now();
         let deadline = started + std::time::Duration::from_secs(4);
-        let operation =
-            std::thread::spawn(move || run_search_program(command, deadline, |_, _, _| Ok(true)));
+        let (completed, receive) = std::sync::mpsc::sync_channel(1);
+        let operation = std::thread::spawn(move || {
+            let result = run_search_program(command, deadline, |_, _, _| Ok(true));
+            let _ = completed.send(result);
+        });
         let witness = fixture.wait_ready();
-        let error = operation.join().expect("search worker").unwrap_err();
+        // An independent observer must be able to fail even if a synchronous
+        // pipe read or the worker's runtime is stuck.
+        let watchdog = started + std::time::Duration::from_secs(8);
+        let error = receive
+            .recv_timeout(watchdog.saturating_duration_since(std::time::Instant::now()))
+            .expect("search must return before its independent inherited-pipe watchdog")
+            .unwrap_err();
+        operation.join().expect("search worker");
         assert!(
             matches!(error, SearchBackendError::Failed(message) if message.contains("timed out"))
         );
@@ -1790,6 +2030,29 @@ mod tests {
         assert!(!output.status.success());
         fixture.assert_stopped(witness.expect("cutoff must observe a live descendant"));
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn search_deadline_rejects_ready_result_after_expiry() {
+        let deadline = std::time::Instant::now();
+        let error = search_before_deadline(
+            deadline,
+            std::future::ready(Ok::<_, SearchBackendError>("ready")),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, SearchBackendError::Failed(message) if message.contains("timed out"))
+        );
+        assert_eq!(
+            search_before_deadline(
+                std::time::Instant::now() + std::time::Duration::from_secs(5),
+                std::future::ready(Ok::<_, SearchBackendError>("ready")),
+            )
+            .await
+            .unwrap(),
+            "ready"
+        );
     }
 
     #[test]
@@ -1824,6 +2087,214 @@ mod tests {
         assert!(workspace_root.join("sentinel.txt").exists());
 
         let _ = fs::remove_dir_all(workspace_root);
+    }
+
+    #[test]
+    fn move_rejects_hardlinked_names_without_removing_either_entry() {
+        let root = test_workspace("move-hardlink-identity");
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("source");
+        let destination = root.join("destination");
+        fs::write(&source, b"shared contents").unwrap();
+        fs::hard_link(&source, &destination).unwrap();
+        let workspace = root.to_string_lossy();
+
+        let error = move_path(&workspace, "source", "destination", true, false).unwrap_err();
+        assert!(error.contains("same file"));
+        assert_eq!(fs::read(&source).unwrap(), b"shared contents");
+        assert_eq!(fs::read(&destination).unwrap(), b"shared contents");
+        assert_eq!(
+            move_entry_identity(&source).unwrap(),
+            move_entry_identity(&destination).unwrap()
+        );
+
+        // Equal bytes do not make two distinct entries the same file.
+        let different = root.join("different");
+        fs::write(&different, b"shared contents").unwrap();
+        let different_identity = move_entry_identity(&different).unwrap();
+        move_path(&workspace, "different", "destination", true, false).unwrap();
+        assert!(!different.exists());
+        assert_eq!(
+            move_entry_identity(&destination).unwrap(),
+            different_identity
+        );
+        assert_eq!(fs::read(&source).unwrap(), b"shared contents");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn successful_move_preserves_a_different_new_file_at_the_old_source() {
+        let root = test_workspace("move-concurrent-source");
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("source");
+        let destination = root.join("destination");
+        fs::write(&source, b"original contents").unwrap();
+        move_with_rename(&source, &destination, true, |from, to| {
+            fs::rename(from, to)?;
+            fs::write(from, b"new concurrent file")
+        })
+        .unwrap();
+        assert_eq!(fs::read(&source).unwrap(), b"new concurrent file");
+        assert_eq!(fs::read(&destination).unwrap(), b"original contents");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_rejects_a_hardlink_noop_created_during_rename() {
+        let root = test_workspace("move-hardlink-race");
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("source");
+        let destination = root.join("destination");
+        fs::write(&source, b"original contents").unwrap();
+        let error = move_with_rename(&source, &destination, true, |from, to| {
+            fs::hard_link(from, to)?;
+            fs::rename(from, to)
+        })
+        .unwrap_err();
+        assert!(error.contains("same file"));
+        assert_eq!(fs::read(&source).unwrap(), b"original contents");
+        assert_eq!(fs::read(&destination).unwrap(), b"original contents");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_identity_does_not_follow_the_final_symlink() {
+        let root = test_workspace("move-symlink-identity");
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("source");
+        let destination = root.join("destination");
+        fs::write(&source, b"original contents").unwrap();
+        std::os::unix::fs::symlink(&source, &destination).unwrap();
+        assert_ne!(
+            move_entry_identity(&source).unwrap(),
+            move_entry_identity(&destination).unwrap()
+        );
+        move_with_rename(&source, &destination, true, |from, to| fs::rename(from, to)).unwrap();
+        assert!(!source.exists());
+        assert!(
+            !fs::symlink_metadata(&destination)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(&destination).unwrap(), b"original contents");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn exclusive_move_preserves_existing_files_and_directories() {
+        let root = test_workspace("move-exclusive-publication");
+        fs::create_dir_all(&root).unwrap();
+        for directory in [false, true] {
+            let source = root.join(format!("source-{directory}"));
+            let destination = root.join(format!("destination-{directory}"));
+            let published = root.join(format!("published-{directory}"));
+            if directory {
+                fs::create_dir(&source).unwrap();
+                fs::write(source.join("payload"), b"source contents").unwrap();
+                fs::create_dir(&destination).unwrap();
+            } else {
+                fs::write(&source, b"source contents").unwrap();
+                fs::write(&destination, b"existing contents").unwrap();
+            }
+            assert!(rename_move_entry_noreplace(&source, &destination).is_err());
+            if directory {
+                assert_eq!(
+                    fs::read(source.join("payload")).unwrap(),
+                    b"source contents"
+                );
+                assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
+            } else {
+                assert_eq!(fs::read(&source).unwrap(), b"source contents");
+                assert_eq!(fs::read(&destination).unwrap(), b"existing contents");
+            }
+            rename_move_entry_noreplace(&source, &published).unwrap();
+            assert!(!source.exists());
+            let payload = if directory {
+                published.join("payload")
+            } else {
+                published
+            };
+            assert_eq!(fs::read(payload).unwrap(), b"source contents");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn staged_publication_preserves_a_destination_created_at_the_rename_boundary() {
+        let root = test_workspace("move-publication-race");
+        fs::create_dir_all(&root).unwrap();
+        let destination = root.join("destination");
+        let staging_path;
+        {
+            let mut staging = MoveStagingDirectory::create(&destination).unwrap();
+            staging_path = staging.path.clone();
+            let candidate = staging.path.join("entry");
+            fs::write(&candidate, b"candidate contents").unwrap();
+            let mut attempts = 0;
+            let error = publish_staged_move_with_rename(
+                &mut staging,
+                &candidate,
+                &destination,
+                false,
+                |from, to| {
+                    attempts += 1;
+                    fs::write(to, b"concurrent destination").unwrap();
+                    rename_move_entry_noreplace(from, to)
+                },
+            );
+            assert!(error.is_err());
+            assert_eq!(attempts, 1);
+            assert_eq!(fs::read(&candidate).unwrap(), b"candidate contents");
+            assert_eq!(fs::read(&destination).unwrap(), b"concurrent destination");
+        }
+        assert!(!staging_path.exists());
+        assert_eq!(fs::read(&destination).unwrap(), b"concurrent destination");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rollback_preserves_a_destination_created_at_the_restore_boundary() {
+        let root = test_workspace("move-rollback-race");
+        fs::create_dir_all(&root).unwrap();
+        let destination = root.join("destination");
+        fs::write(&destination, b"previous destination").unwrap();
+        let staging_path;
+        {
+            let mut staging = MoveStagingDirectory::create(&destination).unwrap();
+            staging_path = staging.path.clone();
+            let backup = staging.path.join("previous");
+            let absent_candidate = staging.path.join("absent");
+            let mut attempts = 0;
+            let error = publish_staged_move_with_rename(
+                &mut staging,
+                &absent_candidate,
+                &destination,
+                true,
+                |from, to| {
+                    attempts += 1;
+                    if from == backup.as_path() {
+                        fs::write(to, b"concurrent destination").unwrap();
+                    }
+                    rename_move_entry_noreplace(from, to)
+                },
+            )
+            .unwrap_err();
+            assert_eq!(attempts, 3);
+            assert!(error.contains("preserved at"));
+            assert!(error.contains(backup.to_string_lossy().as_ref()));
+            assert_eq!(fs::read(&destination).unwrap(), b"concurrent destination");
+            assert_eq!(fs::read(&backup).unwrap(), b"previous destination");
+        }
+        assert!(staging_path.exists());
+        assert_eq!(fs::read(&destination).unwrap(), b"concurrent destination");
+        assert_eq!(
+            fs::read(staging_path.join("previous")).unwrap(),
+            b"previous destination"
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

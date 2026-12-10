@@ -504,7 +504,7 @@ Use read-only mode when mutation is unnecessary. For untrusted code, use a VM or
 
 Each available workspace that is accepting requests shows **READY** after a successful connection handshake or tool exchange. Routine requests and a client's repeated initialization do not reopen the setup screen, and an idle ready workspace stays ready. An unfinished handshake shows **CONNECTING** for up to 15 seconds, then returns to **WAITING**; that timeout does not mean the connection succeeded. While viewing a single workspace, press **A** to return to All workspaces, including during connector setup.
 
-Restarting the host or tunnel, including a tunnel restart after changing the ngrok domain, clears connection readiness for every workspace. Rotating one workspace's MCP URL or explicitly resetting that workspace clears only its readiness. Unavailable or draining workspaces do not count as ready; their stored handshake state is retained until a connection reset.
+Restarting the host or tunnel, including a tunnel restart after changing the ngrok domain, clears connection readiness for every workspace. Rotating a workspace's MCP URL from the workspace manager clears only that workspace's readiness. Unavailable or draining workspaces do not count as ready; their stored handshake state is retained until a connection reset.
 
 MoonDesk accepts the `2025-11-25` and `2025-06-18` legacy MCP protocols and the `2026-07-28` per-request protocol, including `server/discover`. Headerless legacy compatibility accepts single JSON-RPC messages only; JSON-RPC batches are not supported. Connections share a stateless HTTP endpoint, so one client's close request cannot disconnect another client's work.
 

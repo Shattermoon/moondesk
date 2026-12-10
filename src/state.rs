@@ -2652,18 +2652,38 @@ pub async fn remove_workspace(
     state: &SharedState,
     workspace_id: &WorkspaceId,
 ) -> Result<(), String> {
-    let workspace_id = workspace_id.clone();
-    owned_config_operation(state, move |state| async move {
-        remove_workspace_owned(&state, &workspace_id).await
-    })
-    .await
-    .map_err(|error| format!("workspace removal task failed: {error}"))?
+    remove_workspace_with_commit_hook(state, workspace_id, || {}).await
 }
 
-async fn remove_workspace_owned(
+async fn remove_workspace_with_commit_hook<F>(
     state: &SharedState,
     workspace_id: &WorkspaceId,
-) -> Result<(), String> {
+    before_commit: F,
+) -> Result<(), String>
+where
+    F: FnOnce() + Send + 'static,
+{
+    let workspace_id = workspace_id.clone();
+    // The caller retains this sender while awaiting the owned operation. Dropping
+    // that caller (including TERM/HUP shutdown) cancels only reversible draining.
+    let (caller_lifetime, caller_cancelled) = tokio::sync::oneshot::channel::<()>();
+    let result = owned_config_operation(state, move |state| async move {
+        remove_workspace_owned(&state, &workspace_id, caller_cancelled, before_commit).await
+    })
+    .await;
+    drop(caller_lifetime);
+    result.map_err(|error| format!("workspace removal task failed: {error}"))?
+}
+
+async fn remove_workspace_owned<F>(
+    state: &SharedState,
+    workspace_id: &WorkspaceId,
+    mut caller_cancelled: tokio::sync::oneshot::Receiver<()>,
+    before_commit: F,
+) -> Result<(), String>
+where
+    F: FnOnce() + Send + 'static,
+{
     let (runtime, command_jobs, worker_broker, managed_chat_broker, proposed) = {
         let app = state.lock().await;
         if app.workspaces.len() <= 1 {
@@ -2706,22 +2726,40 @@ async fn remove_workspace_owned(
     // and are allowed to finish without killing already-running background jobs.
     command_jobs.begin_workspace_removal(workspace_id).await?;
     runtime.revoke();
-    if tokio::time::timeout(WORKSPACE_DRAIN_TIMEOUT, runtime.wait_for_drain())
-        .await
-        .is_err()
-    {
+    let cancellation_error =
+        "workspace removal was cancelled before persistence and the workspace was re-enabled";
+    let drain_error = tokio::select! {
+        biased;
+        _ = &mut caller_cancelled => Some(cancellation_error.to_string()),
+        result = tokio::time::timeout(WORKSPACE_DRAIN_TIMEOUT, runtime.wait_for_drain()) => {
+            result.err().map(|_| format!(
+                "timed out after {} seconds waiting for in-flight workspace requests to finish; workspace removal was aborted and the workspace was re-enabled",
+                WORKSPACE_DRAIN_TIMEOUT.as_secs()
+            ))
+        }
+    };
+    // Cancellation can race the last request releasing its lease. Check once
+    // more before entering persistence, with no intervening await on success.
+    let drain_error = drain_error.or_else(|| match caller_cancelled.try_recv() {
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty) => None,
+        _ => Some(cancellation_error.to_string()),
+    });
+    if let Some(error) = drain_error {
+        // Rollback remains owned until both admission gates are restored, so a
+        // shutdown flush cannot overtake an abandoned removal's cleanup.
         command_jobs.abort_workspace_removal(workspace_id).await;
         runtime.enable();
-        return Err(format!(
-            "timed out after {} seconds waiting for in-flight workspace requests to finish; workspace removal was aborted and the workspace was re-enabled",
-            WORKSPACE_DRAIN_TIMEOUT.as_secs()
-        ));
+        return Err(error);
     }
 
+    // Once persistence is entered, ignore caller cancellation and retain the
+    // mutation guard through commit, cleanup, and in-memory publication.
     // No irreversible job cancellation happens until the registry removal is
     // durable. A persistence failure therefore restores normal request/job
     // admission without changing the workspace's running commands.
-    if let Err(error) = persist_workspace_registry(config, path).await {
+    if let Err(error) =
+        persist_workspace_registry_with_commit_hook(config, path, before_commit).await
+    {
         command_jobs.abort_workspace_removal(workspace_id).await;
         runtime.enable();
         return Err(format!(
@@ -3368,6 +3406,162 @@ mod tests {
         );
         let _ = fs::remove_file(config_path);
         let _ = fs::remove_dir_all(workspace);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_removal_drain_rolls_back_before_final_flush() {
+        let (app, primary_root, config_path) = test_app("cancelled-removal-drain");
+        let state = Arc::new(Mutex::new(app));
+        let secondary_root = std::env::temp_dir().join(format!(
+            "moondesk-cancelled-removal-drain-secondary-{}",
+            Uuid::new_v4()
+        ));
+        fs::create_dir_all(&secondary_root).unwrap();
+        let added = add_workspace(&state, "Secondary".into(), secondary_root.clone())
+            .await
+            .unwrap();
+        let (runtime, manager) = {
+            let mut app = state.lock().await;
+            app.theme = "paper".into();
+            app.mark_config_dirty();
+            (
+                app.workspace_runtimes.get(&added.id).unwrap().clone(),
+                app.command_jobs.clone(),
+            )
+        };
+        // Keep a foreground request leased throughout cancellation and the final
+        // flush, reproducing a long Worker collect without waiting for its timer.
+        let lease = runtime
+            .try_acquire()
+            .expect("hold a foreground request lease");
+        let task_state = state.clone();
+        let workspace_id = added.id.clone();
+        let removal =
+            tokio::spawn(async move { remove_workspace(&task_state, &workspace_id).await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while runtime.accepting_requests() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("removal should enter its reversible drain");
+        assert_eq!(runtime.in_flight_requests(), 1);
+
+        removal.abort();
+        assert!(removal.await.unwrap_err().is_cancelled());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), flush_config(&state, false))
+                .await
+                .expect("cancelled drain must release final flush while the lease remains held")
+                .unwrap()
+        );
+        assert_eq!(runtime.in_flight_requests(), 1);
+        assert!(runtime.accepting_requests());
+        let additional_lease = runtime
+            .try_acquire()
+            .expect("request admission was restored");
+        drop(additional_lease);
+        manager
+            .begin_workspace_removal(&added.id)
+            .await
+            .expect("cancelled removal must clear the command admission marker");
+        manager.abort_workspace_removal(&added.id).await;
+
+        let saved = AppConfig::load_from_path(&config_path).unwrap();
+        assert_eq!(saved.theme, "paper");
+        assert!(
+            saved
+                .workspaces
+                .iter()
+                .any(|workspace| workspace.id == added.id)
+        );
+        assert!(
+            state
+                .lock()
+                .await
+                .workspaces
+                .iter()
+                .any(|workspace| workspace.id == added.id)
+        );
+        drop(lease);
+        let _ = fs::remove_file(config_path);
+        let _ = fs::remove_dir_all(secondary_root);
+        let _ = fs::remove_dir_all(primary_root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_removal_commit_finishes_before_final_flush() {
+        let (app, primary_root, config_path) = test_app("cancelled-removal-commit");
+        let state = Arc::new(Mutex::new(app));
+        let secondary_root = std::env::temp_dir().join(format!(
+            "moondesk-cancelled-removal-commit-secondary-{}",
+            Uuid::new_v4()
+        ));
+        fs::create_dir_all(&secondary_root).unwrap();
+        let added = add_workspace(&state, "Secondary".into(), secondary_root.clone())
+            .await
+            .unwrap();
+        let runtime = state
+            .lock()
+            .await
+            .workspace_runtimes
+            .get(&added.id)
+            .unwrap()
+            .clone();
+        let (hook, started, release) = controlled_config_commit();
+        let task_state = state.clone();
+        let workspace_id = added.id.clone();
+        let removal = tokio::spawn(async move {
+            remove_workspace_with_commit_hook(&task_state, &workspace_id, hook).await
+        });
+        tokio::time::timeout(Duration::from_secs(5), started)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!runtime.accepting_requests());
+        removal.abort();
+        assert!(removal.await.unwrap_err().is_cancelled());
+
+        let final_state = state.clone();
+        let mut final_flush = tokio::spawn(async move { flush_config(&final_state, false).await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut final_flush)
+                .await
+                .is_err(),
+            "entered persistence retains ownership until commit and publication finish"
+        );
+        release.send(()).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), final_flush)
+                .await
+                .expect("final flush should finish after removal publication")
+                .unwrap()
+                .unwrap()
+        );
+        {
+            let app = state.lock().await;
+            assert!(
+                !app.workspaces
+                    .iter()
+                    .any(|workspace| workspace.id == added.id)
+            );
+            assert!(!app.workspace_runtimes.contains_key(&added.id));
+        }
+        let saved = AppConfig::load_from_path(&config_path).unwrap();
+        assert!(
+            !saved
+                .workspaces
+                .iter()
+                .any(|workspace| workspace.id == added.id)
+        );
+        assert_eq!(saved.workspaces.len(), 1);
+        assert!(
+            !runtime.accepting_requests(),
+            "committed removal must stay revoked"
+        );
+        let _ = fs::remove_file(config_path);
+        let _ = fs::remove_dir_all(secondary_root);
+        let _ = fs::remove_dir_all(primary_root);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

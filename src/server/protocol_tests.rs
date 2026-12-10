@@ -241,6 +241,109 @@ async fn legacy_handshake_repetition_and_mixed_protocol_requests_do_not_reset_re
 }
 
 #[tokio::test]
+async fn modern_initialized_notification_does_not_complete_legacy_setup() {
+    let fixture = Fixture::new().await;
+    let response = fixture
+        .send(
+            &fixture.workspace_url,
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": { "protocolVersion": "2025-11-25", "capabilities": {} }
+            }),
+            HeaderMap::new(),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!fixture.ready().await);
+    let before = {
+        let app = fixture.app.lock().await;
+        let flow = app
+            .flows
+            .iter()
+            .find(|flow| flow.workspace_id == fixture.workspace_id)
+            .unwrap();
+        assert!(flow.bootstrap_status_active);
+        (
+            app.request_count,
+            flow.events.clone(),
+            flow.bootstrap_completed_steps,
+            flow.bootstrap_pending_steps.clone(),
+            flow.bootstrap_status_active,
+        )
+    };
+    let notification = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+    let mut modern = HeaderMap::new();
+    modern.insert(
+        "mcp-protocol-version",
+        HeaderValue::from_static(MODERN_PROTOCOL_VERSION),
+    );
+    let response = fixture
+        .send(&fixture.workspace_url, notification.clone(), modern)
+        .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert!(response.bytes().await.unwrap().is_empty());
+    assert!(!fixture.ready().await);
+    let after = {
+        let app = fixture.app.lock().await;
+        let flow = app
+            .flows
+            .iter()
+            .find(|flow| flow.workspace_id == fixture.workspace_id)
+            .unwrap();
+        (
+            app.request_count,
+            flow.events.clone(),
+            flow.bootstrap_completed_steps,
+            flow.bootstrap_pending_steps.clone(),
+            flow.bootstrap_status_active,
+        )
+    };
+    assert_eq!(
+        after, before,
+        "modern notification must not advance legacy setup"
+    );
+    let response = fixture
+        .send(&fixture.workspace_url, notification, HeaderMap::new())
+        .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert!(
+        fixture.ready().await,
+        "the legacy notification must still complete setup"
+    );
+}
+
+#[tokio::test]
+async fn partial_modern_routing_headers_cannot_execute_legacy_mutations() {
+    let fixture = Fixture::new().await;
+    for (name, value) in [("mcp-method", "tools/call"), ("mcp-name", "write")] {
+        let mut partial = HeaderMap::new();
+        partial.insert(name, HeaderValue::from_static(value));
+        let response = fixture
+            .send(
+                &fixture.workspace_url,
+                json!({
+                    "jsonrpc": "2.0", "id": name, "method": "tools/call",
+                    "params": { "name": "write", "arguments": {
+                        "path": "must-not-exist.txt", "content": "bad"
+                    }}
+                }),
+                partial,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let payload = body(response).await;
+        assert_eq!(payload["id"], name);
+        assert_eq!(payload["error"]["code"], -32602);
+        assert!(!fixture.workspace.join("must-not-exist.txt").exists());
+    }
+    assert!(!fixture.ready().await);
+    let app = fixture.app.lock().await;
+    assert_eq!(app.request_count, 0);
+    assert!(!app.remote_connected);
+    assert!(app.flows.is_empty());
+}
+
+#[tokio::test]
 async fn malformed_modern_requests_cannot_run_tools_or_establish_connection() {
     let fixture = Fixture::new().await;
     let write = modern_body(

@@ -10,6 +10,8 @@ use tokio::time::{Duration, timeout};
 
 const READ_CHUNK_BYTES: usize = 8 * 1024;
 pub const MAX_COMMAND_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
+#[cfg(unix)]
+const UNIX_TERMINATION_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
 pub struct ProcessRunResult {
@@ -60,12 +62,50 @@ impl SpawnedProcess {
     }
 
     pub async fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
+        #[cfg(unix)]
+        {
+            // Match Tokio's wait contract before observing exit ourselves.
+            drop(self.child.stdin.take());
+            if self.tree.is_armed() {
+                if self.child.id().is_none() {
+                    // Tokio already cached/reaped this child. Its numeric PID
+                    // must never be used to signal a possibly reused group.
+                    self.tree.armed = false;
+                } else {
+                    let observation = wait_for_unreaped_child_exit(self.tree.pid);
+                    let still_owned = if self.tree.termination_requested {
+                        timeout(UNIX_TERMINATION_TIMEOUT, observation)
+                            .await
+                            .map_err(|_| {
+                                io::Error::new(
+                                    io::ErrorKind::TimedOut,
+                                    "native program did not exit after termination",
+                                )
+                            })??
+                    } else {
+                        observation.await?
+                    };
+                    if still_owned {
+                        // The leader is still an unreaped child here. Finish
+                        // group cleanup and release its identity without an
+                        // await between the last signal and disarming.
+                        self.tree.finish_unix_group(terminate_process_tree);
+                    } else {
+                        self.tree.armed = false;
+                    }
+                }
+            }
+        }
         self.child.wait().await
     }
 
     /// Terminate the root process and all descendants owned by this command.
     pub async fn terminate_tree(&mut self) {
         self.tree.terminate().await;
+        #[cfg(unix)]
+        if !self.tree.is_armed() {
+            return;
+        }
         // Job-object / process-group termination should already include the
         // root, but keep Tokio's direct kill as a best-effort fallback.
         let _ = self.child.start_kill();
@@ -82,8 +122,19 @@ impl SpawnedProcess {
 impl Drop for SpawnedProcess {
     fn drop(&mut self) {
         if self.tree.is_armed() {
-            self.tree.terminate_blocking();
-            let _ = self.child.start_kill();
+            #[cfg(unix)]
+            {
+                let child = &mut self.child;
+                self.tree
+                    .terminate_unix_blocking(terminate_process_tree, || {
+                        let _ = child.start_kill();
+                    });
+            }
+            #[cfg(not(unix))]
+            {
+                self.tree.terminate_blocking();
+                let _ = self.child.start_kill();
+            }
         }
     }
 }
@@ -92,6 +143,8 @@ impl Drop for SpawnedProcess {
 struct ProcessTreeGuard {
     pid: u32,
     armed: bool,
+    #[cfg(unix)]
+    termination_requested: bool,
     #[cfg(windows)]
     job_handle: Option<usize>,
 }
@@ -99,7 +152,12 @@ struct ProcessTreeGuard {
 impl ProcessTreeGuard {
     #[cfg(not(windows))]
     fn new(pid: u32) -> Self {
-        Self { pid, armed: true }
+        Self {
+            pid,
+            armed: true,
+            #[cfg(unix)]
+            termination_requested: false,
+        }
     }
 
     #[cfg(windows)]
@@ -115,6 +173,36 @@ impl ProcessTreeGuard {
         self.armed
     }
 
+    #[cfg(unix)]
+    fn request_unix_termination(&mut self, signal_group: impl FnOnce(u32)) {
+        if !self.armed {
+            return;
+        }
+        match unreaped_child_state(self.pid) {
+            Ok(UnreapedChildState::Reaped) => self.armed = false,
+            Ok(UnreapedChildState::Running | UnreapedChildState::Exited) => {
+                self.termination_requested = true;
+                signal_group(self.pid);
+                // A fork can race this first group signal. Ownership remains
+                // armed until wait observes leader exit without reaping it.
+            }
+            Err(_) => {}
+        }
+    }
+
+    #[cfg(unix)]
+    fn finish_unix_group(&mut self, signal_group: impl FnOnce(u32)) {
+        if self.armed
+            && matches!(
+                unreaped_child_state(self.pid),
+                Ok(UnreapedChildState::Running | UnreapedChildState::Exited)
+            )
+        {
+            signal_group(self.pid);
+        }
+        self.armed = false;
+    }
+
     async fn disarm(&mut self) {
         if !self.armed {
             return;
@@ -127,7 +215,9 @@ impl ProcessTreeGuard {
                 terminate_process_tree_async(self.pid).await;
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(unix)]
+        self.finish_unix_group(terminate_process_tree);
+        #[cfg(not(any(windows, unix)))]
         terminate_process_tree(self.pid);
         self.armed = false;
     }
@@ -142,9 +232,60 @@ impl ProcessTreeGuard {
                 terminate_process_tree_async(self.pid).await;
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(unix)]
+        self.request_unix_termination(terminate_process_tree);
+        #[cfg(not(any(windows, unix)))]
         terminate_process_tree(self.pid);
-        self.armed = false;
+        #[cfg(not(unix))]
+        {
+            self.armed = false;
+        }
+    }
+
+    #[cfg(unix)]
+    fn terminate_unix_blocking(
+        &mut self,
+        mut signal_group: impl FnMut(u32),
+        kill_root: impl FnOnce(),
+    ) {
+        if !self.armed {
+            return;
+        }
+        let deadline = std::time::Instant::now() + UNIX_TERMINATION_TIMEOUT;
+        match unreaped_child_state(self.pid) {
+            Ok(UnreapedChildState::Running | UnreapedChildState::Exited) => {
+                self.termination_requested = true;
+                signal_group(self.pid);
+                // The verified direct-root fallback must precede observation.
+                // Neither this signal nor WNOWAIT releases the leader identity.
+                kill_root();
+            }
+            Ok(UnreapedChildState::Reaped) | Err(_) => {
+                self.armed = false;
+                return;
+            }
+        }
+
+        loop {
+            match unreaped_child_state(self.pid) {
+                Ok(UnreapedChildState::Exited) => break,
+                Ok(UnreapedChildState::Reaped) => {
+                    self.armed = false;
+                    return;
+                }
+                Ok(UnreapedChildState::Running) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(
+                        std::time::Duration::from_millis(1)
+                            .min(deadline.saturating_duration_since(std::time::Instant::now())),
+                    );
+                }
+                Ok(UnreapedChildState::Running) | Err(_) => break,
+            }
+        }
+        // A completed exit closes the first signal's fork window. On deadline
+        // expiry this is a final best-effort signal while the leader remains
+        // unreaped; Drop must not block indefinitely or signal a reused PGID.
+        self.finish_unix_group(signal_group);
     }
 
     fn terminate_blocking(&mut self) {
@@ -157,7 +298,9 @@ impl ProcessTreeGuard {
                 terminate_process_tree_blocking(self.pid);
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(unix)]
+        self.terminate_unix_blocking(terminate_process_tree, || {});
+        #[cfg(not(any(windows, unix)))]
         terminate_process_tree(self.pid);
         self.armed = false;
     }
@@ -166,6 +309,70 @@ impl ProcessTreeGuard {
 impl Drop for ProcessTreeGuard {
     fn drop(&mut self) {
         self.terminate_blocking();
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnreapedChildState {
+    Running,
+    Exited,
+    Reaped,
+}
+
+#[cfg(unix)]
+fn unreaped_child_state(pid: u32) -> io::Result<UnreapedChildState> {
+    loop {
+        // Zeroing also makes the no-event WNOHANG result unambiguous on POSIX
+        // implementations that leave fields unchanged when no child exited.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if result == 0 {
+            let observed_pid = unsafe { info.si_pid() };
+            return if observed_pid == 0 {
+                Ok(UnreapedChildState::Running)
+            } else if observed_pid == pid as libc::pid_t {
+                Ok(UnreapedChildState::Exited)
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "native wait returned an unexpected child identity",
+                ))
+            };
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ECHILD) {
+            return Ok(UnreapedChildState::Reaped);
+        }
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn wait_for_unreaped_child_exit(pid: u32) -> io::Result<bool> {
+    use tokio::signal::unix::{SignalKind, signal};
+    // Subscribe before checking so exit between the check and recv cannot lose
+    // its notification. Tokio's Child remains unpolled and retains the leader.
+    let mut exits = signal(SignalKind::child())?;
+    loop {
+        match unreaped_child_state(pid)? {
+            UnreapedChildState::Exited => return Ok(true),
+            UnreapedChildState::Reaped => return Ok(false),
+            UnreapedChildState::Running => {
+                if exits.recv().await.is_none() {
+                    return Err(io::Error::other("native child exit notifications closed"));
+                }
+            }
+        }
     }
 }
 
@@ -618,12 +825,14 @@ pub async fn capture_owned_program(
         .ok_or_else(|| io::Error::other("native program stderr unavailable"))?;
     let result = timeout(deadline, async {
         let write_input = write_program_input(stdin, input);
-        let (_, (stdout, stdout_truncated), (stderr, _), status) = tokio::try_join!(
+        // Keep an exited leader unreaped while inherited pipes are still
+        // open. Timeout cleanup can then signal its original owned group.
+        let (_, (stdout, stdout_truncated), (stderr, _)) = tokio::try_join!(
             write_input,
             read_program_output(stdout, limit),
             read_program_output(stderr, limit),
-            child.wait(),
         )?;
+        let status = child.wait().await?;
         Ok(CapturedProgramOutput {
             output: std::process::Output {
                 status,
@@ -675,6 +884,141 @@ pub fn capture_owned_program_blocking(
 #[cfg(test)]
 mod bounded_program_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_blocking_cleanup_finishes_a_missed_signal_before_reaping() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let fixture = crate::process_test_support::DescendantFixture::new("blocking-missed-signal");
+        let mut process = spawn_owned_program(Command::from(fixture.command(false))).unwrap();
+        let witness = fixture.wait_ready_async().await;
+        let started = std::time::Instant::now();
+        let mut group_signals = 0;
+        let child = &mut process.child;
+        process.tree.terminate_unix_blocking(
+            |pid| {
+                assert_eq!(pid, witness.root_pid);
+                group_signals += 1;
+                if group_signals == 2 {
+                    assert_eq!(
+                        unreaped_child_state(pid).unwrap(),
+                        UnreapedChildState::Exited,
+                        "the leader must remain unreaped through the final signal",
+                    );
+                    terminate_process_tree(pid);
+                }
+                // The first callback models a descendant missed by the first
+                // group signal. The real root fallback still terminates it.
+            },
+            || child.start_kill().unwrap(),
+        );
+        assert_eq!(group_signals, 2);
+        assert!(!process.tree.is_armed());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            unreaped_child_state(witness.root_pid).unwrap(),
+            UnreapedChildState::Exited
+        );
+        let status = process.wait().await.unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+
+        process.tree.armed = true;
+        process.tree.terminate_unix_blocking(
+            |_| panic!("a reaped leader must not receive another group signal"),
+            || panic!("a reaped leader must not receive a direct-root signal"),
+        );
+        assert!(!process.tree.is_armed());
+        assert_eq!(process.wait().await.unwrap(), status);
+        fixture.assert_stopped_async(witness).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_blocking_cleanup_has_a_finite_budget_when_signals_make_no_progress() {
+        let fixture =
+            crate::process_test_support::DescendantFixture::new("blocking-cleanup-budget");
+        let mut process = spawn_owned_program(Command::from(fixture.command(false))).unwrap();
+        let witness = fixture.wait_ready_async().await;
+        let started = std::time::Instant::now();
+        let mut group_signals = 0;
+        process.tree.terminate_unix_blocking(
+            |pid| {
+                assert_eq!(pid, witness.root_pid);
+                group_signals += 1;
+                // Model signals that have not yet caused leader exit.
+            },
+            || {},
+        );
+        let elapsed = started.elapsed();
+        // Restore the still-owned test guard before assertions or real cleanup.
+        // No production child ownership is transferred to a detached task.
+        process.tree.armed = true;
+        assert_eq!(group_signals, 2);
+        assert!(elapsed >= UNIX_TERMINATION_TIMEOUT);
+        assert!(elapsed < Duration::from_secs(3));
+        assert_eq!(
+            unreaped_child_state(witness.root_pid).unwrap(),
+            UnreapedChildState::Running
+        );
+        terminate_owned_program(&mut process).await.unwrap();
+        fixture.assert_stopped_async(witness).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_wait_finishes_a_missed_first_group_signal_before_reaping() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let fixture = crate::process_test_support::DescendantFixture::new("missed-first-signal");
+        let mut process = spawn_owned_program(Command::from(fixture.command(false))).unwrap();
+        let witness = fixture.wait_ready_async().await;
+        let mut first_signal_requested = false;
+        process.tree.request_unix_termination(|pid| {
+            assert_eq!(pid, witness.root_pid);
+            first_signal_requested = true;
+            // Model a fork not yet visible to the first group signal. The
+            // separate root fallback below exits while its descendant lives.
+        });
+        assert!(first_signal_requested);
+        assert!(process.tree.is_armed());
+        assert!(process.tree.termination_requested);
+        process.child.start_kill().unwrap();
+        let status = timeout(Duration::from_secs(2), process.wait())
+            .await
+            .expect("final owned cleanup must be bounded")
+            .unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        assert!(!process.tree.is_armed());
+        fixture.assert_stopped_async(witness).await;
+        assert_eq!(
+            process.wait().await.unwrap(),
+            status,
+            "cached exit status is preserved"
+        );
+
+        // An external/stale ownership record must fail the real WNOWAIT/ECHILD
+        // check without ever dispatching a numeric group signal.
+        process.tree.armed = true;
+        process
+            .tree
+            .request_unix_termination(|_| panic!("a reaped PID is no longer owned"));
+        assert!(!process.tree.is_armed());
+        assert_eq!(process.wait().await.unwrap(), status);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_wait_closes_stdin_and_preserves_normal_exit_status() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "cat >/dev/null; exit 7"]);
+        let mut process = spawn_owned_program(command).unwrap();
+        let status = timeout(Duration::from_secs(2), process.wait())
+            .await
+            .expect("unused stdin must close before exit observation")
+            .unwrap();
+        assert_eq!(status.code(), Some(7));
+        assert!(!process.tree.is_armed());
+        assert_eq!(process.wait().await.unwrap(), status);
+    }
 
     #[tokio::test]
     async fn program_input_observes_deferred_flush_failure() {

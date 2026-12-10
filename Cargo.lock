@@ -1556,7 +1556,7 @@ dependencies = [
 
 [[package]]
 name = "moondesk"
-version = "0.16.5"
+version = "0.16.6"
 dependencies = [
  "axum",
  "base64 0.22.1",

@@ -1,5 +1,23 @@
 [
   {
+    "tag": "v0.16.6",
+    "date": "2026-12-10",
+    "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.16.6",
+    "headline": "Require completed Windows release scans.",
+    "summary": "Fixed Windows release validation accepting skipped antivirus scans, so release verification requires a completed scan.",
+    "added": [],
+    "improved": [],
+    "fixed": [
+      {
+        "t": "Fixed Windows release validation accepting skipped antivirus scans, so release verification requires a completed scan.",
+        "pr": 83
+      }
+    ],
+    "prs": [
+      83
+    ]
+  },
+  {
     "tag": "v0.16.5",
     "date": "2026-12-10",
     "url": "https://github.com/Shattermoon/moondesk/releases/tag/v0.16.5",

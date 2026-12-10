@@ -158,6 +158,14 @@ node .github/scripts/verify-managed-browser-manifest.mjs
 node .github/scripts/verify-npm-package.mjs
 ```
 
+For Windows release-verification changes, also run the deterministic scan-result regressions:
+
+```powershell
+.\.github\scripts\windows-release-security.test.ps1
+```
+
+These tests use synthetic scan results and do not invoke Defender. Windows PR CI additionally builds an optimized native binary and exercises the same actual Defender scan gate used by the release matrix.
+
 MoonDesk intentionally does **not** use npm `preinstall`, `install`, or `postinstall` lifecycle scripts. Do not introduce one without first understanding the npm 12/default-deny installation model documented in [`docs/RELEASING.md`](docs/RELEASING.md).
 
 The npm wrapper downloads the native release binary on first run, verifies it against the release's SHA-256 checksums, and keeps it outside `node_modules`. Changes to that path should preserve atomic installation, checksum verification, concurrency safety, and Windows update behavior.

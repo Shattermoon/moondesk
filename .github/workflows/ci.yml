@@ -324,6 +324,25 @@ jobs:
         timeout-minutes: 10
         run: cargo +stable test --locked windows_view_page_returns_native_mcp_image_content -- --ignored --test-threads 1
 
+      - name: Test Windows release scan verification
+        run: ./.github/scripts/windows-release-security.test.ps1
+
+      - name: Build and smoke-test Windows release binary
+        run: |
+          cargo +stable build --release --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\target\release\moondesk.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\target\release\moondesk.exe clippymoon --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Scan Windows binary with the release gate
+        run: >-
+          ./.github/scripts/windows-release-security.ps1
+          -BinaryPath target/release/moondesk.exe
+          -CandidateSha '${{ github.sha }}'
+          -ReportPath target/windows-ci-security.json
+
   npm-runtime:
     if: github.event_name == 'workflow_dispatch' || github.event.pull_request.draft == false
     name: npm runtime (Node ${{ matrix.node-version }})

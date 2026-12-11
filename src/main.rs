@@ -54,8 +54,8 @@ use state::{
     FlowAnimKind, FlowAnimSegment, FlowDirection, FlowLane, Mode, SharedState, ToolMode,
     UiEventReceiver, UiEventSender, UsageTotals, add_workspace, app_config_path,
     flow_anim_lit_count, flush_config, legacy_windows_app_config_path, normalize_ngrok_domain,
-    remove_workspace, rename_workspace, rotate_workspace_secret, ui_event_channel, user_home_dir,
-    workspace_registry_needs_bootstrap,
+    remove_workspace, rename_workspace, replace_final_workspace, rotate_workspace_secret,
+    ui_event_channel, user_home_dir, workspace_registry_needs_bootstrap,
 };
 use std::io::{Write, stdout};
 use std::path::PathBuf;
@@ -3578,7 +3578,13 @@ fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {
     Rect::new(x, y, width, popup_height)
 }
 
-fn draw_prompt(f: &mut Frame, palette: theme::Palette, prompt_title: &str, input: &str) {
+fn draw_prompt_with_body(
+    f: &mut Frame,
+    palette: theme::Palette,
+    prompt_title: &str,
+    prompt_body: Option<&str>,
+    input: &str,
+) {
     render_theme_background(f, palette);
     let area = centered_rect(60, 20, f.area());
     let block = Block::default()
@@ -3587,13 +3593,23 @@ fn draw_prompt(f: &mut Frame, palette: theme::Palette, prompt_title: &str, input
         .border_type(palette.border_type)
         .border_style(Style::default().fg(palette.border_fg))
         .style(Style::default().fg(palette.modal_fg).bg(palette.modal_bg));
-
-    let text = Paragraph::new(format!("> {input}_"))
+    let content = prompt_body
+        .filter(|body| !body.trim().is_empty())
+        .map_or_else(
+            || format!("> {input}_"),
+            |body| format!("{body}\n\n> {input}_"),
+        );
+    let text = Paragraph::new(content)
         .style(Style::default().fg(palette.primary_fg).bg(palette.modal_bg))
         .block(block)
         .wrap(ratatui::widgets::Wrap { trim: true });
     f.render_widget(ratatui::widgets::Clear, area);
     f.render_widget(text, area);
+}
+
+#[cfg(test)]
+fn draw_prompt(f: &mut Frame, palette: theme::Palette, prompt_title: &str, input: &str) {
+    draw_prompt_with_body(f, palette, prompt_title, None, input);
 }
 
 async fn run_prompt(
@@ -3602,9 +3618,36 @@ async fn run_prompt(
     prompt_title: &str,
     initial_value: &str,
 ) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    run_prompt_dialog(terminal, palette, prompt_title, None, initial_value).await
+}
+
+async fn run_prompt_with_body(
+    terminal: &mut Terminal<AppTerminalBackend>,
+    palette: theme::Palette,
+    prompt_title: &str,
+    prompt_body: &str,
+    initial_value: &str,
+) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    run_prompt_dialog(
+        terminal,
+        palette,
+        prompt_title,
+        Some(prompt_body),
+        initial_value,
+    )
+    .await
+}
+
+async fn run_prompt_dialog(
+    terminal: &mut Terminal<AppTerminalBackend>,
+    palette: theme::Palette,
+    prompt_title: &str,
+    prompt_body: Option<&str>,
+    initial_value: &str,
+) -> Result<Option<String>, Box<dyn std::error::Error>> {
     let mut input = initial_value.to_string();
     loop {
-        terminal.draw(|f| draw_prompt(f, palette, prompt_title, &input))?;
+        terminal.draw(|f| draw_prompt_with_body(f, palette, prompt_title, prompt_body, &input))?;
 
         if poll_ui_events_for(std::time::Duration::from_millis(100)).await? {
             let event = crossterm::event::read()?;
@@ -3964,6 +4007,7 @@ struct WorkspaceHitAreas {
     reveal: Option<Rect>,
     copy: Option<Rect>,
     rotate: Option<Rect>,
+    replace: Option<Rect>,
     remove: Option<Rect>,
 }
 
@@ -3987,6 +4031,7 @@ enum WorkspaceUiAction {
     Reveal,
     Copy,
     Rotate,
+    Replace,
     Remove,
 }
 
@@ -4011,6 +4056,7 @@ fn workspace_action_from_event(
                 KeyCode::Enter | KeyCode::Char('v') => Some(WorkspaceUiAction::Reveal),
                 KeyCode::Char('c') => Some(WorkspaceUiAction::Copy),
                 KeyCode::Char('x') => Some(WorkspaceUiAction::Rotate),
+                KeyCode::Char('p') => Some(WorkspaceUiAction::Replace),
                 KeyCode::Char('d') => Some(WorkspaceUiAction::Remove),
                 _ => None,
             }
@@ -4036,6 +4082,7 @@ fn workspace_action_from_event(
                 (hit_areas.rename, WorkspaceUiAction::Rename),
                 (hit_areas.copy, WorkspaceUiAction::Copy),
                 (hit_areas.rotate, WorkspaceUiAction::Rotate),
+                (hit_areas.replace, WorkspaceUiAction::Replace),
                 (hit_areas.remove, WorkspaceUiAction::Remove),
             ] {
                 if area.is_some_and(|area| rect_contains(area, mouse.column, mouse.row)) {
@@ -4171,7 +4218,19 @@ async fn run_workspaces(
                             .unwrap_or_else(|| refreshed.len().saturating_sub(1));
                         message = Some(format!("Added workspace {}", workspace.name));
                     }
-                    Err(error) => message = Some(format!("Add failed: {error}")),
+                    Err(error) => {
+                        let error = error.to_string();
+                        message = Some(
+                            if rows.len() == 1 && error.contains("workspace roots must not overlap")
+                            {
+                                format!(
+                                    "Add failed: {error}. Use [p] Replace to switch the final workspace to a project folder safely."
+                                )
+                            } else {
+                                format!("Add failed: {error}")
+                            },
+                        );
+                    }
                 }
             }
             WorkspaceUiAction::BrowseAdd => {
@@ -4208,7 +4267,19 @@ async fn run_workspaces(
                             .unwrap_or_else(|| refreshed.len().saturating_sub(1));
                         message = Some(format!("Added workspace {}", workspace.name));
                     }
-                    Err(error) => message = Some(format!("Add failed: {error}")),
+                    Err(error) => {
+                        let error = error.to_string();
+                        message = Some(
+                            if rows.len() == 1 && error.contains("workspace roots must not overlap")
+                            {
+                                format!(
+                                    "Add failed: {error}. Use [p] Replace to switch the final workspace to a project folder safely."
+                                )
+                            } else {
+                                format!("Add failed: {error}")
+                            },
+                        );
+                    }
                 }
             }
             WorkspaceUiAction::Rename => {
@@ -4250,8 +4321,113 @@ async fn run_workspaces(
                     message = Some("Press x again to rotate this workspace URL".into());
                 }
             }
+            WorkspaceUiAction::Replace => {
+                confirm_rotate = None;
+                confirm_remove = None;
+                if rows.len() != 1 {
+                    message = Some(
+                        "Replace is only available for the final workspace. Add the new workspace, then remove the old one."
+                            .into(),
+                    );
+                    continue;
+                }
+                let Some(path_input) = run_prompt(
+                    terminal,
+                    current_theme.palette,
+                    "Replacement workspace folder path:",
+                    "",
+                )
+                .await?
+                else {
+                    continue;
+                };
+                let root = match normalize_workspace_path_input(&path_input) {
+                    Ok(root) => root,
+                    Err(error) => {
+                        message = Some(format!("Invalid replacement path: {error}"));
+                        continue;
+                    }
+                };
+                let default_name = workspaces::derive_workspace_name(&root);
+                let Some(name) = run_prompt(
+                    terminal,
+                    current_theme.palette,
+                    "Replacement workspace name:",
+                    &default_name,
+                )
+                .await?
+                else {
+                    continue;
+                };
+                let confirmation_body = format!(
+                    "Retire '{}'.\n\nDestination:\n{}\n\nMoonDesk will stop this workspace's jobs and clear its runtime state. Files in both folders will not be deleted.\n\nType REPLACE to confirm.",
+                    selected_row.config.name,
+                    root.display()
+                );
+                let Some(confirmation) = run_prompt_with_body(
+                    terminal,
+                    current_theme.palette,
+                    "Replace workspace",
+                    &confirmation_body,
+                    "",
+                )
+                .await?
+                else {
+                    message = Some("Workspace replacement cancelled".into());
+                    continue;
+                };
+                if confirmation.trim() != "REPLACE" {
+                    message = Some(
+                        "Workspace replacement cancelled; type REPLACE exactly to confirm.".into(),
+                    );
+                    continue;
+                }
+
+                let retired_id = selected_row.config.id.clone();
+                let retired_name = selected_row.config.name.clone();
+                match replace_final_workspace(&state, &retired_id, name, root).await {
+                    Ok(workspace) => {
+                        let browser_cleanup_error = if let Some(runtime) = browser_runtime.as_ref()
+                        {
+                            runtime.release_workspace(&retired_id).await.err()
+                        } else {
+                            None
+                        };
+                        selected = 0;
+                        revealed = None;
+                        message = Some(if let Some(error) = browser_cleanup_error {
+                            state.lock().await.log(
+                                "WARN",
+                                format!(
+                                    "Replaced workspace {retired_name}, but its browser cleanup required resetting the shared browser runtime: {error}"
+                                ),
+                            );
+                            format!(
+                                "Replaced {retired_name} with {}; files were not deleted. Shared browser was reset; copy the new MCP URL.",
+                                workspace.name
+                            )
+                        } else {
+                            format!(
+                                "Replaced {retired_name} with {}; files were not deleted. Copy the new MCP URL.",
+                                workspace.name
+                            )
+                        });
+                    }
+                    Err(error) => {
+                        message = Some(format!("Replace failed safely: {error}"));
+                    }
+                }
+            }
             WorkspaceUiAction::Remove => {
                 confirm_rotate = None;
+                if rows.len() == 1 {
+                    confirm_remove = None;
+                    message = Some(
+                        "The final workspace cannot be removed. Use [p] Replace to choose a project folder without deleting files."
+                            .into(),
+                    );
+                    continue;
+                }
                 if confirm_remove.as_ref() == Some(&selected_row.config.id) {
                     let removed_name = selected_row.config.name.clone();
                     match remove_workspace(&state, &selected_row.config.id).await {
@@ -4356,7 +4532,7 @@ fn draw_workspaces(f: &mut Frame, view: WorkspacesView<'_>, hit_areas: &mut Work
         .constraints([
             Constraint::Length(3),
             Constraint::Min(10),
-            Constraint::Length(4),
+            Constraint::Length(5),
         ])
         .split(area);
 
@@ -4550,31 +4726,44 @@ fn draw_workspaces(f: &mut Frame, view: WorkspacesView<'_>, hit_areas: &mut Work
     if url_area.width > 0 && url_area.height > 0 {
         hit_areas.url = Some(url_area);
     }
-    let footer_actions = [
+    let primary_footer_actions = [
         (" [a] Path ", WorkspaceUiAction::AddPath),
         (WORKSPACE_BROWSE_ACTION_LABEL, WorkspaceUiAction::BrowseAdd),
-        ("[r] Name ", WorkspaceUiAction::Rename),
+        ("[p] Replace ", WorkspaceUiAction::Replace),
+        ("[d] Remove ", WorkspaceUiAction::Remove),
+    ];
+    let secondary_footer_actions = [
+        (" [r] Name ", WorkspaceUiAction::Rename),
         ("[v] Reveal ", WorkspaceUiAction::Reveal),
         ("[c] Copy ", WorkspaceUiAction::Copy),
         ("[x] Rotate ", WorkspaceUiAction::Rotate),
-        ("[d] Remove ", WorkspaceUiAction::Remove),
     ];
-    let mut footer_spans = footer_actions
-        .iter()
-        .map(|(label, action)| {
-            let foreground = if matches!(*action, WorkspaceUiAction::Remove) {
-                palette.danger_fg
-            } else {
-                palette.key_fg
-            };
-            Span::styled(*label, Style::default().fg(foreground))
-        })
-        .collect::<Vec<_>>();
-    footer_spans.push(Span::styled(
+    let footer_action_rows = [
+        primary_footer_actions.as_slice(),
+        secondary_footer_actions.as_slice(),
+    ];
+    let action_spans = |actions: &[(&'static str, WorkspaceUiAction)]| {
+        actions
+            .iter()
+            .map(|(label, action)| {
+                let foreground = match *action {
+                    WorkspaceUiAction::Remove => palette.danger_fg,
+                    WorkspaceUiAction::Replace => palette.warning_fg,
+                    _ => palette.key_fg,
+                };
+                Span::styled(*label, Style::default().fg(foreground))
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut primary_spans = action_spans(&primary_footer_actions);
+    primary_spans.push(Span::styled(
         "[Esc] Back",
         Style::default().fg(palette.muted_fg),
     ));
-    let mut footer_lines = vec![Line::from(footer_spans)];
+    let mut footer_lines = vec![
+        Line::from(primary_spans),
+        Line::from(action_spans(&secondary_footer_actions)),
+    ];
     if let Some(message) = message {
         let style = if confirm_rotate || confirm_remove {
             Style::default().fg(palette.warning_fg)
@@ -4593,27 +4782,31 @@ fn draw_workspaces(f: &mut Frame, view: WorkspacesView<'_>, hit_areas: &mut Work
 
     let footer_y = outer[2].y.saturating_add(1);
     let footer_right = outer[2].x.saturating_add(outer[2].width.saturating_sub(1));
-    let mut footer_x = outer[2].x.saturating_add(1);
-    for (label, action) in footer_actions {
-        let width = u16::try_from(label.chars().count()).unwrap_or(u16::MAX);
-        let available = footer_right.saturating_sub(footer_x);
-        let rect = Rect::new(footer_x, footer_y, width.min(available), 1);
-        if rect.width > 0 {
-            match action {
-                WorkspaceUiAction::AddPath => hit_areas.add = Some(rect),
-                WorkspaceUiAction::BrowseAdd => hit_areas.browse = Some(rect),
-                WorkspaceUiAction::Rename => hit_areas.rename = Some(rect),
-                WorkspaceUiAction::Reveal => hit_areas.reveal = Some(rect),
-                WorkspaceUiAction::Copy => hit_areas.copy = Some(rect),
-                WorkspaceUiAction::Rotate => hit_areas.rotate = Some(rect),
-                WorkspaceUiAction::Remove => hit_areas.remove = Some(rect),
-                WorkspaceUiAction::Back
-                | WorkspaceUiAction::MoveUp
-                | WorkspaceUiAction::MoveDown
-                | WorkspaceUiAction::Select(_) => {}
+    for (row_index, actions) in footer_action_rows.iter().enumerate() {
+        let mut footer_x = outer[2].x.saturating_add(1);
+        let row_y = footer_y.saturating_add(u16::try_from(row_index).unwrap_or(u16::MAX));
+        for (label, action) in actions.iter().copied() {
+            let width = u16::try_from(label.chars().count()).unwrap_or(u16::MAX);
+            let available = footer_right.saturating_sub(footer_x);
+            let rect = Rect::new(footer_x, row_y, width.min(available), 1);
+            if rect.width > 0 {
+                match action {
+                    WorkspaceUiAction::AddPath => hit_areas.add = Some(rect),
+                    WorkspaceUiAction::BrowseAdd => hit_areas.browse = Some(rect),
+                    WorkspaceUiAction::Rename => hit_areas.rename = Some(rect),
+                    WorkspaceUiAction::Reveal => hit_areas.reveal = Some(rect),
+                    WorkspaceUiAction::Copy => hit_areas.copy = Some(rect),
+                    WorkspaceUiAction::Rotate => hit_areas.rotate = Some(rect),
+                    WorkspaceUiAction::Replace => hit_areas.replace = Some(rect),
+                    WorkspaceUiAction::Remove => hit_areas.remove = Some(rect),
+                    WorkspaceUiAction::Back
+                    | WorkspaceUiAction::MoveUp
+                    | WorkspaceUiAction::MoveDown
+                    | WorkspaceUiAction::Select(_) => {}
+                }
             }
+            footer_x = footer_x.saturating_add(width);
         }
-        footer_x = footer_x.saturating_add(width);
     }
 }
 
@@ -10103,6 +10296,20 @@ mod tests {
         let hit_areas = WorkspaceHitAreas::default();
         assert_eq!(
             workspace_action_from_event(
+                Event::Key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE)),
+                &hit_areas,
+            ),
+            Some(WorkspaceUiAction::Replace),
+        );
+        assert_eq!(
+            workspace_action_from_event(
+                Event::Key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::SUPER)),
+                &hit_areas,
+            ),
+            None,
+        );
+        assert_eq!(
+            workspace_action_from_event(
                 Event::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::SUPER)),
                 &hit_areas,
             ),
@@ -10235,11 +10442,12 @@ mod tests {
         assert_eq!(url.width, inner.width);
     }
     #[test]
-    fn workspace_mouse_actions_hit_reveal_copy_and_project_rows() {
+    fn workspace_mouse_actions_hit_reveal_copy_replace_and_project_rows() {
         let hit_areas = WorkspaceHitAreas {
             project_rows: vec![(3, Rect::new(2, 4, 30, 2))],
             reveal: Some(Rect::new(20, 20, 10, 1)),
             copy: Some(Rect::new(31, 20, 9, 1)),
+            replace: Some(Rect::new(41, 20, 12, 1)),
             ..WorkspaceHitAreas::default()
         };
         let click = |column, row| {
@@ -10262,6 +10470,10 @@ mod tests {
         assert_eq!(
             workspace_action_from_event(click(34, 20), &hit_areas),
             Some(WorkspaceUiAction::Copy)
+        );
+        assert_eq!(
+            workspace_action_from_event(click(45, 20), &hit_areas),
+            Some(WorkspaceUiAction::Replace)
         );
     }
 
@@ -11747,9 +11959,13 @@ mod tests {
         }
     }
 
-    async fn render_workspace_manager(state: &super::SharedState) -> String {
+    async fn render_workspace_manager_at(
+        state: &super::SharedState,
+        width: u16,
+        height: u16,
+    ) -> (String, WorkspaceHitAreas) {
         let (current_theme, _, rows) = super::workspace_ui_snapshot(state).await;
-        let backend = TestBackend::new(160, 40);
+        let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).expect("create manage workspaces terminal");
         let mut hits = WorkspaceHitAreas::default();
         terminal
@@ -11770,7 +11986,74 @@ mod tests {
                 );
             })
             .expect("render manage workspaces");
-        settings_fixture_text(terminal.backend().buffer())
+        (settings_fixture_text(terminal.backend().buffer()), hits)
+    }
+
+    async fn render_workspace_manager(state: &super::SharedState) -> String {
+        render_workspace_manager_at(state, 160, 40).await.0
+    }
+
+    #[tokio::test]
+    async fn workspace_manager_exposes_safe_final_workspace_replacement() {
+        let workspace = std::env::temp_dir().join(format!(
+            "moondesk-workspace-replace-action-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&workspace).expect("create replacement action fixture");
+        let app = AppState::new_for_test(
+            3200,
+            workspace.to_string_lossy().into_owned(),
+            workspace.join("config.toml"),
+        )
+        .expect("create replacement action app");
+        let state = std::sync::Arc::new(tokio::sync::Mutex::new(app));
+
+        let manager = render_workspace_manager(&state).await;
+        assert!(manager.contains("[p] Replace"));
+        assert!(manager.contains("[d] Remove"));
+
+        let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    #[tokio::test]
+    async fn workspace_manager_keeps_replace_and_remove_clickable_at_compact_widths() {
+        let workspace = std::env::temp_dir().join(format!(
+            "moondesk-workspace-compact-actions-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&workspace).expect("create compact action fixture");
+        let app = AppState::new_for_test(
+            3200,
+            workspace.to_string_lossy().into_owned(),
+            workspace.join("config.toml"),
+        )
+        .expect("create compact action app");
+        let state = std::sync::Arc::new(tokio::sync::Mutex::new(app));
+
+        for width in [72, 80] {
+            let (manager, hits) = render_workspace_manager_at(&state, width, 24).await;
+            assert!(
+                manager.contains("[p] Replace"),
+                "replace label must remain visible at width {width}"
+            );
+            assert!(
+                manager.contains("[d] Remove"),
+                "remove label must remain visible at width {width}"
+            );
+            let replace = hits.replace.expect("replace hit area");
+            let remove = hits.remove.expect("remove hit area");
+            assert_eq!(
+                replace.width,
+                u16::try_from("[p] Replace ".chars().count()).expect("replace label width")
+            );
+            assert_eq!(
+                remove.width,
+                u16::try_from("[d] Remove ".chars().count()).expect("remove label width")
+            );
+            assert_eq!(replace.y, remove.y, "primary actions share one row");
+        }
+
+        let _ = std::fs::remove_dir_all(workspace);
     }
 
     #[tokio::test]
@@ -12832,6 +13115,38 @@ mod tests {
             })
             .expect("render paper ngrok auth overlay");
         assert_paper_frame_has_no_reset_colors(terminal.backend().buffer());
+    }
+
+    #[test]
+    fn replacement_confirmation_keeps_safety_warning_visible_at_eighty_columns() {
+        let theme = super::theme::resolve("moonlight");
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).expect("create replacement prompt terminal");
+        let body = "Retire 'Home'.\n\nDestination:\nC:\\Users\\Harshith\\Downloads\\GrindLens\n\nMoonDesk will stop this workspace's jobs and clear its runtime state. Files in both folders will not be deleted.\n\nType REPLACE to confirm.";
+        terminal
+            .draw(|frame| {
+                super::draw_prompt_with_body(
+                    frame,
+                    theme.palette,
+                    "Replace workspace",
+                    Some(body),
+                    "",
+                )
+            })
+            .expect("render replacement confirmation");
+        let normalized = settings_fixture_text(terminal.backend().buffer())
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(normalized.contains("Replace workspace"));
+        assert!(normalized.contains("C:\\Users\\Harshith\\Downloads\\GrindLens"));
+        assert!(normalized.contains("MoonDesk will stop this workspace's jobs"));
+        assert!(
+            normalized.contains("Files in both folders")
+                && normalized.contains("will not be deleted."),
+            "rendered replacement dialog: {normalized}"
+        );
+        assert!(normalized.contains("Type REPLACE to confirm."));
     }
 
     #[test]

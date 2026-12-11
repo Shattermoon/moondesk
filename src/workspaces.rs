@@ -361,6 +361,15 @@ pub fn canonicalize_existing_workspace_root(path: &Path) -> Result<PathBuf, Stri
         .map_err(|error| format!("failed to canonicalize workspace root: {error}"))
 }
 
+pub(crate) fn workspace_roots_are_same(left: &Path, right: &Path) -> bool {
+    let left_resolved =
+        canonicalize_existing_workspace_root(left).unwrap_or_else(|_| left.to_path_buf());
+    let right_resolved =
+        canonicalize_existing_workspace_root(right).unwrap_or_else(|_| right.to_path_buf());
+    comparable_root(&left_resolved) == comparable_root(&right_resolved)
+        || same_filesystem_object(left, right)
+}
+
 fn canonical_protected_root(path: PathBuf) -> Option<PathBuf> {
     canonicalize_existing_workspace_root(&path)
         .ok()

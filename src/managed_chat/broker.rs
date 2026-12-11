@@ -11,6 +11,7 @@ use super::{
 use crate::workspaces::WorkspaceId;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::fmt;
 use std::path::PathBuf;
 use tokio::sync::Mutex;
@@ -746,11 +747,23 @@ impl ManagedChatBroker {
         self.redeem_for_anchors(client_id, now_ms, None).await
     }
 
+    #[cfg(test)]
     pub async fn redeem_for_anchors(
         &self,
         client_id: &str,
         now_ms: u64,
         eligible_anchor_digests: Option<&std::collections::BTreeSet<String>>,
+    ) -> Result<Option<ManagedChatLeaseOffer>, ManagedChatError> {
+        self.redeem_for_scope(client_id, now_ms, eligible_anchor_digests, None)
+            .await
+    }
+
+    pub async fn redeem_for_scope(
+        &self,
+        client_id: &str,
+        now_ms: u64,
+        eligible_anchor_digests: Option<&std::collections::BTreeSet<String>>,
+        eligible_workspace_ids: Option<&HashSet<WorkspaceId>>,
     ) -> Result<Option<ManagedChatLeaseOffer>, ManagedChatError> {
         if client_id.trim().is_empty() || client_id.len() > 128 {
             return Err(ManagedChatError::Invalid(
@@ -761,6 +774,9 @@ impl ManagedChatBroker {
         let mut candidate = guard.clone();
 
         for command in candidate.commands.values_mut() {
+            if !workspace_is_eligible(command, eligible_workspace_ids) {
+                continue;
+            }
             let expired = command
                 .lease
                 .as_ref()
@@ -793,7 +809,8 @@ impl ManagedChatBroker {
             .commands
             .values()
             .filter(|command| {
-                command.dispatch_ready
+                workspace_is_eligible(command, eligible_workspace_ids)
+                    && command.dispatch_ready
                     && command.state == ManagedChatCommandState::NeedsReconcile
                     && command
                         .target_client_id
@@ -807,7 +824,8 @@ impl ManagedChatBroker {
                     .commands
                     .values()
                     .filter(|command| {
-                        command.dispatch_ready
+                        workspace_is_eligible(command, eligible_workspace_ids)
+                            && command.dispatch_ready
                             && command.state == ManagedChatCommandState::Queued
                             && command
                                 .target_client_id
@@ -849,11 +867,23 @@ impl ManagedChatBroker {
         }))
     }
 
+    #[cfg(test)]
     pub async fn mark_send_started(
         &self,
         command_id: &ManagedChatCommandId,
         lease_id: &ManagedChatLeaseId,
         client_id: &str,
+    ) -> Result<ManagedChatCommand, ManagedChatError> {
+        self.mark_send_started_for_scope(command_id, lease_id, client_id, None)
+            .await
+    }
+
+    pub async fn mark_send_started_for_scope(
+        &self,
+        command_id: &ManagedChatCommandId,
+        lease_id: &ManagedChatLeaseId,
+        client_id: &str,
+        eligible_workspace_ids: Option<&HashSet<WorkspaceId>>,
     ) -> Result<ManagedChatCommand, ManagedChatError> {
         if client_id.trim().is_empty() || client_id.len() > 128 {
             return Err(ManagedChatError::Invalid(
@@ -865,6 +895,7 @@ impl ManagedChatBroker {
             .commands
             .get(command_id)
             .ok_or(ManagedChatError::NotFound)?;
+        ensure_workspace_is_eligible(command, eligible_workspace_ids)?;
         if command.state == ManagedChatCommandState::SendStarted {
             let lease = command.lease.as_ref().ok_or_else(|| {
                 ManagedChatError::Conflict("send-started command has no active lease".into())
@@ -900,12 +931,25 @@ impl ManagedChatBroker {
         Ok(updated)
     }
 
+    #[cfg(test)]
     pub async fn acknowledge(
         &self,
         command_id: &ManagedChatCommandId,
         lease_id: &ManagedChatLeaseId,
         client_id: &str,
         outcome: ManagedChatAckOutcome,
+    ) -> Result<ManagedChatCommand, ManagedChatError> {
+        self.acknowledge_for_scope(command_id, lease_id, client_id, outcome, None)
+            .await
+    }
+
+    pub async fn acknowledge_for_scope(
+        &self,
+        command_id: &ManagedChatCommandId,
+        lease_id: &ManagedChatLeaseId,
+        client_id: &str,
+        outcome: ManagedChatAckOutcome,
+        eligible_workspace_ids: Option<&HashSet<WorkspaceId>>,
     ) -> Result<ManagedChatCommand, ManagedChatError> {
         if client_id.trim().is_empty() || client_id.len() > 128 {
             return Err(ManagedChatError::Invalid(
@@ -948,6 +992,7 @@ impl ManagedChatBroker {
             .commands
             .get(command_id)
             .ok_or(ManagedChatError::NotFound)?;
+        ensure_workspace_is_eligible(command, eligible_workspace_ids)?;
         if command.launch.open_mode == super::types::ManagedChatOpenMode::ExistingThread
             && let ManagedChatAckOutcome::Succeeded {
                 conversation_url: Some(conversation_url),
@@ -1126,6 +1171,26 @@ fn ensure_commands_clearable(commands: &[ManagedChatCommand]) -> Result<(), Mana
         ));
     }
     Ok(())
+}
+
+fn workspace_is_eligible(
+    command: &ManagedChatCommand,
+    eligible_workspace_ids: Option<&HashSet<WorkspaceId>>,
+) -> bool {
+    eligible_workspace_ids.is_none_or(|eligible| eligible.contains(&command.launch.workspace_id))
+}
+
+fn ensure_workspace_is_eligible(
+    command: &ManagedChatCommand,
+    eligible_workspace_ids: Option<&HashSet<WorkspaceId>>,
+) -> Result<(), ManagedChatError> {
+    if workspace_is_eligible(command, eligible_workspace_ids) {
+        Ok(())
+    } else {
+        Err(ManagedChatError::Conflict(
+            "managed chat command belongs to a retired workspace".into(),
+        ))
+    }
 }
 
 fn anchor_is_eligible(
@@ -1416,6 +1481,94 @@ mod tests {
         let snapshot = reopened.snapshot().await;
         assert_eq!(snapshot.commands.len(), 1);
         assert_eq!(snapshot.commands.get(&command_a.id), Some(&command_a));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn retired_workspace_scope_blocks_redeem_send_and_ack() {
+        let root = temp_root("moondesk-managed-chat-retired-workspace-scope");
+        let broker = ManagedChatBroker::open(root.join("state.json")).expect("open broker");
+        let workspace_id = WorkspaceId::new();
+        let mut command_launch = launch("retired-workspace-scope");
+        command_launch.workspace_id = workspace_id.clone();
+        let command = broker
+            .enqueue(EnqueueManagedChatRequest {
+                dedupe_key: "retired-workspace-command".into(),
+                launch: command_launch,
+            })
+            .await
+            .expect("enqueue retired-workspace probe");
+
+        let retired = HashSet::new();
+        assert!(
+            broker
+                .redeem_for_scope("extension-a", 100, None, Some(&retired))
+                .await
+                .expect("scope-filtered redemption")
+                .is_none(),
+            "retired workspace commands must not be offered"
+        );
+        assert_eq!(
+            broker
+                .snapshot()
+                .await
+                .commands
+                .get(&command.id)
+                .map(|command| command.state),
+            Some(ManagedChatCommandState::Queued)
+        );
+
+        let active = HashSet::from([workspace_id]);
+        let offer = broker
+            .redeem_for_scope("extension-a", 200, None, Some(&active))
+            .await
+            .expect("active workspace redemption")
+            .expect("active workspace command offer");
+        let lease_id = offer
+            .command
+            .lease
+            .as_ref()
+            .expect("active command lease")
+            .lease_id
+            .clone();
+
+        let error = broker
+            .mark_send_started_for_scope(&command.id, &lease_id, "extension-a", Some(&retired))
+            .await
+            .expect_err("retired workspace must not cross the Send boundary");
+        assert_eq!(
+            error.to_string(),
+            "managed chat command belongs to a retired workspace"
+        );
+
+        broker
+            .mark_send_started(&command.id, &lease_id, "extension-a")
+            .await
+            .expect("simulate Send crossing before retirement");
+        let error = broker
+            .acknowledge_for_scope(
+                &command.id,
+                &lease_id,
+                "extension-a",
+                ManagedChatAckOutcome::NeedsReconcile,
+                Some(&retired),
+            )
+            .await
+            .expect_err("retired workspace acknowledgement must be rejected");
+        assert_eq!(
+            error.to_string(),
+            "managed chat command belongs to a retired workspace"
+        );
+        assert_eq!(
+            broker
+                .snapshot()
+                .await
+                .commands
+                .get(&command.id)
+                .map(|command| command.state),
+            Some(ManagedChatCommandState::SendStarted)
+        );
+
         let _ = std::fs::remove_dir_all(root);
     }
 

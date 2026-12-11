@@ -2861,12 +2861,6 @@ where
             ))
         }
     };
-    // Cancellation can race the last request releasing its lease. Check once
-    // more before entering persistence, with no intervening await on success.
-    let drain_error = drain_error.or_else(|| match caller_cancelled.try_recv() {
-        Err(tokio::sync::oneshot::error::TryRecvError::Empty) => None,
-        _ => Some(cancellation_error.to_string()),
-    });
     if let Some(error) = drain_error {
         // Rollback remains owned until both admission gates are restored, so a
         // shutdown flush cannot overtake an abandoned retirement's cleanup.
@@ -2875,9 +2869,34 @@ where
         return Err(error);
     }
 
-    // Once persistence is entered, ignore caller cancellation and retain the
-    // mutation guard through commit, cleanup, and in-memory publication.
-    // No irreversible job cancellation happens until the registry change is
+    // Serialize registry publication with Companion redemption and Send
+    // authorization. While this gate is held, the old workspace can still be
+    // present in memory, but no browser-side command can gain new authority.
+    // Waiting for the gate remains reversible and caller-cancellable.
+    let worker_lifecycle_guard = tokio::select! {
+        biased;
+        _ = &mut caller_cancelled => None,
+        guard = workers::WORKER_LIFECYCLE_LOCK.lock() => Some(guard),
+    };
+    let Some(worker_lifecycle_guard) = worker_lifecycle_guard else {
+        command_jobs.abort_workspace_removal(workspace_id).await;
+        runtime.enable();
+        return Err(cancellation_error);
+    };
+    // Cancellation can race lifecycle-gate acquisition. Check once more before
+    // entering persistence, with no intervening await on success.
+    if !matches!(
+        caller_cancelled.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ) {
+        command_jobs.abort_workspace_removal(workspace_id).await;
+        runtime.enable();
+        return Err(cancellation_error);
+    }
+
+    // Once persistence is entered, ignore caller cancellation and retain both
+    // mutation guards through durable commit and in-memory publication. No
+    // irreversible job cancellation happens until the registry change is
     // durable. A persistence failure therefore restores normal request/job
     // admission without changing the workspace's running commands.
     if let Err(error) =
@@ -2890,20 +2909,9 @@ where
         ));
     }
 
-    // Persistence is committed at this point, so irreversible cancellation and
-    // retained-output cleanup are now safe. The closing marker stays installed
-    // until purge succeeds, preventing a stale pre-revocation caller from
-    // creating an orphaned background job.
-    let cleanup_error = command_jobs
-        .finalize_workspace_removal(workspace_id)
-        .await
-        .err();
-    let worker_cleanup_error = worker_broker.purge_workspace(workspace_id).await.err();
-    let managed_chat_cleanup_error = managed_chat_broker
-        .purge_workspace(workspace_id)
-        .await
-        .err();
-
+    // Publish the durable registry while Companion dispatch is still fenced.
+    // From this point forward the active-workspace filter independently rejects
+    // stale commands even if their best-effort store cleanup must be retried.
     {
         let mut app = state.lock().await;
         app.workspaces = proposed;
@@ -2917,6 +2925,22 @@ where
         app.sync_primary_workspace_compatibility_fields();
         app.config_dirty = true;
     }
+    drop(worker_lifecycle_guard);
+
+    // Persistence and publication are committed at this point, so irreversible
+    // cancellation and retained-output cleanup are now safe. Release the global
+    // worker gate before potentially slow process cleanup; the active registry
+    // remains the authorization fence. The command closing marker stays installed
+    // until purge succeeds, preventing stale callers from creating orphaned jobs.
+    let cleanup_error = command_jobs
+        .finalize_workspace_removal(workspace_id)
+        .await
+        .err();
+    let worker_cleanup_error = worker_broker.purge_workspace(workspace_id).await.err();
+    let managed_chat_cleanup_error = managed_chat_broker
+        .purge_workspace(workspace_id)
+        .await
+        .err();
 
     if let Some(initial_error) = cleanup_error {
         // The old workspace is already durably retired at this point. Keep its
@@ -6053,6 +6077,158 @@ toolMode = "multiTools"
             "replacement must not delete project files"
         );
 
+        let _ = std::fs::remove_dir_all(broad_root);
+    }
+
+    #[tokio::test]
+    async fn replacement_fences_retired_companion_commands_until_deferred_purge() {
+        let (app, broad_root, _config_path) =
+            test_app("moondesk-final-workspace-replace-command-fence");
+        let original = app.workspaces[0].clone();
+        let managed_chat_broker = app.managed_chat_broker.clone();
+        let state = Arc::new(Mutex::new(app));
+        let project_root = broad_root.join("project");
+        std::fs::create_dir_all(&project_root).expect("create replacement project");
+
+        let launch = |marker: &str| crate::managed_chat::types::ManagedChatLaunch {
+            workspace_id: original.id.clone(),
+            purpose: crate::managed_chat::types::ManagedChatPurpose::Worker,
+            execution_profile: crate::managed_chat::types::ChatExecutionProfile::default(),
+            opening_message: format!("replacement fence probe {marker}"),
+            task_marker: marker.into(),
+            thread_key: Some(format!("worker:{marker}")),
+            open_mode: crate::managed_chat::types::ManagedChatOpenMode::NewThread,
+            existing_conversation_url: None,
+            anchor_session_digest: None,
+        };
+        let leased = managed_chat_broker
+            .enqueue(crate::managed_chat::broker::EnqueueManagedChatRequest {
+                dedupe_key: "replacement-fence-leased".into(),
+                launch: launch("leased"),
+            })
+            .await
+            .expect("enqueue leased retired-workspace command");
+        let offer = managed_chat_broker
+            .redeem("extension-a", 100)
+            .await
+            .expect("redeem retired-workspace probe")
+            .expect("retired-workspace probe lease");
+        assert_eq!(offer.command.id, leased.id);
+        let lease_id = offer
+            .command
+            .lease
+            .as_ref()
+            .expect("retired-workspace probe lease id")
+            .lease_id
+            .clone();
+        managed_chat_broker
+            .enqueue(crate::managed_chat::broker::EnqueueManagedChatRequest {
+                dedupe_key: "replacement-fence-queued".into(),
+                launch: launch("queued"),
+            })
+            .await
+            .expect("enqueue queued retired-workspace command");
+
+        managed_chat_broker.fail_next_commit_for_test();
+        let replacement =
+            replace_final_workspace(&state, &original.id, "Project".into(), project_root)
+                .await
+                .expect("replace workspace despite deferred managed-chat cleanup");
+        let active_workspace_ids = std::collections::HashSet::from([replacement.id]);
+
+        assert!(
+            managed_chat_broker
+                .redeem_for_scope("extension-b", 200, None, Some(&active_workspace_ids),)
+                .await
+                .expect("scope-filter retired commands")
+                .is_none(),
+            "queued commands from the retired workspace must not be offered"
+        );
+        let error = managed_chat_broker
+            .mark_send_started_for_scope(
+                &leased.id,
+                &lease_id,
+                "extension-a",
+                Some(&active_workspace_ids),
+            )
+            .await
+            .expect_err("leased retired-workspace command must not cross Send");
+        assert_eq!(
+            error.to_string(),
+            "managed chat command belongs to a retired workspace"
+        );
+        assert_eq!(
+            managed_chat_broker.snapshot().await.commands.len(),
+            2,
+            "injected purge failure must leave stale commands for retry coverage"
+        );
+
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                if managed_chat_broker.snapshot().await.commands.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("deferred managed-chat purge must eventually finish");
+
+        let _ = std::fs::remove_dir_all(broad_root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_replacement_waiting_for_worker_lifecycle_restores_original() {
+        let (app, broad_root, config_path) =
+            test_app("moondesk-final-workspace-replace-lifecycle-cancel");
+        let original = app.workspaces[0].clone();
+        let runtime = app.workspace_runtimes[&original.id].clone();
+        let state = Arc::new(Mutex::new(app));
+        let project_root = broad_root.join("project");
+        std::fs::create_dir_all(&project_root).expect("create replacement project");
+
+        let lifecycle_guard = workers::WORKER_LIFECYCLE_LOCK.lock().await;
+        let task_state = state.clone();
+        let workspace_id = original.id.clone();
+        let replacement = tokio::spawn(async move {
+            replace_final_workspace(&task_state, &workspace_id, "Project".into(), project_root)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while runtime.accepting_requests() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("replacement must revoke the runtime before waiting for lifecycle ownership");
+
+        replacement.abort();
+        assert!(
+            replacement
+                .await
+                .expect_err("caller task must abort")
+                .is_cancelled()
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !runtime.accepting_requests() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("caller cancellation must restore the original runtime without the lifecycle lock");
+        {
+            let app = state.lock().await;
+            assert_eq!(app.workspaces, vec![original.clone()]);
+            assert!(app.workspace_runtimes.contains_key(&original.id));
+        }
+        assert_eq!(
+            AppConfig::load_from_path(&config_path)
+                .expect("reload unchanged registry")
+                .workspaces,
+            vec![original]
+        );
+
+        drop(lifecycle_guard);
         let _ = std::fs::remove_dir_all(broad_root);
     }
 

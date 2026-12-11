@@ -9,7 +9,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -1221,9 +1221,23 @@ async fn redeem_companion_command(
     let _lifecycle_guard = crate::workers::WORKER_LIFECYCLE_LOCK.lock().await;
     let now_ms = unix_time_ms();
     let eligible = eligible_anchor_conversations_for_client(&state, &client_id, now_ms).await;
-    let broker = { state.app.lock().await.managed_chat_broker.clone() };
+    let (broker, active_workspace_ids) = {
+        let app = state.app.lock().await;
+        (
+            app.managed_chat_broker.clone(),
+            app.workspaces
+                .iter()
+                .map(|workspace| workspace.id.clone())
+                .collect::<HashSet<_>>(),
+        )
+    };
     match broker
-        .redeem_for_anchors(&client_id, now_ms, Some(&eligible))
+        .redeem_for_scope(
+            &client_id,
+            now_ms,
+            Some(&eligible),
+            Some(&active_workspace_ids),
+        )
         .await
     {
         Ok(Some(offer)) => {
@@ -1268,9 +1282,23 @@ async fn mark_companion_send_started(
         Err(error) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": error })),
     };
     let _lifecycle_guard = crate::workers::WORKER_LIFECYCLE_LOCK.lock().await;
-    let broker = { state.app.lock().await.managed_chat_broker.clone() };
+    let (broker, active_workspace_ids) = {
+        let app = state.app.lock().await;
+        (
+            app.managed_chat_broker.clone(),
+            app.workspaces
+                .iter()
+                .map(|workspace| workspace.id.clone())
+                .collect::<HashSet<_>>(),
+        )
+    };
     match broker
-        .mark_send_started(&command_id, &lease_id, &client_id)
+        .mark_send_started_for_scope(
+            &command_id,
+            &lease_id,
+            &client_id,
+            Some(&active_workspace_ids),
+        )
         .await
     {
         Ok(command) => {
@@ -1349,9 +1377,24 @@ async fn ack_companion_command(
         }
     };
     let _lifecycle_guard = crate::workers::WORKER_LIFECYCLE_LOCK.lock().await;
-    let broker = { state.app.lock().await.managed_chat_broker.clone() };
+    let (broker, active_workspace_ids) = {
+        let app = state.app.lock().await;
+        (
+            app.managed_chat_broker.clone(),
+            app.workspaces
+                .iter()
+                .map(|workspace| workspace.id.clone())
+                .collect::<HashSet<_>>(),
+        )
+    };
     match broker
-        .acknowledge(&command_id, &lease_id, &client_id, outcome)
+        .acknowledge_for_scope(
+            &command_id,
+            &lease_id,
+            &client_id,
+            outcome,
+            Some(&active_workspace_ids),
+        )
         .await
     {
         Ok(command) => {

@@ -2646,6 +2646,92 @@ where
     Ok(slug)
 }
 
+pub async fn replace_final_workspace(
+    state: &SharedState,
+    workspace_id: &WorkspaceId,
+    name: String,
+    root: PathBuf,
+) -> Result<WorkspaceConfig, String> {
+    replace_final_workspace_with_commit_hook(state, workspace_id, name, root, || {}).await
+}
+
+async fn replace_final_workspace_with_commit_hook<F>(
+    state: &SharedState,
+    workspace_id: &WorkspaceId,
+    name: String,
+    root: PathBuf,
+    before_commit: F,
+) -> Result<WorkspaceConfig, String>
+where
+    F: FnOnce() + Send + 'static,
+{
+    let workspace_id = workspace_id.clone();
+    // The caller retains this sender while awaiting the owned operation. Dropping
+    // that caller cancels only the reversible drain before persistence begins.
+    let (caller_lifetime, caller_cancelled) = tokio::sync::oneshot::channel::<()>();
+    let result = owned_config_operation(state, move |state| async move {
+        replace_final_workspace_owned(
+            &state,
+            &workspace_id,
+            name,
+            root,
+            caller_cancelled,
+            before_commit,
+        )
+        .await
+    })
+    .await;
+    drop(caller_lifetime);
+    result.map_err(|error| format!("workspace replacement task failed: {error}"))?
+}
+
+async fn replace_final_workspace_owned<F>(
+    state: &SharedState,
+    workspace_id: &WorkspaceId,
+    name: String,
+    root: PathBuf,
+    caller_cancelled: tokio::sync::oneshot::Receiver<()>,
+    before_commit: F,
+) -> Result<WorkspaceConfig, String>
+where
+    F: FnOnce() + Send + 'static,
+{
+    let (existing_root, slug) = {
+        let app = state.lock().await;
+        if app.workspaces.len() != 1 {
+            return Err(
+                "final workspace replacement requires exactly one registered workspace".to_string(),
+            );
+        }
+        let workspace = app
+            .workspaces
+            .iter()
+            .find(|workspace| &workspace.id == workspace_id)
+            .ok_or_else(|| "workspace not found".to_string())?;
+        (
+            workspace.root.clone(),
+            unique_workspace_slug(&app.workspaces)?,
+        )
+    };
+
+    let replacement = build_workspace_config_off_thread(name, root, slug).await?;
+    if workspaces::workspace_roots_are_same(&existing_root, &replacement.root) {
+        return Err("replacement workspace must use a different folder".to_string());
+    }
+    let proposed = vec![replacement.clone()];
+    retire_workspace_owned(
+        state,
+        workspace_id,
+        caller_cancelled,
+        proposed,
+        Some(replacement.id.clone()),
+        "workspace replacement",
+        before_commit,
+    )
+    .await?;
+    Ok(replacement)
+}
+
 pub async fn remove_workspace(
     state: &SharedState,
     workspace_id: &WorkspaceId,
@@ -2676,13 +2762,13 @@ where
 async fn remove_workspace_owned<F>(
     state: &SharedState,
     workspace_id: &WorkspaceId,
-    mut caller_cancelled: tokio::sync::oneshot::Receiver<()>,
+    caller_cancelled: tokio::sync::oneshot::Receiver<()>,
     before_commit: F,
 ) -> Result<(), String>
 where
     F: FnOnce() + Send + 'static,
 {
-    let (runtime, command_jobs, worker_broker, managed_chat_broker, proposed) = {
+    let proposed = {
         let app = state.lock().await;
         if app.workspaces.len() <= 1 {
             return Err("cannot remove the final workspace".to_string());
@@ -2694,26 +2780,64 @@ where
         {
             return Err("workspace not found".to_string());
         }
+        app.workspaces
+            .iter()
+            .filter(|workspace| &workspace.id != workspace_id)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    retire_workspace_owned(
+        state,
+        workspace_id,
+        caller_cancelled,
+        proposed,
+        None,
+        "workspace removal",
+        before_commit,
+    )
+    .await
+}
+
+async fn retire_workspace_owned<F>(
+    state: &SharedState,
+    workspace_id: &WorkspaceId,
+    mut caller_cancelled: tokio::sync::oneshot::Receiver<()>,
+    proposed: Vec<WorkspaceConfig>,
+    replacement_runtime_id: Option<WorkspaceId>,
+    operation_label: &'static str,
+    before_commit: F,
+) -> Result<(), String>
+where
+    F: FnOnce() + Send + 'static,
+{
+    let (runtime, command_jobs, worker_broker, managed_chat_broker) = {
+        let app = state.lock().await;
         let runtime = app
             .workspace_runtimes
             .get(workspace_id)
             .cloned()
             .ok_or_else(|| "workspace runtime not found".to_string())?;
-        let proposed = app
-            .workspaces
-            .iter()
-            .filter(|workspace| &workspace.id != workspace_id)
-            .cloned()
-            .collect::<Vec<_>>();
         (
             runtime,
             app.command_jobs.clone(),
             app.worker_broker.clone(),
             app.managed_chat_broker.clone(),
-            proposed,
         )
     };
     let proposed = validate_workspace_registry_off_thread(proposed).await?;
+    if let Some(replacement_id) = replacement_runtime_id.as_ref()
+        && (replacement_id == workspace_id
+            || !proposed
+                .iter()
+                .any(|workspace| &workspace.id == replacement_id))
+    {
+        return Err("replacement workspace runtime does not match the proposed registry".into());
+    }
+    let workspace_outcome = if replacement_runtime_id.is_some() {
+        "replaced"
+    } else {
+        "removed"
+    };
     let (config, path) = {
         let app = state.lock().await;
         app.workspace_registry_snapshot(proposed.clone())
@@ -2724,14 +2848,15 @@ where
     // and are allowed to finish without killing already-running background jobs.
     command_jobs.begin_workspace_removal(workspace_id).await?;
     runtime.revoke();
-    let cancellation_error =
-        "workspace removal was cancelled before persistence and the workspace was re-enabled";
+    let cancellation_error = format!(
+        "{operation_label} was cancelled before persistence and the workspace was re-enabled"
+    );
     let drain_error = tokio::select! {
         biased;
-        _ = &mut caller_cancelled => Some(cancellation_error.to_string()),
+        _ = &mut caller_cancelled => Some(cancellation_error.clone()),
         result = tokio::time::timeout(WORKSPACE_DRAIN_TIMEOUT, runtime.wait_for_drain()) => {
             result.err().map(|_| format!(
-                "timed out after {} seconds waiting for in-flight workspace requests to finish; workspace removal was aborted and the workspace was re-enabled",
+                "timed out after {} seconds waiting for in-flight workspace requests to finish; {operation_label} was aborted and the workspace was re-enabled",
                 WORKSPACE_DRAIN_TIMEOUT.as_secs()
             ))
         }
@@ -2744,7 +2869,7 @@ where
     });
     if let Some(error) = drain_error {
         // Rollback remains owned until both admission gates are restored, so a
-        // shutdown flush cannot overtake an abandoned removal's cleanup.
+        // shutdown flush cannot overtake an abandoned retirement's cleanup.
         command_jobs.abort_workspace_removal(workspace_id).await;
         runtime.enable();
         return Err(error);
@@ -2752,7 +2877,7 @@ where
 
     // Once persistence is entered, ignore caller cancellation and retain the
     // mutation guard through commit, cleanup, and in-memory publication.
-    // No irreversible job cancellation happens until the registry removal is
+    // No irreversible job cancellation happens until the registry change is
     // durable. A persistence failure therefore restores normal request/job
     // admission without changing the workspace's running commands.
     if let Err(error) =
@@ -2761,7 +2886,7 @@ where
         command_jobs.abort_workspace_removal(workspace_id).await;
         runtime.enable();
         return Err(format!(
-            "{error}; workspace removal was not persisted and the workspace was re-enabled"
+            "{error}; {operation_label} was not persisted and the workspace was re-enabled"
         ));
     }
 
@@ -2783,6 +2908,10 @@ where
         let mut app = state.lock().await;
         app.workspaces = proposed;
         app.workspace_runtimes.remove(workspace_id);
+        if let Some(replacement_id) = replacement_runtime_id.clone() {
+            app.workspace_runtimes
+                .insert(replacement_id, Arc::new(WorkspaceRuntime::default()));
+        }
         app.purge_workspace_observability(workspace_id);
         app.recompute_remote_connection_state();
         app.sync_primary_workspace_compatibility_fields();
@@ -2790,10 +2919,10 @@ where
     }
 
     if let Some(initial_error) = cleanup_error {
-        // The workspace is already durably removed at this point. Keep its command
-        // closing marker installed and retry cleanup without blocking the workspace
-        // manager; runners that needed a little longer to terminate can then be
-        // purged instead of leaking retained state until the host exits.
+        // The old workspace is already durably retired at this point. Keep its
+        // command closing marker installed and retry cleanup without blocking the
+        // workspace manager; runners that needed a little longer to terminate can
+        // then be purged instead of leaking retained state until the host exits.
         let retry_state = state.clone();
         let retry_jobs = command_jobs.clone();
         let retry_workspace_id = workspace_id.clone();
@@ -2809,7 +2938,7 @@ where
                         retry_state.lock().await.log(
                             "INFO",
                             format!(
-                                "Finished deferred command cleanup for removed workspace after {attempt} retry attempt(s)"
+                                "Finished deferred command cleanup for {workspace_outcome} workspace after {attempt} retry attempt(s)"
                             ),
                         );
                         return;
@@ -2820,7 +2949,7 @@ where
             retry_state.lock().await.log(
                 "WARN",
                 format!(
-                    "Workspace was removed, but command cleanup is still incomplete after {WORKSPACE_CLEANUP_RETRY_ATTEMPTS} retries: {last_error}"
+                    "Workspace was {workspace_outcome}, but command cleanup is still incomplete after {WORKSPACE_CLEANUP_RETRY_ATTEMPTS} retries: {last_error}"
                 ),
             );
         });
@@ -2854,7 +2983,7 @@ where
                     retry_state.lock().await.log(
                         "INFO",
                         format!(
-                            "Finished deferred worker-state cleanup for removed workspace after {attempt} retry attempt(s)"
+                            "Finished deferred worker-state cleanup for {workspace_outcome} workspace after {attempt} retry attempt(s)"
                         ),
                     );
                     return;
@@ -2865,7 +2994,7 @@ where
             retry_state.lock().await.log(
                 "WARN",
                 format!(
-                    "Workspace was removed, but worker-state cleanup is still incomplete after {WORKSPACE_CLEANUP_RETRY_ATTEMPTS} retries (workers: {worker_detail}; managed chats: {managed_detail})"
+                    "Workspace was {workspace_outcome}, but worker-state cleanup is still incomplete after {WORKSPACE_CLEANUP_RETRY_ATTEMPTS} retries (workers: {worker_detail}; managed chats: {managed_detail})"
                 ),
             );
         });
@@ -3560,6 +3689,70 @@ mod tests {
         let _ = fs::remove_file(config_path);
         let _ = fs::remove_dir_all(secondary_root);
         let _ = fs::remove_dir_all(primary_root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_replacement_commit_finishes_before_final_flush() {
+        let (app, broad_root, config_path) = test_app("cancelled-replacement-commit");
+        let original = app.workspaces[0].clone();
+        let replacement_root = broad_root.join("project");
+        fs::create_dir_all(&replacement_root).unwrap();
+        let runtime = app.workspace_runtimes[&original.id].clone();
+        let state = Arc::new(Mutex::new(app));
+        let (hook, started, release) = controlled_config_commit();
+        let task_state = state.clone();
+        let workspace_id = original.id.clone();
+        let replacement = tokio::spawn(async move {
+            replace_final_workspace_with_commit_hook(
+                &task_state,
+                &workspace_id,
+                "Project".into(),
+                replacement_root,
+                hook,
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), started)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!runtime.accepting_requests());
+        replacement.abort();
+        assert!(replacement.await.unwrap_err().is_cancelled());
+
+        let final_state = state.clone();
+        let mut final_flush = tokio::spawn(async move { flush_config(&final_state, false).await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut final_flush)
+                .await
+                .is_err(),
+            "entered replacement persistence must retain ownership until publication finishes"
+        );
+        release.send(()).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), final_flush)
+                .await
+                .expect("final flush should finish after replacement publication")
+                .unwrap()
+                .unwrap()
+        );
+        let published = {
+            let app = state.lock().await;
+            assert_eq!(app.workspaces.len(), 1);
+            let published = app.workspaces[0].clone();
+            assert_ne!(published.id, original.id);
+            assert_ne!(published.mcp_slug, original.mcp_slug);
+            assert!(!app.workspace_runtimes.contains_key(&original.id));
+            assert!(app.workspace_runtimes[&published.id].accepting_requests());
+            published
+        };
+        let saved = AppConfig::load_from_path(&config_path).unwrap();
+        assert_eq!(saved.workspaces, vec![published]);
+        assert!(
+            !runtime.accepting_requests(),
+            "committed replacement must keep the retired runtime revoked"
+        );
+        let _ = fs::remove_dir_all(broad_root);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5792,6 +5985,177 @@ toolMode = "multiTools"
 
         let _ = std::fs::remove_file(config_path);
         let _ = std::fs::remove_dir_all(config_root);
+    }
+
+    #[tokio::test]
+    async fn final_workspace_can_be_replaced_with_nested_project_atomically() {
+        let (mut app, broad_root, config_path) = test_app("moondesk-final-workspace-replace");
+        let original = app.workspaces[0].clone();
+        let project_root = broad_root.join("Downloads").join("GrindLens");
+        std::fs::create_dir_all(&project_root).expect("create nested project workspace");
+        let broad_sentinel = broad_root.join("keep-user-file.txt");
+        let project_sentinel = project_root.join("keep-project-file.txt");
+        std::fs::write(&broad_sentinel, "keep broad file").expect("write broad sentinel");
+        std::fs::write(&project_sentinel, "keep project file").expect("write project sentinel");
+        app.log_workspace(original.id.clone(), "INFO", "retired workspace log".into());
+        let state = Arc::new(Mutex::new(app));
+
+        let overlap = add_workspace(&state, "GrindLens".into(), project_root.clone())
+            .await
+            .expect_err("nested workspace addition must remain blocked");
+        assert!(matches!(overlap, AddWorkspaceError::Validation(_)));
+        assert!(
+            overlap
+                .to_string()
+                .contains("workspace roots must not overlap")
+        );
+
+        let replacement = replace_final_workspace(
+            &state,
+            &original.id,
+            "GrindLens".into(),
+            project_root.clone(),
+        )
+        .await
+        .expect("replace final broad workspace with nested project");
+        let canonical_project = workspaces::canonicalize_existing_workspace_root(&project_root)
+            .expect("canonicalize replacement project");
+
+        assert_ne!(replacement.id, original.id);
+        assert_ne!(replacement.mcp_slug, original.mcp_slug);
+        assert_eq!(replacement.root, canonical_project);
+        {
+            let app = state.lock().await;
+            assert_eq!(app.workspaces, vec![replacement.clone()]);
+            assert_eq!(app.mcp_slug, replacement.mcp_slug);
+            assert_eq!(app.workspace_root, canonical_project.to_string_lossy());
+            assert!(!app.workspace_runtimes.contains_key(&original.id));
+            assert!(
+                app.workspace_runtimes[&replacement.id].accepting_requests(),
+                "replacement workspace must start with an accepting runtime"
+            );
+            assert!(
+                app.logs
+                    .iter()
+                    .all(|entry| entry.workspace_id.as_ref() != Some(&original.id)),
+                "retired workspace observability must be purged"
+            );
+        }
+
+        let saved = AppConfig::load_from_path(&config_path).expect("reload replaced registry");
+        assert_eq!(saved.workspaces, vec![replacement]);
+        assert!(
+            broad_sentinel.is_file(),
+            "replacement must not delete user files"
+        );
+        assert!(
+            project_sentinel.is_file(),
+            "replacement must not delete project files"
+        );
+
+        let _ = std::fs::remove_dir_all(broad_root);
+    }
+
+    #[tokio::test]
+    async fn failed_final_workspace_replacement_persistence_preserves_original() {
+        let (mut app, broad_root, original_config_path) =
+            test_app("moondesk-final-workspace-replace-persist-failure");
+        let original = app.workspaces[0].clone();
+        let project_root = broad_root.join("project");
+        std::fs::create_dir_all(&project_root).expect("create replacement project");
+        let blocked_parent = broad_root.join("blocked-replacement-config-parent");
+        std::fs::write(&blocked_parent, "not a directory").expect("create blocked config parent");
+        app.config_path = blocked_parent.join(APP_CONFIG_FILE_NAME);
+        let runtime = app.workspace_runtimes[&original.id].clone();
+        let state = Arc::new(Mutex::new(app));
+
+        let error = replace_final_workspace(&state, &original.id, "Project".into(), project_root)
+            .await
+            .expect_err("replacement persistence must fail safely");
+        assert!(error.contains("workspace replacement was not persisted"));
+        assert!(runtime.accepting_requests());
+        assert!(runtime.try_acquire().is_some());
+        {
+            let app = state.lock().await;
+            assert_eq!(app.workspaces, vec![original.clone()]);
+            assert_eq!(app.workspace_runtimes.len(), 1);
+            assert!(app.workspace_runtimes.contains_key(&original.id));
+        }
+        let saved =
+            AppConfig::load_from_path(&original_config_path).expect("reload original registry");
+        assert_eq!(saved.workspaces, vec![original]);
+
+        let _ = std::fs::remove_file(blocked_parent);
+        let _ = std::fs::remove_dir_all(broad_root);
+    }
+
+    #[tokio::test]
+    async fn final_workspace_replacement_rejects_same_folder() {
+        let (app, root, config_path) = test_app("moondesk-final-workspace-replace-same");
+        let original = app.workspaces[0].clone();
+        let runtime = app.workspace_runtimes[&original.id].clone();
+        let state = Arc::new(Mutex::new(app));
+
+        let error =
+            replace_final_workspace(&state, &original.id, "Renamed only".into(), root.join("."))
+                .await
+                .expect_err("same folder must not be treated as a replacement");
+        assert_eq!(error, "replacement workspace must use a different folder");
+        assert!(runtime.accepting_requests());
+        assert_eq!(state.lock().await.workspaces, vec![original.clone()]);
+        assert_eq!(
+            AppConfig::load_from_path(&config_path)
+                .expect("reload unchanged registry")
+                .workspaces,
+            vec![original]
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn final_workspace_replacement_requires_exactly_one_workspace() {
+        let (app, primary_root, config_path) = test_app("moondesk-final-workspace-replace-count");
+        let primary_id = app.workspaces[0].id.clone();
+        let state = Arc::new(Mutex::new(app));
+        let secondary_root = std::env::temp_dir().join(format!(
+            "moondesk-final-workspace-replace-count-secondary-{}",
+            Uuid::new_v4()
+        ));
+        let replacement_root = std::env::temp_dir().join(format!(
+            "moondesk-final-workspace-replace-count-target-{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&secondary_root).expect("create secondary workspace");
+        std::fs::create_dir_all(&replacement_root).expect("create replacement target");
+        add_workspace(&state, "Secondary".into(), secondary_root.clone())
+            .await
+            .expect("add secondary workspace");
+
+        let error = replace_final_workspace(
+            &state,
+            &primary_id,
+            "Replacement".into(),
+            replacement_root.clone(),
+        )
+        .await
+        .expect_err("replacement must be limited to the final workspace");
+        assert_eq!(
+            error,
+            "final workspace replacement requires exactly one registered workspace"
+        );
+        assert_eq!(state.lock().await.workspaces.len(), 2);
+        assert_eq!(
+            AppConfig::load_from_path(&config_path)
+                .expect("reload unchanged multi-workspace registry")
+                .workspaces
+                .len(),
+            2
+        );
+
+        let _ = std::fs::remove_dir_all(replacement_root);
+        let _ = std::fs::remove_dir_all(secondary_root);
+        let _ = std::fs::remove_dir_all(primary_root);
     }
 
     #[tokio::test]

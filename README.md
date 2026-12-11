@@ -461,7 +461,9 @@ One MoonDesk host can serve multiple projects while keeping their local authorit
 | Handoff state | Per workspace |
 | Managed browser site storage | Per workspace BrowserContext |
 
-Use `[w] Workspaces` to add, rename, inspect, copy, rotate, or remove projects.
+Use `[w] Workspaces` to add, rename, inspect, copy, rotate, replace, or remove projects.
+
+When one overly broad workspace (for example, a home directory) prevents adding a nested project, use `[p] Replace`. MoonDesk validates the new folder normally, keeps the registry nonempty, rotates the workspace identity and MCP URL, retires the old workspace runtime, and never deletes files from either folder. Type `REPLACE` exactly to confirm the operation.
 
 > [!IMPORTANT]
 > MoonDesk refuses filesystem roots and protected operating-system directories as workspace roots. Older invalid entries remain visible as **BLOCKED**, but their connector and workspace tools are disabled until you move to a valid project workspace.
